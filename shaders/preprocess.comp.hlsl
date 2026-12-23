@@ -134,15 +134,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
     // Project 3D covariance to 2D (EWA splatting)
     float rz = 1.0 / viewPos.z;
-    float rz2 = rz * rz;
     float fx = ubo.focal.x;
     float fy = ubo.focal.y;
 
+    // Limit the off-axis terms for splats far outside the view
+    float2 lim = 1.3 * 0.5 * ubo.viewport / abs(ubo.focal);
+    float tx = clamp(viewPos.x * rz, -lim.x, lim.x);
+    float ty = clamp(viewPos.y * rz, -lim.y, lim.y);
+
     // Jacobian of perspective projection
     float3x3 J = float3x3(
-        fx * rz, 0.0,     0.0,
-        0.0,     fy * rz, 0.0,
-        -(fx * viewPos.x) * rz2, -(fy * viewPos.y) * rz2, 0.0
+        fx * rz, 0.0,     -fx * rz * tx,
+        0.0,     fy * rz, -fy * rz * ty,
+        0.0,     0.0,     0.0
     );
 
     // Transform 3D covariance to 2D: cov2D = J * W * cov3D * W^T * J^T
