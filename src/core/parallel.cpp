@@ -154,8 +154,14 @@ ThreadPool::ThreadPool(uint32_t numThreads)
 					task();
 				}
 
-				// Mark task complete and notify waiters
-				if (--m_activeTasks == 0)
+				// Mark task complete and notify waiters. The count drops under the lock, or WaitAll()
+				// can miss the wakeup between testing it and blocking.
+				bool allDone = false;
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					allDone = --m_activeTasks == 0;
+				}
+				if (allDone)
 				{
 					m_taskComplete.notify_all();
 				}
