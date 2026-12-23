@@ -1,0 +1,84 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <rojoRHI/RHI.h>
+
+namespace msplat::rojo
+{
+
+// Per-splat inputs, laid out as Scene::UploadAttributeData writes them (src/engine/scene/scene.cpp).
+struct SplatInputs
+{
+	rojoRHI::Addr positions;            // float4 per splat
+	rojoRHI::Addr covariances;          // 2 float4 per splat: (M11, M12, M13, 0), (M22, M23, M33, 0)
+	rojoRHI::Addr colors;               // uint2 per splat: half RGBA
+	rojoRHI::Addr shRest;               // 24 uints per splat: half RGB per coefficient; unused when shDegree is 0
+	rojoRHI::Addr meshIndices;          // uint per splat
+	rojoRHI::Addr modelMatrices;        // column-major float4x4 per mesh
+	uint32_t      count    = 0;
+	uint32_t      shDegree = 0;        // 0 to 3; higher values count as 3
+};
+
+// Camera and splat settings, the fields of FrameUBO (shaders/shaderio.h). Matrices are in glm order.
+// The projection is +y up and focal[1] is positive; FrameUBO in the current renderer has both flipped.
+struct SplatFrame
+{
+	float    view[16];
+	float    projection[16];
+	float    cameraPos[4];
+	float    viewport[2];
+	float    focal[2];
+	float    splatScale;
+	float    alphaCullThreshold;
+	float    maxSplatRadius;
+	uint32_t enableSplatFilter;
+	float    screenRotation[4];
+	float    basisViewport[2];
+	float    inverseFocalAdj;
+	uint32_t sortAscending;        // 0 = far-to-near, 1 = near-to-far
+};
+
+// Culls and projects splats. Visible splats are written densely, in no particular order.
+class SplatPrecompute
+{
+  public:
+	static rojoRHI::Result<SplatPrecompute> Create(rojoRHI::Device &device, uint32_t maxSplats);
+	void                                    Destroy(rojoRHI::Device &device);
+
+	// The most splats the pass can take at this SH degree on this device: what one dispatch covers, and what
+	// one address reaches in the RasterSplat buffer and, above degree 0, in the SH data. Create checks the
+	// degree 0 limit only, so the caller checks the limit for its scene's degree.
+	static uint32_t MaxSplats(const rojoRHI::Device &device, uint32_t shDegree);
+
+	// Outputs: one RasterSplat per visible splat, and one DrawIndexedIndirectArgs that draws them.
+	rojoRHI::Buffer RasterSplats() const
+	{
+		return m_rasterSplats;
+	}
+	rojoRHI::Buffer DrawArgs() const
+	{
+		return m_drawArgs;
+	}
+
+	// Records the pass on a graphics or compute list, outside a render pass. inputs.count is at most maxSplats
+	// and MaxSplats(device, inputs.shDegree).
+	// `pairs` receives uint2(depth key, RasterSplat index) per visible splat and `count` receives their number.
+	// Both need BufferUsage::ShaderWrite, and `pairs` holds maxSplats elements.
+	//
+	// Before the call, the caller makes the inputs visible to compute shader reads, and orders earlier uses
+	// of `count`, `pairs` and the outputs before this list's copy and compute work. After it, the caller makes
+	// all four visible to the stages that read them; all are last written by compute shaders. The pass declares its
+	// accesses to these four to the validation tracker, but not to the inputs, which it knows only by address.
+	// A caller that writes the inputs on the GPU can declare them with declareAccess just before Record.
+	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, rojoRHI::Buffer pairs, rojoRHI::Buffer count);
+
+  private:
+	uint32_t                         m_maxSplats = 0;
+	std::array<rojoRHI::Pipeline, 4> m_precompute;        // One per SH degree
+	rojoRHI::Pipeline                m_writeDrawArgs;
+	rojoRHI::Buffer                  m_rasterSplats;
+	rojoRHI::Buffer                  m_drawArgs;
+};
+
+}        // namespace msplat::rojo

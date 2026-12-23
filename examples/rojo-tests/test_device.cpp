@@ -1,55 +1,11 @@
 #include "RojoShaders.h"
-#include "test_framework.h"
-#include <array>
-#include <cstring>
-#include <rojoRHI/RHI.h>
+#include "test_support.h"
 
 using namespace rojoRHI;
+using namespace msplat::rojo::test;
 
 namespace
 {
-
-// Owns a validating device for one test; the tests create few enough objects to destroy by hand.
-struct TestDevice
-{
-	Device device;
-	bool   valid = false;
-
-	TestDevice()
-	{
-		Result<Device> created = createDevice({.validation = kValidation, .label = "rojo-tests"});
-		if (!created)
-		{
-			std::cerr << "createDevice: " << created.error().message << std::endl;
-			return;
-		}
-		device = *created;
-		valid  = true;
-	}
-	~TestDevice()
-	{
-		if (valid)
-		{
-			destroyDevice(device);
-		}
-	}
-
-#ifdef NDEBUG
-	static constexpr bool kValidation = false;
-#else
-	static constexpr bool kValidation = true;
-#endif
-};
-
-// Submits one graphics list and waits for it.
-void SubmitAndWait(Device &device, CommandList &list, Fence fence)
-{
-	list.end();
-	const std::array signal{FenceValue{fence, 1}};
-	device.queue(QueueType::Graphics).submit(std::array{list}, {}, signal);
-	device.endFrame();
-	device.wait({fence, 1}, UINT64_MAX);
-}
 
 // Matches SquaresRoot in shaders/slang/TestSquares.slang.
 struct alignas(16) SquaresRoot

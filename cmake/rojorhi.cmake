@@ -56,3 +56,5 @@ function(msplat_add_rojo_shaders target)
     add_dependencies(${target} ${target}-shaders)
     target_include_directories(${target} PRIVATE "${out_dir}")
 endfunction()
+
+add_subdirectory("${MSPLAT_ROOT}/src/rojo" "${CMAKE_BINARY_DIR}/msplat-rojo")

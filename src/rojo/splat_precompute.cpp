@@ -1,0 +1,210 @@
+#include "splat_precompute.h"
+#include "RojoShaders.h"
+#include "splat_types.h"
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstring>
+#include <format>
+
+namespace msplat::rojo
+{
+
+using namespace rojoRHI;
+
+namespace
+{
+
+constexpr uint32_t kGroupSize       = 256;        // numthreads of the precompute entries
+constexpr uint64_t kShBytesPerSplat = 96;
+
+// Matches PrecomputeRoot in shaders/slang/SplatPrecompute.slang.
+struct alignas(16) PrecomputeRoot
+{
+	Addr     positions;
+	Addr     covariances;
+	Addr     colors;
+	Addr     shRest;
+	Addr     meshIndices;
+	Addr     modelMatrices;
+	Addr     rasterSplats;
+	Addr     pairs;
+	Addr     count;
+	uint32_t splatCount;
+	uint32_t sortAscending;
+	float    view[16];
+	float    projection[16];
+	float    cameraPos[4];
+	float    screenRotation[4];
+	float    viewport[2];
+	float    focal[2];
+	float    basisViewport[2];
+	float    splatScale;
+	float    alphaCullThreshold;
+	float    maxSplatRadius;
+	float    inverseFocalAdj;
+	uint32_t enableSplatFilter;
+	uint32_t pad = 0;
+};
+static_assert(sizeof(PrecomputeRoot) == 288);
+static_assert(offsetof(PrecomputeRoot, splatCount) == 72);
+static_assert(offsetof(PrecomputeRoot, view) == 80);
+static_assert(offsetof(PrecomputeRoot, projection) == 144);
+static_assert(offsetof(PrecomputeRoot, cameraPos) == 208);
+static_assert(offsetof(PrecomputeRoot, viewport) == 240);
+static_assert(offsetof(PrecomputeRoot, splatScale) == 264);
+static_assert(offsetof(PrecomputeRoot, enableSplatFilter) == 280);
+
+// Matches DrawArgsRoot in shaders/slang/SplatPrecompute.slang.
+struct alignas(16) DrawArgsRoot
+{
+	Addr count;
+	Addr drawArgs;
+};
+static_assert(sizeof(DrawArgsRoot) == 16);
+
+PrecomputeRoot FrameRoot(const SplatFrame &frame)
+{
+	PrecomputeRoot root{
+	    .sortAscending      = frame.sortAscending,
+	    .splatScale         = frame.splatScale,
+	    .alphaCullThreshold = frame.alphaCullThreshold,
+	    .maxSplatRadius     = frame.maxSplatRadius,
+	    .inverseFocalAdj    = frame.inverseFocalAdj,
+	    .enableSplatFilter  = frame.enableSplatFilter};
+	std::memcpy(root.view, frame.view, sizeof(root.view));
+	std::memcpy(root.projection, frame.projection, sizeof(root.projection));
+	std::memcpy(root.cameraPos, frame.cameraPos, sizeof(root.cameraPos));
+	std::memcpy(root.screenRotation, frame.screenRotation, sizeof(root.screenRotation));
+	std::memcpy(root.viewport, frame.viewport, sizeof(root.viewport));
+	std::memcpy(root.focal, frame.focal, sizeof(root.focal));
+	std::memcpy(root.basisViewport, frame.basisViewport, sizeof(root.basisViewport));
+	return root;
+}
+
+}        // namespace
+
+uint32_t SplatPrecompute::MaxSplats(const Device &device, uint32_t shDegree)
+{
+	const Limits  &limits     = device.capabilities().limits;
+	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * kGroupSize;
+	// Every byte reached through an address lies less than maxAddrOffset from the buffer start. The SH data
+	// has the largest record of the per-splat buffers, then the raster splats.
+	const uint64_t addressed = limits.maxAddrOffset / (shDegree > 0 ? kShBytesPerSplat : sizeof(RasterSplat));
+	return static_cast<uint32_t>(std::min<uint64_t>({dispatched, addressed, UINT32_MAX}));
+}
+
+Result<SplatPrecompute> SplatPrecompute::Create(Device &device, uint32_t maxSplats)
+{
+	const uint32_t limit = MaxSplats(device, 0);
+	if (maxSplats > limit)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("splat precompute: {} splats exceed the device's limit of {}", maxSplats, limit)});
+	}
+
+	SplatPrecompute pass;
+	pass.m_maxSplats = maxSplats;
+	const auto fail  = [&](const Error &error) {
+		pass.Destroy(device);
+		return std::unexpected(error);
+	};
+
+	Result<ShaderLibrary> library = device.loadShaderLibrary(embedded::kSplatPrecomputeLibrary, "splat precompute");
+	if (!library)
+	{
+		return fail(library.error());
+	}
+	const std::array<const char *, 5> entries{"splatPrecomputeSh0", "splatPrecomputeSh1", "splatPrecomputeSh2", "splatPrecomputeSh3", "writeDrawArgs"};
+	const std::array<Pipeline *, 5>   pipelines{&pass.m_precompute[0], &pass.m_precompute[1], &pass.m_precompute[2], &pass.m_precompute[3], &pass.m_writeDrawArgs};
+	for (size_t i = 0; i < entries.size(); ++i)
+	{
+		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {*library, entries[i]}, .label = entries[i]});
+		if (!pipeline)
+		{
+			device.destroy(*library);
+			return fail(pipeline.error());
+		}
+		*pipelines[i] = *pipeline;
+	}
+	device.destroy(*library);
+
+	Result<Buffer> rasterSplats = device.createBuffer({.size = std::max(maxSplats, 1u) * sizeof(RasterSplat), .usage = BufferUsage::ShaderWrite, .label = "raster splats"});
+	if (!rasterSplats)
+	{
+		return fail(rasterSplats.error());
+	}
+	pass.m_rasterSplats = *rasterSplats;
+
+	Result<Buffer> drawArgs = device.createBuffer({.size = sizeof(DrawIndexedIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "splat draw arguments"});
+	if (!drawArgs)
+	{
+		return fail(drawArgs.error());
+	}
+	pass.m_drawArgs = *drawArgs;
+	return pass;
+}
+
+void SplatPrecompute::Destroy(Device &device)
+{
+	// A pass that failed part way through Create holds null handles, which must not be destroyed
+	const auto destroy = [&](auto handle) {
+		if (handle.bits != 0)
+		{
+			device.destroy(handle);
+		}
+	};
+	for (Pipeline pipeline : m_precompute)
+	{
+		destroy(pipeline);
+	}
+	destroy(m_writeDrawArgs);
+	destroy(m_rasterSplats);
+	destroy(m_drawArgs);
+}
+
+void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, Buffer pairs, Buffer count)
+{
+	assert(inputs.count <= m_maxSplats);
+	assert(inputs.count <= MaxSplats(device, inputs.shDegree));
+
+	list.fillBuffer(count, 0, sizeof(uint32_t), 0);
+	const std::array afterClear{GlobalBarrier{.srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite}};
+	list.barrier(afterClear);
+
+	PrecomputeRoot root = FrameRoot(frame);
+	root.positions      = inputs.positions;
+	root.covariances    = inputs.covariances;
+	root.colors         = inputs.colors;
+	root.shRest         = inputs.shRest;
+	root.meshIndices    = inputs.meshIndices;
+	root.modelMatrices  = inputs.modelMatrices;
+	root.rasterSplats   = device.address(m_rasterSplats);
+	root.pairs          = device.address(pairs);
+	root.count          = device.address(count);
+	root.splatCount     = inputs.count;
+
+	// At least one group, so `count` is last written by a compute shader even without splats
+	list.setPipeline(m_precompute[std::min(inputs.shDegree, 3u)]);
+	list.pushRoot(root);
+	// The shaders reach buffers through addresses, which the validation tracker cannot see. Declaring the
+	// accesses lets it check the barriers here and around the pass.
+	const std::array precomputeAccesses{
+	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
+	    ResourceAccess{.buffer = pairs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
+	    ResourceAccess{.buffer = m_rasterSplats, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
+	list.declareAccess(precomputeAccesses);
+	list.dispatch((std::max(inputs.count, 1u) - 1) / kGroupSize + 1, 1, 1);
+
+	const std::array afterCount{GlobalBarrier{.srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead}};
+	list.barrier(afterCount);
+
+	list.setPipeline(m_writeDrawArgs);
+	list.pushRoot(DrawArgsRoot{.count = device.address(count), .drawArgs = device.address(m_drawArgs)});
+	const std::array drawArgsAccesses{
+	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderRead},
+	    ResourceAccess{.buffer = m_drawArgs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
+	list.declareAccess(drawArgsAccesses);
+	list.dispatch(1, 1, 1);
+}
+
+}        // namespace msplat::rojo

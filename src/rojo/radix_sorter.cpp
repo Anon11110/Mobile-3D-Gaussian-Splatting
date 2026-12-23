@@ -1,0 +1,251 @@
+#include "radix_sorter.h"
+#include "RojoShaders.h"
+#include <algorithm>
+#include <cstddef>
+#include <format>
+
+namespace msplat::rojo
+{
+
+using namespace rojoRHI;
+
+namespace
+{
+
+// The same constants as shaders/slang/RadixSort.slang.
+constexpr uint32_t kWorkgroupSize     = 256;
+constexpr uint32_t kRadixSortBins     = 256;
+constexpr uint32_t kMaxSortWorkgroups = 256;
+constexpr uint32_t kScanBlockSize     = 1024;
+constexpr uint32_t kBitsPerPass       = 8;
+constexpr uint32_t kPasses            = 4;
+
+// Matches RadixSortRoot in the shader.
+struct alignas(16) RadixSortRoot
+{
+	Addr     args;
+	Addr     count;
+	Addr     pairs;
+	Addr     output;
+	Addr     histograms;
+	Addr     blockSums;
+	uint32_t shift;
+	uint32_t maxElements;
+	uint32_t pad0 = 0;
+	uint32_t pad1 = 0;
+};
+static_assert(sizeof(RadixSortRoot) == 64);
+static_assert(offsetof(RadixSortRoot, output) == 24);
+static_assert(offsetof(RadixSortRoot, shift) == 48);
+
+// Matches SortArgs in the shader.
+struct SortArgs
+{
+	uint32_t             numElements;
+	uint32_t             numWorkgroups;
+	uint32_t             numBlocksPerWorkgroup;
+	uint32_t             numScanElements;
+	uint32_t             numScanWorkgroups;
+	uint32_t             pad[3];
+	DispatchIndirectArgs sortGroups;
+	DispatchIndirectArgs scanGroups;
+};
+static_assert(sizeof(SortArgs) == 56);
+static_assert(offsetof(SortArgs, sortGroups) == 32);
+static_assert(offsetof(SortArgs, scanGroups) == 44);
+
+// Between two dispatches of one sort.
+constexpr GlobalBarrier kDispatchToDispatch{
+    .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite};
+// An earlier sort on the queue may still be using the buffers only the sorter can name.
+constexpr GlobalBarrier kPreviousSortToThis{
+    .srcStage = Stage::ComputeShader | Stage::IndirectArgs, .srcAccess = Access::ShaderWrite | Access::IndirectArgs, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite};
+// The arguments are read both by the shaders and by the indirect dispatches.
+constexpr GlobalBarrier kArgsToSort{
+    .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader | Stage::IndirectArgs, .dstAccess = Access::ShaderRead | Access::IndirectArgs};
+
+// The dispatches reach their buffers through Addr, so the validation tracker only sees what is declared.
+ResourceAccess Declared(Buffer buffer, Access access)
+{
+	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = access};
+}
+
+}        // namespace
+
+Result<RadixSorter> RadixSorter::Create(Device &device, uint32_t maxElements)
+{
+	RadixSorter sorter;
+	sorter.m_maxElements = maxElements;
+	if (Result<void> created = sorter.CreateResources(device); !created)
+	{
+		sorter.Destroy(device);
+		return std::unexpected(created.error());
+	}
+	return sorter;
+}
+
+Result<void> RadixSorter::CreateResources(Device &device)
+{
+	// Sizes are never zero, so a capacity of 0 still gets valid buffers.
+	const uint64_t elements   = std::max(m_maxElements, 1u);
+	const uint64_t workgroups = std::min<uint64_t>((elements + kWorkgroupSize - 1) / kWorkgroupSize, kMaxSortWorkgroups);
+	const uint64_t scanCount  = workgroups * kRadixSortBins;
+	const uint64_t scanGroups = (scanCount + kScanBlockSize - 1) / kScanBlockSize;
+	const uint64_t pairsSize  = elements * 2 * sizeof(uint32_t);
+
+	// The pairs buffers are the largest, and the shaders reach every byte of them through one Addr.
+	const uint64_t maxAddrOffset = device.capabilities().limits.maxAddrOffset;
+	if (pairsSize > maxAddrOffset)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("radix sort of {} elements needs {} bytes in one buffer, and an Addr reaches {}", m_maxElements, pairsSize, maxAddrOffset)});
+	}
+
+	struct BufferToCreate
+	{
+		Buffer    &buffer;
+		BufferDesc desc;
+	};
+	const std::array buffers{
+	    BufferToCreate{m_pairs[0], {.size = pairsSize, .usage = BufferUsage::ShaderWrite, .label = "radix-sort pairs 0"}},
+	    BufferToCreate{m_pairs[1], {.size = pairsSize, .usage = BufferUsage::ShaderWrite, .label = "radix-sort pairs 1"}},
+	    BufferToCreate{m_count, {.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort count"}},
+	    BufferToCreate{m_sortedValues, {.size = elements * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort values"}},
+	    BufferToCreate{m_args, {.size = sizeof(SortArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "radix-sort args"}},
+	    BufferToCreate{m_histograms, {.size = scanCount * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort histograms"}},
+	    BufferToCreate{m_blockSums, {.size = scanGroups * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort block sums"}},
+	};
+	for (const BufferToCreate &toCreate : buffers)
+	{
+		Result<Buffer> buffer = device.createBuffer(toCreate.desc);
+		if (!buffer)
+		{
+			return std::unexpected(buffer.error());
+		}
+		toCreate.buffer = *buffer;
+	}
+
+	Result<ShaderLibrary> library = device.loadShaderLibrary(embedded::kRadixSortLibrary, "radix-sort");
+	if (!library)
+	{
+		return std::unexpected(library.error());
+	}
+
+	struct PipelineToCreate
+	{
+		Pipeline   &pipeline;
+		const char *entry;
+	};
+	const std::array pipelines{
+	    PipelineToCreate{m_writeSortArgs, "writeSortArgs"},
+	    PipelineToCreate{m_histogram, "histogram"},
+	    PipelineToCreate{m_scanBlocks, "scanBlocks"},
+	    PipelineToCreate{m_scanBlockSums, "scanBlockSums"},
+	    PipelineToCreate{m_addBlockOffsets, "addBlockOffsets"},
+	    PipelineToCreate{m_scatterPairs, "scatterPairs"},
+	    PipelineToCreate{m_scatterValues, "scatterValues"},
+	};
+	Result<void> result;
+	for (const PipelineToCreate &toCreate : pipelines)
+	{
+		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {*library, toCreate.entry}, .label = toCreate.entry});
+		if (!pipeline)
+		{
+			result = std::unexpected(pipeline.error());
+			break;
+		}
+		toCreate.pipeline = *pipeline;
+	}
+	device.destroy(*library);
+	return result;
+}
+
+void RadixSorter::Destroy(Device &device)
+{
+	// A failed Create leaves null handles, which destroy does not accept.
+	for (Buffer buffer : {m_pairs[0], m_pairs[1], m_count, m_sortedValues, m_args, m_histograms, m_blockSums})
+	{
+		if (buffer.bits != 0)
+		{
+			device.destroy(buffer);
+		}
+	}
+	for (Pipeline pipeline : {m_writeSortArgs, m_histogram, m_scanBlocks, m_scanBlockSums, m_addBlockOffsets, m_scatterPairs, m_scatterValues})
+	{
+		if (pipeline.bits != 0)
+		{
+			device.destroy(pipeline);
+		}
+	}
+}
+
+void RadixSorter::Record(Device &device, CommandList &list)
+{
+	RadixSortRoot root{
+	    .args        = device.address(m_args),
+	    .count       = device.address(m_count),
+	    .histograms  = device.address(m_histograms),
+	    .blockSums   = device.address(m_blockSums),
+	    .maxElements = m_maxElements,
+	};
+	const Addr sortGroups = root.args + offsetof(SortArgs, sortGroups);
+	const Addr scanGroups = root.args + offsetof(SortArgs, scanGroups);
+
+	constexpr Access kRead      = Access::ShaderRead;
+	constexpr Access kWrite     = Access::ShaderWrite;
+	constexpr Access kReadWrite = Access::ShaderRead | Access::ShaderWrite;
+
+	const auto barrier = [&list](const GlobalBarrier &global) {
+		list.barrier(std::array{global});
+	};
+	const auto bind = [&list, &root](Pipeline pipeline) {
+		list.setPipeline(pipeline);
+		list.pushRoot(root);
+	};
+
+	barrier(kPreviousSortToThis);
+	bind(m_writeSortArgs);
+	list.declareAccess(std::array{Declared(m_count, kRead), Declared(m_args, kWrite)});
+	list.dispatch(1, 1, 1);
+	barrier(kArgsToSort);
+
+	for (uint32_t pass = 0; pass < kPasses; ++pass)
+	{
+		const bool isLastPass = pass == kPasses - 1;
+
+		const Buffer input  = m_pairs[pass % 2];
+		const Buffer output = isLastPass ? m_sortedValues : m_pairs[(pass + 1) % 2];
+		root.shift          = pass * kBitsPerPass;
+		root.pairs          = device.address(input);
+		root.output         = device.address(output);
+
+		bind(m_histogram);
+		list.declareAccess(std::array{Declared(m_args, kRead), Declared(input, kRead), Declared(m_histograms, kWrite)});
+		list.dispatchIndirect(sortGroups);
+		barrier(kDispatchToDispatch);
+
+		bind(m_scanBlocks);
+		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_histograms, kReadWrite), Declared(m_blockSums, kWrite)});
+		list.dispatchIndirect(scanGroups);
+		barrier(kDispatchToDispatch);
+
+		bind(m_scanBlockSums);
+		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kReadWrite)});
+		list.dispatch(1, 1, 1);
+		barrier(kDispatchToDispatch);
+
+		bind(m_addBlockOffsets);
+		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kRead), Declared(m_histograms, kReadWrite)});
+		list.dispatchIndirect(scanGroups);
+		barrier(kDispatchToDispatch);
+
+		bind(isLastPass ? m_scatterValues : m_scatterPairs);
+		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_histograms, kRead), Declared(input, kRead), Declared(output, kWrite)});
+		list.dispatchIndirect(sortGroups);
+		if (!isLastPass)
+		{
+			barrier(kDispatchToDispatch);
+		}
+	}
+}
+
+}        // namespace msplat::rojo

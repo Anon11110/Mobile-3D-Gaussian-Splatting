@@ -1,0 +1,123 @@
+#pragma once
+
+#include "test_framework.h"
+#include <array>
+#include <cstring>
+#include <rojoRHI/RHI.h>
+#include <span>
+#include <vector>
+
+namespace msplat::rojo::test
+{
+
+// Owns a validating device for one test; the tests create few enough objects to destroy by hand.
+struct TestDevice
+{
+	rojoRHI::Device device;
+	bool            valid = false;
+
+	explicit TestDevice(uint32_t framesInFlight = 3)
+	{
+		rojoRHI::Result<rojoRHI::Device> created = rojoRHI::createDevice({.validation = kValidation, .framesInFlight = framesInFlight, .label = "rojo-tests"});
+		if (!created)
+		{
+			std::cerr << "createDevice: " << created.error().message << std::endl;
+			return;
+		}
+		device = *created;
+		valid  = true;
+	}
+	~TestDevice()
+	{
+		if (valid)
+		{
+			rojoRHI::destroyDevice(device);
+		}
+	}
+
+#ifdef NDEBUG
+	static constexpr bool kValidation = false;
+#else
+	static constexpr bool kValidation = true;
+#endif
+};
+
+// Submits one graphics list, which signals `value` on `fence`, and ends the frame.
+inline void Submit(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Fence fence, uint64_t value)
+{
+	list.end();
+	const std::array signal{rojoRHI::FenceValue{fence, value}};
+	device.queue(rojoRHI::QueueType::Graphics).submit(std::array{list}, {}, signal);
+	device.endFrame();
+}
+
+// Submits the only list on a new fence and waits for it.
+inline void SubmitAndWait(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Fence fence)
+{
+	Submit(device, list, fence, 1);
+	device.wait({fence, 1}, UINT64_MAX);
+}
+
+// Moves small amounts of test data in and out of GPU buffers, and destroys what it created.
+class Transfer
+{
+  public:
+	explicit Transfer(rojoRHI::Device &device) :
+	    m_device(device)
+	{}
+	Transfer(const Transfer &)            = delete;
+	Transfer &operator=(const Transfer &) = delete;
+	~Transfer()
+	{
+		for (rojoRHI::Buffer buffer : m_buffers)
+		{
+			m_device.destroy(buffer);
+		}
+	}
+
+	// Records a copy of `data` to the start of `dst`.
+	template <class T>
+	void Upload(rojoRHI::CommandList &list, std::span<const T> data, rojoRHI::Buffer dst)
+	{
+		if (data.empty())
+		{
+			return;
+		}
+		rojoRHI::Buffer staging = Create(data.size_bytes(), rojoRHI::Memory::Upload);
+		std::memcpy(m_device.cpuPointer(staging), data.data(), data.size_bytes());
+		list.copyBuffer(staging, 0, dst, 0, data.size_bytes());
+	}
+
+	// Records a copy of the first `size` bytes of `src`; read the result after the list completes.
+	rojoRHI::Buffer Readback(rojoRHI::CommandList &list, rojoRHI::Buffer src, uint64_t size)
+	{
+		rojoRHI::Buffer readback = Create(size, rojoRHI::Memory::Readback);
+		list.copyBuffer(src, 0, readback, 0, size);
+		return readback;
+	}
+
+	template <class T>
+	std::vector<T> Read(rojoRHI::Buffer readback, size_t count)
+	{
+		std::vector<T> result(count);
+		std::memcpy(result.data(), m_device.cpuPointer(readback), count * sizeof(T));
+		return result;
+	}
+
+  private:
+	rojoRHI::Buffer Create(uint64_t size, rojoRHI::Memory memory)
+	{
+		m_buffers.push_back(m_device.createBuffer({.size = size, .memory = memory, .label = "transfer"}).value());
+		return m_buffers.back();
+	}
+
+	rojoRHI::Device             &m_device;
+	std::vector<rojoRHI::Buffer> m_buffers;
+};
+
+inline constexpr rojoRHI::GlobalBarrier kCopyToCompute{
+    .srcStage = rojoRHI::Stage::Copy, .srcAccess = rojoRHI::Access::CopyWrite, .dstStage = rojoRHI::Stage::ComputeShader, .dstAccess = rojoRHI::Access::ShaderRead | rojoRHI::Access::ShaderWrite};
+inline constexpr rojoRHI::GlobalBarrier kComputeToCopy{
+    .srcStage = rojoRHI::Stage::ComputeShader, .srcAccess = rojoRHI::Access::ShaderWrite, .dstStage = rojoRHI::Stage::Copy, .dstAccess = rojoRHI::Access::CopyRead};
+
+}        // namespace msplat::rojo::test
