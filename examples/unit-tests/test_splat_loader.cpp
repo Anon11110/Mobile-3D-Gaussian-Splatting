@@ -8,6 +8,7 @@
 #include <msplat/core/timer.h>
 #include <msplat/engine/splat/splat_loader.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -241,4 +242,60 @@ TEST(splat_loader_sh_degree_3)
 TEST(splat_loader_sh_72_values)
 {
 	return CheckShLoad(72, 3);
+}
+
+// Destroys loaders at varying moments while their worker goes back to sleep after a load,
+// where a shutdown wakeup that is not synchronized with the wait gets lost
+TEST(splat_loader_destroy_after_load)
+{
+	using namespace std::chrono_literals;
+
+	std::promise<void> done;
+	std::future<void>  finished = done.get_future();
+
+	// Nothing in the thread refers to this frame, so it can be abandoned if a destructor never returns
+	std::thread runner([done = std::move(done)]() mutable {
+		const auto stop = std::chrono::steady_clock::now() + 2s;
+
+		auto destroyLoaders = [stop] {
+			for (uint32_t i = 0; std::chrono::steady_clock::now() < stop; ++i)
+			{
+				msplat::engine::SplatLoader loader;
+
+				// Fails on the extension alone: no file access and no logging
+				auto future = loader.Load("shutdown.unsupported");
+				while (future.wait_for(0s) != std::future_status::ready)
+				{
+				}
+
+				// Sweep the destruction over the first 10 microseconds after the load
+				const auto destroyAt = std::chrono::steady_clock::now() + std::chrono::nanoseconds(i % 100 * 100);
+				while (std::chrono::steady_clock::now() < destroyAt)
+				{
+				}
+			}
+		};
+
+		// A single thread can run for the whole time without hitting the window, so use several
+		std::vector<std::thread> threads;
+		for (uint32_t i = 0; i < 4; ++i)
+		{
+			threads.emplace_back(destroyLoaders);
+		}
+		for (auto &thread : threads)
+		{
+			thread.join();
+		}
+		done.set_value();
+	});
+
+	if (finished.wait_for(10s) != std::future_status::ready)
+	{
+		LOG_WARNING("SplatLoader destructor did not return");
+		runner.detach();
+		return false;
+	}
+
+	runner.join();
+	return true;
 }

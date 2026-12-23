@@ -406,7 +406,11 @@ class SplatLoader::Impl
 
 	~Impl()
 	{
-		shouldStop.store(true);
+		// Set under the lock, or the worker can miss the wakeup between testing the flag and blocking
+		{
+			std::lock_guard<std::mutex> lock(queueMutex);
+			shouldStop.store(true);
+		}
 		queueCV.notify_all();
 		if (workerThread.joinable())
 		{
