@@ -91,6 +91,11 @@ bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer,
 		Queue graphics = device.queue(QueueType::Graphics);
 		graphics.submit(std::array{list});
 		graphics.present(swapchain);
+		renderer.JoinCompute(device);
+	}
+	else
+	{
+		renderer.DropLastResult();
 	}
 	device.endFrame();
 	return acquired;

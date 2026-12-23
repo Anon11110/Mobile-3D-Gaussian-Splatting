@@ -158,6 +158,11 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			options.timings = true;
 			continue;
 		}
+		if (name == "--async")
+		{
+			options.splats.asyncCompute = true;
+			continue;
+		}
 		if (name == "--orbit")
 		{
 			options.orbit = true;

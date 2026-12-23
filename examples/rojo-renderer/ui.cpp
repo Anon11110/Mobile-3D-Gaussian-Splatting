@@ -44,6 +44,8 @@ void BuildSortChoice(SplatSettings &settings)
 	ImGui::SameLine();
 	ImGui::RadioButton("SubgroupOptimized", &variant, static_cast<int>(RadixSorter::ShaderVariant::SubgroupOptimized));
 	settings.sortVariant = static_cast<RadixSorter::ShaderVariant>(variant);
+
+	ImGui::Checkbox("Async Compute", &settings.asyncCompute);
 }
 
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.

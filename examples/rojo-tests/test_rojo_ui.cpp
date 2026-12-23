@@ -333,7 +333,7 @@ namespace
 {
 
 // Where the model controls are, with the window as PanelTarget places it. The first model is open.
-constexpr float kShift       = -110.0f;        // The window's top is 100 above the target's
+constexpr float kShift       = -87.0f;        // The window's top is 100 above the target's, and the sort has a row more
 constexpr float kLoadX       = 304.0f;
 constexpr float kLoadY       = 453.0f + kShift;
 constexpr float kComboX      = 138.0f;

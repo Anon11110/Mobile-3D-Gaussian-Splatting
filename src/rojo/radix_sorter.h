@@ -32,6 +32,16 @@ class RadixSorter
 	                                           ShaderVariant variant = ShaderVariant::Portable);
 	void                                Destroy(rojoRHI::Device &device);
 
+	// A second Count and SortedValues, so that one set can be read while the next is sorted. SetSlot picks the
+	// set that Count, SortedValues and Record use; it is 0 until then. AddSlot does nothing when there is one.
+	// When it fails, nothing is added.
+	rojoRHI::Result<void> AddSlot(rojoRHI::Device &device);
+	void                  RemoveSlot(rojoRHI::Device &device);
+	void                  SetSlot(uint32_t slot)
+	{
+		m_slot = slot;
+	}
+
 	// Inputs, written by shaders or copies before Record: uint2(key, value) pairs and one uint count.
 	// The caller makes those writes visible to compute shader reads. The sort overwrites the pairs.
 	// A later write into them also needs a barrier from ComputeShader to the writing stage.
@@ -42,13 +52,13 @@ class RadixSorter
 	}
 	rojoRHI::Buffer Count() const
 	{
-		return m_count;
+		return m_count[m_slot];
 	}
 	// Output: the values in key order. Record ends without a barrier for them: the caller makes them
 	// visible to the stages that read them, and orders the next Record after those reads.
 	rojoRHI::Buffer SortedValues() const
 	{
-		return m_sortedValues;
+		return m_sortedValues[m_slot];
 	}
 
 	// Records the sort on a graphics or compute list, outside a render pass.
@@ -62,8 +72,9 @@ class RadixSorter
 	SortMethod                     m_method      = SortMethod::Prescan;
 	ShaderVariant                  m_variant     = ShaderVariant::Portable;
 	std::array<rojoRHI::Buffer, 2> m_pairs;
-	rojoRHI::Buffer                m_count;
-	rojoRHI::Buffer                m_sortedValues;
+	std::array<rojoRHI::Buffer, 2> m_count;               // Per slot
+	std::array<rojoRHI::Buffer, 2> m_sortedValues;        // Per slot
+	uint32_t                       m_slot = 0;
 	rojoRHI::Buffer                m_args;
 	rojoRHI::Buffer                m_histograms;
 	rojoRHI::Buffer                m_blockSums;

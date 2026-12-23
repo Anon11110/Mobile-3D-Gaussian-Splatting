@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <rojoRHI/RHI.h>
 
@@ -33,6 +34,15 @@ class TransmittanceRaster
 	// a call that succeeds.
 	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent);
 
+	// A second DrawArgs, so that one can be read while the next is written. SetSlot picks the one that
+	// WriteDrawArgs, Rasterize and DrawArgs use; it is 0 until then. When AddSlot fails, nothing is added.
+	rojoRHI::Result<void> AddSlot(rojoRHI::Device &device);
+	void                  RemoveSlot(rojoRHI::Device &device);
+	void                  SetSlot(uint32_t slot)
+	{
+		m_slot = slot;
+	}
+
 	// Records the compute pass that splits the visible splats into one draw per chunk, outside a render pass.
 	// `count`: one uint, the number of visible splats. The caller makes it visible to compute shader reads,
 	// orders this write after earlier reads of DrawArgs, and makes DrawArgs visible to IndirectArgs and to
@@ -55,25 +65,27 @@ class TransmittanceRaster
 	// number of splats nearer than the chunk's.
 	rojoRHI::Buffer DrawArgs() const
 	{
-		return m_drawArgs;
+		return m_drawArgs[m_slot];
 	}
 
   private:
 	rojoRHI::Result<void> CreateResources(rojoRHI::Device &device, rojoRHI::Format targetFormat);
+	rojoRHI::Result<void> CreateDrawArgs(rojoRHI::Device &device, uint32_t slot);
 	void                  DestroyTextures(rojoRHI::Device &device);
 
-	rojoRHI::Format    m_format = rojoRHI::Format::Undefined;
-	rojoRHI::Pipeline  m_writeDrawArgs;
-	rojoRHI::Pipeline  m_splats;
-	rojoRHI::Pipeline  m_markSaturated;
-	rojoRHI::Pipeline  m_composite;
-	rojoRHI::Buffer    m_quadIndices;
-	rojoRHI::Buffer    m_drawArgs;
-	rojoRHI::Extent2D  m_extent{};
-	rojoRHI::Texture   m_accumulation;
-	rojoRHI::ViewIndex m_accumulationView{};
-	rojoRHI::Texture   m_depthStencil;
-	uint32_t           m_chunkCount = 1;        // As last given to WriteDrawArgs
+	rojoRHI::Format                m_format = rojoRHI::Format::Undefined;
+	rojoRHI::Pipeline              m_writeDrawArgs;
+	rojoRHI::Pipeline              m_splats;
+	rojoRHI::Pipeline              m_markSaturated;
+	rojoRHI::Pipeline              m_composite;
+	rojoRHI::Buffer                m_quadIndices;
+	std::array<rojoRHI::Buffer, 2> m_drawArgs;        // Per slot
+	rojoRHI::Extent2D              m_extent{};
+	rojoRHI::Texture               m_accumulation;
+	rojoRHI::ViewIndex             m_accumulationView{};
+	rojoRHI::Texture               m_depthStencil;
+	std::array<uint32_t, 2>        m_chunkCount{1, 1};        // Per slot, as last given to WriteDrawArgs
+	uint32_t                       m_slot = 0;
 };
 
 }        // namespace msplat::rojo

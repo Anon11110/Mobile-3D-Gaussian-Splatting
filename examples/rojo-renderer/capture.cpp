@@ -4,6 +4,7 @@
 #include "ppm.h"
 #include "timings.h"
 #include "view.h"
+#include <algorithm>
 #include <array>
 #include <format>
 #include <iostream>
@@ -39,13 +40,16 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 	}
 	Result<void> resized;
 	FrameTimings timings(options.timings);
+	// With the compute queue a frame shows what the one before found. One more frame, with the last camera,
+	// shows that camera.
+	const uint32_t drawn = frames + (settings.UsesComputeQueue() ? 1 : 0);
 	// As in the window, a frame waits only for the one that had its frame slot, so frames overlap
-	for (uint32_t frame = 0; frame < frames; ++frame)
+	for (uint32_t frame = 0; frame < drawn; ++frame)
 	{
-		const bool last = frame + 1 == frames;
+		const bool last = frame + 1 == drawn;
 		if (options.orbit)
 		{
-			PlaceOrbitCamera(camera, options, frame);
+			PlaceOrbitCamera(camera, options, std::min(frame, frames - 1));
 		}
 		if (ui)
 		{
@@ -75,6 +79,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 
 		const std::array signal{FenceValue{fence, 1}};
 		device.queue(QueueType::Graphics).submit(std::array{list}, {}, std::span(signal).first(last ? 1 : 0));
+		renderer.JoinCompute(device);
 		device.endFrame();
 	}
 	if (!resized)

@@ -53,14 +53,23 @@ class SplatPrecompute
 	// degree 0 limit only, so the caller checks the limit for its scene's degree.
 	static uint32_t MaxSplats(const rojoRHI::Device &device, uint32_t shDegree);
 
+	// A second set of the outputs, so that one can be read while the next is written. SetSlot picks the set
+	// that RasterSplats, DrawArgs and Record use; it is 0 until then. When AddSlot fails, nothing is added.
+	rojoRHI::Result<void> AddSlot(rojoRHI::Device &device);
+	void                  RemoveSlot(rojoRHI::Device &device);
+	void                  SetSlot(uint32_t slot)
+	{
+		m_slot = slot;
+	}
+
 	// Outputs: one RasterSplat per visible splat, and one DrawIndexedIndirectArgs that draws them.
 	rojoRHI::Buffer RasterSplats() const
 	{
-		return m_rasterSplats;
+		return m_rasterSplats[m_slot];
 	}
 	rojoRHI::Buffer DrawArgs() const
 	{
-		return m_drawArgs;
+		return m_drawArgs[m_slot];
 	}
 
 	// Records the pass on a graphics or compute list, outside a render pass. inputs.count is at most maxSplats
@@ -79,11 +88,15 @@ class SplatPrecompute
 	            bool keepOrder = false);
 
   private:
+	// The outputs of one slot, made together
+	rojoRHI::Result<void> CreateOutputs(rojoRHI::Device &device, uint32_t slot);
+
 	uint32_t                         m_maxSplats = 0;
 	std::array<rojoRHI::Pipeline, 4> m_precompute;        // One per SH degree
 	rojoRHI::Pipeline                m_writeDrawArgs;
-	rojoRHI::Buffer                  m_rasterSplats;
-	rojoRHI::Buffer                  m_drawArgs;
+	std::array<rojoRHI::Buffer, 2>   m_rasterSplats;        // Per slot
+	std::array<rojoRHI::Buffer, 2>   m_drawArgs;            // Per slot
+	uint32_t                         m_slot = 0;
 };
 
 }        // namespace msplat::rojo

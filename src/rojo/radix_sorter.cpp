@@ -111,8 +111,8 @@ Result<void> RadixSorter::CreateResources(Device &device)
 	const std::array buffers{
 	    BufferToCreate{m_pairs[0], {.size = pairsSize, .usage = BufferUsage::ShaderWrite, .label = "radix-sort pairs 0"}},
 	    BufferToCreate{m_pairs[1], {.size = pairsSize, .usage = BufferUsage::ShaderWrite, .label = "radix-sort pairs 1"}},
-	    BufferToCreate{m_count, {.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort count"}},
-	    BufferToCreate{m_sortedValues, {.size = elements * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort values"}},
+	    BufferToCreate{m_count[0], {.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort count"}},
+	    BufferToCreate{m_sortedValues[0], {.size = elements * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort values"}},
 	    BufferToCreate{m_args, {.size = sizeof(SortArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "radix-sort args"}},
 	    BufferToCreate{m_histograms, {.size = scanCount * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort histograms"}},
 	    BufferToCreate{m_blockSums, {.size = scanGroups * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort block sums"}},
@@ -194,7 +194,8 @@ Result<void> RadixSorter::CreateResources(Device &device)
 void RadixSorter::Destroy(Device &device)
 {
 	// A failed Create leaves null handles, which destroy does not accept.
-	for (Buffer buffer : {m_pairs[0], m_pairs[1], m_count, m_sortedValues, m_args, m_histograms, m_blockSums})
+	RemoveSlot(device);
+	for (Buffer buffer : {m_pairs[0], m_pairs[1], m_count[0], m_sortedValues[0], m_args, m_histograms, m_blockSums})
 	{
 		if (buffer.bits != 0)
 		{
@@ -210,11 +211,47 @@ void RadixSorter::Destroy(Device &device)
 	}
 }
 
+Result<void> RadixSorter::AddSlot(Device &device)
+{
+	if (m_count[1].bits != 0)
+	{
+		return {};
+	}
+	const uint64_t size  = std::max(m_maxElements, 1u) * sizeof(uint32_t);
+	Result<Buffer> count = device.createBuffer({.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "radix-sort count 2"});
+	if (!count)
+	{
+		return std::unexpected(count.error());
+	}
+	Result<Buffer> sortedValues = device.createBuffer({.size = size, .usage = BufferUsage::ShaderWrite, .label = "radix-sort values 2"});
+	if (!sortedValues)
+	{
+		device.destroy(*count);
+		return std::unexpected(sortedValues.error());
+	}
+	m_count[1]        = *count;
+	m_sortedValues[1] = *sortedValues;
+	return {};
+}
+
+void RadixSorter::RemoveSlot(Device &device)
+{
+	for (Buffer *buffer : {&m_count[1], &m_sortedValues[1]})
+	{
+		if (buffer->bits != 0)
+		{
+			device.destroy(*buffer);
+			*buffer = {};
+		}
+	}
+	m_slot = 0;
+}
+
 void RadixSorter::Record(Device &device, CommandList &list)
 {
 	RadixSortRoot root{
 	    .args        = device.address(m_args),
-	    .count       = device.address(m_count),
+	    .count       = device.address(Count()),
 	    .histograms  = device.address(m_histograms),
 	    .blockSums   = device.address(m_blockSums),
 	    .maxElements = m_maxElements,
@@ -236,7 +273,7 @@ void RadixSorter::Record(Device &device, CommandList &list)
 
 	barrier(kPreviousSortToThis);
 	bind(m_writeSortArgs);
-	list.declareAccess(std::array{Declared(m_count, kRead), Declared(m_args, kWrite)});
+	list.declareAccess(std::array{Declared(Count(), kRead), Declared(m_args, kWrite)});
 	list.dispatch(1, 1, 1);
 	barrier(kArgsToSort);
 
@@ -245,7 +282,7 @@ void RadixSorter::Record(Device &device, CommandList &list)
 		const bool isLastPass = pass == kPasses - 1;
 
 		const Buffer input  = m_pairs[pass % 2];
-		const Buffer output = isLastPass ? m_sortedValues : m_pairs[(pass + 1) % 2];
+		const Buffer output = isLastPass ? SortedValues() : m_pairs[(pass + 1) % 2];
 		root.shift          = pass * kBitsPerPass;
 		root.pairs          = device.address(input);
 		root.output         = device.address(output);

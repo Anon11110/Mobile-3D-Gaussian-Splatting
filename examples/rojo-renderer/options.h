@@ -34,6 +34,8 @@ inline constexpr std::string_view kUsage =
     "                              cpu: on a worker thread; a window may draw an order a few frames old\n"
     "  --sort-method NAME          of --sort gpu: prescan (default) or integrated, for the scan\n"
     "  --sort-variant NAME         shaders of --sort gpu: portable (default) or subgroup\n"
+    "  --async                     precompute and sort on the compute queue with --sort gpu, while the frame\n"
+    "                              before is drawn; a capture draws one frame more\n"
     "  --timings                   print the median GPU time of each pass at the end\n"
     "  --help                      print this and exit\n";
 

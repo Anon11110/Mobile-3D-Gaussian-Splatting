@@ -44,10 +44,24 @@ struct SplatSettings
 	// The CPU sort is asynchronous, and a frame may draw the order of an earlier camera. With this, every frame
 	// waits for the order of its own.
 	bool waitForSort = false;
+	// Precompute and sort on the compute queue, while the graphics queue draws what the frame before found. For
+	// Hardware and TransmittanceCulling with the GPU sort; it has no effect otherwise.
+	bool asyncCompute = false;
+
+	bool UsesComputeQueue() const
+	{
+		return asyncCompute && technique != SplatTechnique::ComputeRaster && sort == SortDevice::Gpu;
+	}
 };
 
 // Records the splats of a frame: precompute, sort and draw, with the barriers between them. ComputeRaster has
 // passes of its own, and runs neither the precompute nor the sort of the other two.
+//
+// With asyncCompute, a frame draws what the frame before found, camera and model placements included, and
+// Prepare submits its own precompute and sort to the compute queue. So a frame is Resize, beginFrame, Prepare,
+// Rasterize and Draw, the submission of the caller's list, and JoinCompute, then endFrame. A frame that cannot
+// draw what the one before found runs both on the caller's list and draws its own: the first one, and one after
+// another technique, target size, sort or set of splats, after DropLastResult, or after a new GPU sorter.
 class SplatRenderer
 {
   public:
@@ -59,6 +73,8 @@ class SplatRenderer
 	// the step that can fail: textures, views, buffers or pipelines could not be created. Nothing is left half
 	// made then, a later call may succeed, and Prepare, Rasterize and Draw must wait for one that does. A GPU
 	// sorter that could not be replaced stays as it was.
+	// The first call that chooses asyncCompute, where it has an effect, also makes a second set of what the draw
+	// reads.
 	// The CPU sort needs `positions`, those of the splats Prepare will be given, in their order. They are kept
 	// from the first call that chooses the CPU, and stay alive until Destroy. Their values may change between
 	// frames, as SplatScene::SetMatrix changes them; their number may not.
@@ -72,6 +88,8 @@ class SplatRenderer
 	// maxSplats and SplatPrecompute::MaxSplats(device, inputs.shDegree). The caller makes the inputs visible
 	// to compute shader reads. The call orders itself after earlier frames on the queue, including their draws
 	// and their copies out of the buffers below.
+	// With asyncCompute, call it at most once per device frame. The compute queue reads the inputs, so they are
+	// visible to it: written by the CPU, or before an earlier frame's JoinCompute.
 	void Prepare(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame,
 	             const SplatSettings &settings = {});
 
@@ -84,6 +102,17 @@ class SplatRenderer
 	// Rasterize for another technique than Hardware, inside a render pass, after setting its viewport and
 	// scissor to the whole attachment. The caller's barrier for the attachment covers colour reads and writes.
 	void Draw(rojoRHI::Device &device, rojoRHI::CommandList &list);
+
+	// Call once the list given to Prepare is submitted, after presenting, and before endFrame. It makes the
+	// later work of the graphics queue wait for what Prepare submitted to the compute queue. Nothing happens
+	// without asyncCompute.
+	void JoinCompute(rojoRHI::Device &device);
+
+	// The next Prepare does not draw what the last one found. For a device frame that draws nothing.
+	void DropLastResult()
+	{
+		m_last.reset();
+	}
 
 	// The CPU sort's times, if the last Prepare used it.
 	std::optional<CpuSortTimes> CpuTimes() const
@@ -101,11 +130,11 @@ class SplatRenderer
 		return m_compute;
 	}
 
-	// What Prepare wrote for Hardware and TransmittanceCulling, for reading back: the number of splats to draw,
-	// their RasterSplat indices farthest first, and the RasterSplat records. With the GPU sort these are the
-	// visible splats. With the CPU sort they are all splats, record i is that of splat i, and a culled splat's
-	// record draws nothing. All are last written by compute shaders, except the CPU sort's indices, which are
-	// already visible to copy reads; the caller adds the barrier to its own reads.
+	// What the last Prepare found for Draw, for Hardware and TransmittanceCulling, for reading back: the number of
+	// splats to draw, their RasterSplat indices farthest first, and the RasterSplat records. With the GPU sort these
+	// are the visible splats. With the CPU sort they are all splats, record i is that of splat i, and a culled
+	// splat's record draws nothing. All are last written by compute shaders, except the CPU sort's indices, which
+	// are already visible to copy reads; the caller adds the barrier to its own reads.
 	rojoRHI::Buffer VisibleCount() const
 	{
 		return m_sorter.Count();
@@ -120,6 +149,21 @@ class SplatRenderer
 	}
 
   private:
+	// What Prepare found, and what has to be the same for the next frame to draw it
+	struct LastResult
+	{
+		SplatTechnique technique;
+		float          viewport[2];
+		rojoRHI::Addr  positions;
+		uint32_t       count;
+	};
+
+	bool                  LastResultFits(const SplatInputs &inputs, const SplatFrame &frame) const;
+	void                  SetSlot(uint32_t slot);
+	rojoRHI::Result<void> AddSecondSlot(rojoRHI::Device &device);
+	// Precompute and sort, on the caller's list or on a compute list
+	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, bool computeQueue);
+
 	SplatPrecompute            m_precompute;
 	RadixSorter                m_sorter;
 	CpuSort                    m_cpu;        // Not made before the CPU sort is first chosen
@@ -132,6 +176,15 @@ class SplatRenderer
 	SplatSettings              m_settings;                                                  // Of the last Prepare
 	SplatInputs                m_inputs{};                                                  // Of the last Prepare for ComputeRaster
 	SplatFrame                 m_frame{};
+
+	// For asyncCompute. The fences exist once there is a second slot.
+	rojoRHI::Fence            m_computeDone;         // Signalled by the compute queue
+	rojoRHI::Fence            m_graphicsDone;        // Signalled by JoinCompute
+	uint64_t                  m_computeValue  = 0;
+	uint64_t                  m_graphicsValue = 0;
+	std::optional<LastResult> m_last;        // In slot m_latest
+	uint32_t                  m_latest = 0;
+	bool                      m_join   = false;        // The last Prepare wants a JoinCompute
 };
 
 }        // namespace msplat::rojo

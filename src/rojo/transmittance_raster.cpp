@@ -148,13 +148,33 @@ Result<void> TransmittanceRaster::CreateResources(Device &device, Format targetF
 	}
 	m_quadIndices = *quadIndices;
 
+	return CreateDrawArgs(device, 0);
+}
+
+Result<void> TransmittanceRaster::CreateDrawArgs(Device &device, uint32_t slot)
+{
 	Result<Buffer> drawArgs = device.createBuffer({.size = kMaxChunks * sizeof(DrawIndexedIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "chunk draw arguments"});
 	if (!drawArgs)
 	{
 		return std::unexpected(drawArgs.error());
 	}
-	m_drawArgs = *drawArgs;
+	m_drawArgs[slot] = *drawArgs;
 	return {};
+}
+
+Result<void> TransmittanceRaster::AddSlot(Device &device)
+{
+	return CreateDrawArgs(device, 1);
+}
+
+void TransmittanceRaster::RemoveSlot(Device &device)
+{
+	if (m_drawArgs[1].bits != 0)
+	{
+		device.destroy(m_drawArgs[1]);
+		m_drawArgs[1] = {};
+	}
+	m_slot = 0;
 }
 
 void TransmittanceRaster::Destroy(Device &device)
@@ -172,7 +192,8 @@ void TransmittanceRaster::Destroy(Device &device)
 		destroy(pipeline);
 	}
 	destroy(m_quadIndices);
-	destroy(m_drawArgs);
+	RemoveSlot(device);
+	destroy(m_drawArgs[0]);
 }
 
 void TransmittanceRaster::DestroyTextures(Device &device)
@@ -231,13 +252,14 @@ Result<void> TransmittanceRaster::Resize(Device &device, Extent2D extent)
 
 void TransmittanceRaster::WriteDrawArgs(Device &device, CommandList &list, Buffer count, uint32_t chunkCount)
 {
-	m_chunkCount = std::clamp(chunkCount, 1u, kMaxChunks);
+	const uint32_t chunks = std::clamp(chunkCount, 1u, kMaxChunks);
+	m_chunkCount[m_slot]  = chunks;
 
 	list.setPipeline(m_writeDrawArgs);
-	list.pushRoot(ChunkArgsRoot{.count = device.address(count), .drawArgs = device.address(m_drawArgs), .chunkCount = m_chunkCount});
+	list.pushRoot(ChunkArgsRoot{.count = device.address(count), .drawArgs = device.address(DrawArgs()), .chunkCount = chunks});
 	const std::array accesses{
 	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderRead},
-	    ResourceAccess{.buffer = m_drawArgs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
+	    ResourceAccess{.buffer = DrawArgs(), .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
 	list.declareAccess(accesses);
 	list.dispatch(1, 1, 1);
 }
@@ -267,15 +289,15 @@ void TransmittanceRaster::Rasterize(Device &device, CommandList &list, Buffer so
 	    ResourceAccess{.buffer = sortedIndices, .stage = Stage::VertexShader, .access = Access::ShaderRead},
 	    ResourceAccess{.buffer = rasterSplats, .stage = Stage::VertexShader, .access = Access::ShaderRead},
 	    ResourceAccess{.buffer = count, .stage = Stage::VertexShader, .access = Access::ShaderRead},
-	    ResourceAccess{.buffer = m_drawArgs, .stage = Stage::VertexShader, .access = Access::ShaderRead}};
+	    ResourceAccess{.buffer = DrawArgs(), .stage = Stage::VertexShader, .access = Access::ShaderRead}};
 	const std::array accumulationRead{ResourceAccess{.texture = m_accumulation, .stage = Stage::FragmentShader, .access = Access::ShaderRead}};
 
-	ChunkSplatRoot root{.sortedIndices = device.address(sortedIndices), .splats = device.address(rasterSplats), .count = device.address(count), .drawArgs = device.address(m_drawArgs)};
+	ChunkSplatRoot root{.sortedIndices = device.address(sortedIndices), .splats = device.address(rasterSplats), .count = device.address(count), .drawArgs = device.address(DrawArgs())};
 
-	for (uint32_t chunk = 0; chunk < m_chunkCount; ++chunk)
+	for (uint32_t chunk = 0; chunk < m_chunkCount[m_slot]; ++chunk)
 	{
 		const bool first = chunk == 0;
-		const bool last  = chunk + 1 == m_chunkCount;
+		const bool last  = chunk + 1 == m_chunkCount[m_slot];
 
 		const std::array colors{ColorAttachment{.texture = m_accumulation, .load = first ? LoadOp::Clear : LoadOp::Load, .clear = {0.0f, 0.0f, 0.0f, 1.0f}}};
 		list.beginRenderPass({.colors = colors,
@@ -290,7 +312,7 @@ void TransmittanceRaster::Rasterize(Device &device, CommandList &list, Buffer so
 		root.chunk = chunk;
 		list.pushRoot(root);
 		list.declareAccess(splatReads);
-		list.drawIndexedIndirect(m_quadIndices, IndexType::UInt32, device.address(m_drawArgs, chunk * sizeof(DrawIndexedIndirectArgs)), 1);
+		list.drawIndexedIndirect(m_quadIndices, IndexType::UInt32, device.address(DrawArgs(), chunk * sizeof(DrawIndexedIndirectArgs)), 1);
 		list.endRenderPass();
 
 		if (last)

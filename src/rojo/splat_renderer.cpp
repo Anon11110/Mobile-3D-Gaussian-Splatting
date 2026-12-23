@@ -19,6 +19,12 @@ constexpr GlobalBarrier kFrameStart{
     .srcAccess = Access::CopyWrite | Access::ShaderWrite | Access::IndirectArgs,
     .dstStage  = Stage::Copy | Stage::ComputeShader,
     .dstAccess = Access::CopyWrite | Access::ShaderRead | Access::ShaderWrite};
+// The same on a compute list, which has no vertex shader. The draws of earlier frames are behind a fence.
+constexpr GlobalBarrier kComputeFrameStart{
+    .srcStage  = Stage::Copy | Stage::ComputeShader | Stage::IndirectArgs,
+    .srcAccess = Access::CopyWrite | Access::ShaderWrite | Access::IndirectArgs,
+    .dstStage  = Stage::Copy | Stage::ComputeShader,
+    .dstAccess = Access::CopyWrite | Access::ShaderRead | Access::ShaderWrite};
 // The sort reads the pairs and the count.
 constexpr GlobalBarrier kPrecomputeToSort{
     .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite};
@@ -108,6 +114,37 @@ void SplatRenderer::Destroy(Device &device)
 	m_raster.Destroy(device);
 	m_sorter.Destroy(device);
 	m_precompute.Destroy(device);
+	for (Fence fence : {m_computeDone, m_graphicsDone})
+	{
+		if (fence.bits != 0)
+		{
+			device.destroy(fence);
+		}
+	}
+}
+
+Result<void> SplatRenderer::AddSecondSlot(Device &device)
+{
+	Result<void> added = m_precompute.AddSlot(device);
+	if (added)
+	{
+		added = m_transmittance.AddSlot(device);
+	}
+	Result<Fence> computeDone  = added ? device.createFence(0, "splat compute done") : std::unexpected(added.error());
+	Result<Fence> graphicsDone = computeDone ? device.createFence(0, "splat draw done") : std::unexpected(computeDone.error());
+	if (!graphicsDone)
+	{
+		if (computeDone)
+		{
+			device.destroy(*computeDone);
+		}
+		m_transmittance.RemoveSlot(device);
+		m_precompute.RemoveSlot(device);
+		return std::unexpected(graphicsDone.error());
+	}
+	m_computeDone  = *computeDone;
+	m_graphicsDone = *graphicsDone;
+	return {};
 }
 
 Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatSettings &settings, const SplatPositions *positions)
@@ -131,17 +168,49 @@ Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatS
 		}
 		m_cpu = *std::move(cpu);
 	}
-	else if (settings.sort == SortDevice::Gpu && (settings.sortMethod != m_sortMethod || settings.sortVariant != m_sortVariant))
+
+	// What can fail is made before anything is replaced
+	std::optional<RadixSorter> replacement;
+	if (settings.sort == SortDevice::Gpu && (settings.sortMethod != m_sortMethod || settings.sortVariant != m_sortVariant))
 	{
 		Result<RadixSorter> sorter = RadixSorter::Create(device, m_maxSplats, settings.sortMethod, settings.sortVariant);
 		if (!sorter)
 		{
 			return std::unexpected(sorter.error());
 		}
+		replacement = *sorter;
+	}
+
+	const bool hasSecondSlot = m_computeDone.bits != 0;
+	if (settings.UsesComputeQueue() || hasSecondSlot)
+	{
+		RadixSorter &sorter = replacement ? *replacement : m_sorter;
+		Result<void> added  = sorter.AddSlot(device);
+		if (added && !hasSecondSlot)
+		{
+			added = AddSecondSlot(device);
+		}
+		if (!added)
+		{
+			if (replacement)
+			{
+				replacement->Destroy(device);
+			}
+			else if (!hasSecondSlot)
+			{
+				m_sorter.RemoveSlot(device);
+			}
+			return added;
+		}
+	}
+
+	if (replacement)
+	{
 		m_sorter.Destroy(device);        // Frames in flight keep it until they finish
-		m_sorter      = *sorter;
+		m_sorter      = *replacement;
 		m_sortMethod  = settings.sortMethod;
 		m_sortVariant = settings.sortVariant;
+		m_last.reset();        // The new sorter's buffers hold nothing
 	}
 
 	if (settings.technique == SplatTechnique::TransmittanceCulling)
@@ -151,19 +220,78 @@ Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatS
 	return {};
 }
 
+bool SplatRenderer::LastResultFits(const SplatInputs &inputs, const SplatFrame &frame) const
+{
+	// The records are in clip space for a target size, the sort and the draw arguments are for a technique, and
+	// other splats mean another scene
+	return m_last && m_last->technique == m_settings.technique && m_last->viewport[0] == frame.viewport[0] &&
+	       m_last->viewport[1] == frame.viewport[1] && m_last->positions.lo == inputs.positions.lo && m_last->positions.hi == inputs.positions.hi && m_last->count == inputs.count;
+}
+
+void SplatRenderer::SetSlot(uint32_t slot)
+{
+	m_precompute.SetSlot(slot);
+	m_sorter.SetSlot(slot);
+	m_transmittance.SetSlot(slot);
+}
+
 void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, const SplatSettings &settings)
 {
 	m_settings = settings;
+	m_join     = m_settings.UsesComputeQueue();
 	if (m_settings.technique == SplatTechnique::ComputeRaster)
 	{
 		m_inputs = inputs;
 		m_frame  = frame;
 		m_cpu.Invalidate();
+		m_last.reset();
 		return;
 	}
+	assert(!m_join || m_computeDone.bits != 0);
+
+	if (m_join && LastResultFits(inputs, frame))
+	{
+		// This frame's work goes to the other slot, once the draws of the frame before are done with it
+		const uint32_t drawn = m_latest;
+		m_latest             = 1 - drawn;
+		SetSlot(m_latest);
+		CommandList compute = device.acquireCommandList(QueueType::Compute, "splat compute");
+		Record(device, compute, inputs, frame, true);
+		compute.end();
+		device.queue(QueueType::Compute).submit(std::array{compute}, std::array{FenceValue{m_graphicsDone, m_graphicsValue}}, std::array{FenceValue{m_computeDone, ++m_computeValue}});
+		SetSlot(drawn);
+	}
+	else
+	{
+		m_latest = 0;
+		SetSlot(0);
+		Record(device, list, inputs, frame, false);
+	}
+
+	// Only what was prepared with the compute queue in use is followed by the signal that the next such frame
+	// waits for
+	m_last.reset();
+	if (m_join)
+	{
+		m_last = LastResult{m_settings.technique, {frame.viewport[0], frame.viewport[1]}, inputs.positions, inputs.count};
+	}
+}
+
+void SplatRenderer::JoinCompute(Device &device)
+{
+	if (!m_join)
+	{
+		return;
+	}
+	m_join = false;
+	device.queue(QueueType::Graphics).submit({}, std::array{FenceValue{m_computeDone, m_computeValue}}, std::array{FenceValue{m_graphicsDone, ++m_graphicsValue}});
+}
+
+void SplatRenderer::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, bool computeQueue)
+{
 	const bool cpu = m_settings.sort == SortDevice::Cpu;
 	// Also what orders a copy of a new CPU order after the earlier frames' reads of the old one
-	list.barrier(std::array{kFrameStart});
+	list.barrier(std::array{computeQueue ? kComputeFrameStart : kFrameStart});
 	list.beginScope("precompute");
 	m_precompute.Record(device, list, inputs, frame, m_sorter.Pairs(), m_sorter.Count(), cpu);
 	list.endScope();
@@ -186,7 +314,11 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	{
 		m_transmittance.WriteDrawArgs(device, list, m_sorter.Count(), m_settings.transmittance.chunkCount);
 	}
-	list.barrier(std::array{kSortToDraw});
+	// A compute list's results reach the draws through the fence that JoinCompute waits for
+	if (!computeQueue)
+	{
+		list.barrier(std::array{kSortToDraw});
+	}
 }
 
 void SplatRenderer::Rasterize(Device &device, CommandList &list)

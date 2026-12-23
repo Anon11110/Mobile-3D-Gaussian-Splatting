@@ -129,20 +129,47 @@ Result<SplatPrecompute> SplatPrecompute::Create(Device &device, uint32_t maxSpla
 	}
 	device.destroy(*library);
 
-	Result<Buffer> rasterSplats = device.createBuffer({.size = std::max(maxSplats, 1u) * sizeof(RasterSplat), .usage = BufferUsage::ShaderWrite, .label = "raster splats"});
+	if (Result<void> outputs = pass.CreateOutputs(device, 0); !outputs)
+	{
+		return fail(outputs.error());
+	}
+	return pass;
+}
+
+Result<void> SplatPrecompute::CreateOutputs(Device &device, uint32_t slot)
+{
+	Result<Buffer> rasterSplats = device.createBuffer({.size = std::max(m_maxSplats, 1u) * sizeof(RasterSplat), .usage = BufferUsage::ShaderWrite, .label = "raster splats"});
 	if (!rasterSplats)
 	{
-		return fail(rasterSplats.error());
+		return std::unexpected(rasterSplats.error());
 	}
-	pass.m_rasterSplats = *rasterSplats;
-
 	Result<Buffer> drawArgs = device.createBuffer({.size = sizeof(DrawIndexedIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "splat draw arguments"});
 	if (!drawArgs)
 	{
-		return fail(drawArgs.error());
+		device.destroy(*rasterSplats);
+		return std::unexpected(drawArgs.error());
 	}
-	pass.m_drawArgs = *drawArgs;
-	return pass;
+	m_rasterSplats[slot] = *rasterSplats;
+	m_drawArgs[slot]     = *drawArgs;
+	return {};
+}
+
+Result<void> SplatPrecompute::AddSlot(Device &device)
+{
+	return CreateOutputs(device, 1);
+}
+
+void SplatPrecompute::RemoveSlot(Device &device)
+{
+	for (Buffer *buffer : {&m_rasterSplats[1], &m_drawArgs[1]})
+	{
+		if (buffer->bits != 0)
+		{
+			device.destroy(*buffer);
+			*buffer = {};
+		}
+	}
+	m_slot = 0;
 }
 
 void SplatPrecompute::Destroy(Device &device)
@@ -159,8 +186,9 @@ void SplatPrecompute::Destroy(Device &device)
 		destroy(pipeline);
 	}
 	destroy(m_writeDrawArgs);
-	destroy(m_rasterSplats);
-	destroy(m_drawArgs);
+	RemoveSlot(device);
+	destroy(m_rasterSplats[0]);
+	destroy(m_drawArgs[0]);
 }
 
 void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, Buffer pairs, Buffer count, bool keepOrder)
@@ -179,7 +207,7 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 	root.shRest         = inputs.shRest;
 	root.meshIndices    = inputs.meshIndices;
 	root.modelMatrices  = inputs.modelMatrices;
-	root.rasterSplats   = device.address(m_rasterSplats);
+	root.rasterSplats   = device.address(RasterSplats());
 	root.pairs          = device.address(pairs);
 	root.count          = device.address(count);
 	root.splatCount     = inputs.count;
@@ -192,7 +220,7 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 	// accesses lets it check the barriers here and around the pass.
 	const std::array precomputeAccesses{
 	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
-	    ResourceAccess{.buffer = m_rasterSplats, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
+	    ResourceAccess{.buffer = RasterSplats(), .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
 	    ResourceAccess{.buffer = pairs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
 	// In splat order nothing writes the pairs
 	list.declareAccess(std::span(precomputeAccesses).first(keepOrder ? 2 : 3));
@@ -202,10 +230,10 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 	list.barrier(afterCount);
 
 	list.setPipeline(m_writeDrawArgs);
-	list.pushRoot(DrawArgsRoot{.count = device.address(count), .drawArgs = device.address(m_drawArgs)});
+	list.pushRoot(DrawArgsRoot{.count = device.address(count), .drawArgs = device.address(DrawArgs())});
 	const std::array drawArgsAccesses{
 	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderRead},
-	    ResourceAccess{.buffer = m_drawArgs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
+	    ResourceAccess{.buffer = DrawArgs(), .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
 	list.declareAccess(drawArgsAccesses);
 	list.dispatch(1, 1, 1);
 }

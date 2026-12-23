@@ -2,6 +2,7 @@
 
 add_executable(rojo-tests
     ${CMAKE_SOURCE_DIR}/rhi/tests/main.cpp
+    test_async_compute.cpp
     test_compute_raster.cpp
     test_cpu_sort.cpp
     test_device.cpp
