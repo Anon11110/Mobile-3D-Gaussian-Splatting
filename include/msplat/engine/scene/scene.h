@@ -16,6 +16,9 @@
 namespace msplat::engine
 {
 
+// Appends one mesh's SH coefficients in the GPU layout: 24 packed uint32s per splat
+void AppendPackedSH(const SplatSoA &splatData, container::vector<uint32_t> &shRestPacked);
+
 class Scene
 {
   public:

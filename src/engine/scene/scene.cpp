@@ -55,6 +55,41 @@ static constexpr uint32_t SH_COEFFS_PER_CHANNEL     = 15;
 namespace msplat::engine
 {
 
+// SH coefficients: reorder from channel-contiguous to interleaved
+// and pack as half-precision into uint pairs
+// Shaders index by global splat index, so a mesh without SH still appends zeroed slots
+void AppendPackedSH(const SplatSoA &splatData, container::vector<uint32_t> &shRestPacked)
+{
+	const uint32_t count            = splatData.numSplats;
+	const uint32_t meshShPerSplat   = splatData.shCoeffsPerSplat;
+	const uint32_t coeffsPerChannel = (meshShPerSplat > 0) ? meshShPerSplat / 3 : 0;
+
+	for (uint32_t si = 0; si < count; ++si)
+	{
+		const uint32_t splatBase = si * meshShPerSplat;
+
+		// Build 48 halfs in interleaved order (45 coefficients + 3 padding)
+		uint16_t halfs[48] = {};
+		for (uint32_t i = 0; i < SH_COEFFS_PER_CHANNEL; ++i)
+		{
+			float r          = (i < coeffsPerChannel) ? splatData.fRest[splatBase + i] : 0.0f;
+			float g          = (i < coeffsPerChannel) ? splatData.fRest[splatBase + coeffsPerChannel + i] : 0.0f;
+			float b          = (i < coeffsPerChannel) ? splatData.fRest[splatBase + 2 * coeffsPerChannel + i] : 0.0f;
+			halfs[i * 3 + 0] = FloatToHalf(r);
+			halfs[i * 3 + 1] = FloatToHalf(g);
+			halfs[i * 3 + 2] = FloatToHalf(b);
+		}
+
+		// Pack pairs of halfs into uint32s (24 uints = 6 uint4)
+		for (uint32_t u = 0; u < SH_PACKED_UINTS_PER_SPLAT; ++u)
+		{
+			shRestPacked.push_back(
+			    static_cast<uint32_t>(halfs[u * 2]) |
+			    (static_cast<uint32_t>(halfs[u * 2 + 1]) << 16));
+		}
+	}
+}
+
 Scene::Scene(rhi::IRHIDevice *device) :
     device(device)
 {
@@ -334,36 +369,9 @@ rhi::FenceHandle Scene::UploadAttributeDataInternal()
 			colorsPacked.push_back(PackHalf2x16(rgb.z, alpha));
 		}
 
-		// SH coefficients: reorder from channel-contiguous to interleaved
-		// and pack as half-precision into uint pairs
+		if (maxShCoeffsPerSplat > 0)
 		{
-			const uint32_t meshShPerSplat   = splatData->shCoeffsPerSplat;
-			const uint32_t coeffsPerChannel = (meshShPerSplat > 0) ? meshShPerSplat / 3 : 0;
-
-			for (uint32_t si = 0; si < count && meshShPerSplat > 0; ++si)
-			{
-				const uint32_t splatBase = si * meshShPerSplat;
-
-				// Build 48 halfs in interleaved order (45 coefficients + 3 padding)
-				uint16_t halfs[48] = {};
-				for (uint32_t i = 0; i < SH_COEFFS_PER_CHANNEL; ++i)
-				{
-					float r          = (i < coeffsPerChannel) ? splatData->fRest[splatBase + i] : 0.0f;
-					float g          = (i < coeffsPerChannel) ? splatData->fRest[splatBase + coeffsPerChannel + i] : 0.0f;
-					float b          = (i < coeffsPerChannel) ? splatData->fRest[splatBase + 2 * coeffsPerChannel + i] : 0.0f;
-					halfs[i * 3 + 0] = FloatToHalf(r);
-					halfs[i * 3 + 1] = FloatToHalf(g);
-					halfs[i * 3 + 2] = FloatToHalf(b);
-				}
-
-				// Pack pairs of halfs into uint32s (24 uints = 6 uint4)
-				for (uint32_t u = 0; u < SH_PACKED_UINTS_PER_SPLAT; ++u)
-				{
-					shRestPacked.push_back(
-					    static_cast<uint32_t>(halfs[u * 2]) |
-					    (static_cast<uint32_t>(halfs[u * 2 + 1]) << 16));
-				}
-			}
+			AppendPackedSH(*splatData, shRestPacked);
 		}
 
 		currentSplatOffset += count;
