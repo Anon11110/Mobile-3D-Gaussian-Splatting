@@ -7,10 +7,18 @@ add_library(msplat-rojo STATIC
     splat_precompute.cpp
     splat_raster.h
     splat_raster.cpp
+    splat_renderer.h
+    splat_renderer.cpp
+    splat_scene.h
+    splat_scene.cpp
     splat_types.h
+    # The loader and its PLY reader; linking engine would bring in Vulkan
+    ${MSPLAT_ROOT}/src/engine/splat/splat_loader.cpp
+    ${MSPLAT_ROOT}/third-party/miniply/miniply.cpp
 )
 target_include_directories(msplat-rojo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(msplat-rojo PUBLIC RojoRHI::RojoRHI)
+target_include_directories(msplat-rojo PRIVATE ${MSPLAT_ROOT}/third-party/miniply)
+target_link_libraries(msplat-rojo PUBLIC RojoRHI::RojoRHI core)
 msplat_add_rojo_shaders(msplat-rojo
     ${MSPLAT_ROOT}/shaders/slang/RadixSort.slang
     ${MSPLAT_ROOT}/shaders/slang/SplatPrecompute.slang

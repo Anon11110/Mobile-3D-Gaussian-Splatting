@@ -1,8 +1,6 @@
-// Precompute, sort and draw chained on one command list, as a renderer records them.
+// Precompute, sort and draw chained on one command list by SplatRenderer.
 
-#include "radix_sorter.h"
-#include "splat_precompute.h"
-#include "splat_raster.h"
+#include "splat_renderer.h"
 #include "splat_types.h"
 #include "test_support.h"
 #include <algorithm>
@@ -18,12 +16,10 @@
 
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
-using msplat::rojo::RadixSorter;
 using msplat::rojo::RasterSplat;
 using msplat::rojo::SplatFrame;
 using msplat::rojo::SplatInputs;
-using msplat::rojo::SplatPrecompute;
-using msplat::rojo::SplatRaster;
+using msplat::rojo::SplatRenderer;
 
 namespace
 {
@@ -74,20 +70,6 @@ glm::vec3 WorldPosition(const SplatFrame &frame, glm::vec2 ndc, float depth)
 
 // ---- The chain on the GPU ----
 
-// Between one frame's last uses of the shared buffers (sort, draw, readback copies) and the next
-// frame's fill and compute writes.
-constexpr GlobalBarrier kFrameStart{
-    .srcStage  = Stage::Copy | Stage::ComputeShader | Stage::VertexShader | Stage::IndirectArgs,
-    .srcAccess = Access::CopyWrite | Access::ShaderWrite | Access::IndirectArgs,
-    .dstStage  = Stage::Copy | Stage::ComputeShader,
-    .dstAccess = Access::CopyWrite | Access::ShaderRead | Access::ShaderWrite};
-// The sort reads the pairs and the count.
-constexpr GlobalBarrier kPrecomputeToSort{
-    .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite};
-// The draw reads the sorted indices, the raster records and the draw arguments.
-constexpr GlobalBarrier kSortToDraw{
-    .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::VertexShader | Stage::IndirectArgs, .dstAccess = Access::ShaderRead | Access::IndirectArgs};
-
 struct FrameResult
 {
 	std::vector<RasterSplat> drawn;        // The records of the visible splats, in draw order
@@ -97,12 +79,10 @@ struct FrameResult
 // Records precompute, sort and draw on one list per camera, over the same buffers and target.
 std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &splats, std::span<const SplatFrame> frames)
 {
-	const uint32_t  count      = static_cast<uint32_t>(splats.size());
-	SplatPrecompute precompute = SplatPrecompute::Create(device, count).value();
-	RadixSorter     sorter     = RadixSorter::Create(device, count).value();
-	SplatRaster     raster     = SplatRaster::Create(device, Format::RGBA8Unorm).value();
-	Fence           fence      = device.createFence(0, "chain").value();
-	Texture         target     = device.createTexture({.format = Format::RGBA8Unorm, .extent = {kSize, kSize, 1}, .usage = TextureUsage::RenderTarget, .label = "target"}).value();
+	const uint32_t count    = static_cast<uint32_t>(splats.size());
+	SplatRenderer  renderer = SplatRenderer::Create(device, count, Format::RGBA8Unorm).value();
+	Fence          fence    = device.createFence(0, "chain").value();
+	Texture        target   = device.createTexture({.format = Format::RGBA8Unorm, .extent = {kSize, kSize, 1}, .usage = TextureUsage::RenderTarget, .label = "target"}).value();
 
 	std::vector<glm::vec4>  positions, covariances;
 	std::vector<glm::uvec2> colors;
@@ -148,11 +128,7 @@ std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &spla
 			device.beginFrame();
 			CommandList list = device.acquireCommandList(QueueType::Graphics, "splat chain");
 
-			list.barrier(std::array{kFrameStart});
-			precompute.Record(device, list, inputs, frames[f], sorter.Pairs(), sorter.Count());
-			list.barrier(std::array{kPrecomputeToSort});
-			sorter.Record(device, list);
-			list.barrier(std::array{kSortToDraw});
+			renderer.Prepare(device, list, inputs, frames[f]);
 
 			// The last frame's copy of the image is still reading the target
 			const std::array toTarget{TextureBarrier{.texture = target, .srcStage = Stage::Copy, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
@@ -161,15 +137,15 @@ std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &spla
 			list.beginRenderPass({.colors = attachments, .area = {0, 0, kSize, kSize}, .label = "splats"});
 			list.setViewport({.width = float(kSize), .height = float(kSize)});
 			list.setScissor({0, 0, kSize, kSize});
-			raster.Draw(device, list, sorter.SortedValues(), precompute.RasterSplats(), precompute.DrawArgs());
+			renderer.Draw(device, list);
 			list.endRenderPass();
 
 			const std::array toCopy{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::CopySrc}};
 			list.barrier(std::array{kComputeToCopy}, {}, toCopy);
 			list.copyTextureToBuffer(target, {.extent = {kSize, kSize, 1}}, back.image, {.rowPitch = kRowPitch});
-			back.count   = transfer.Readback(list, sorter.Count(), sizeof(uint32_t));
-			back.values  = transfer.Readback(list, sorter.SortedValues(), count * sizeof(uint32_t));
-			back.records = transfer.Readback(list, precompute.RasterSplats(), count * sizeof(RasterSplat));
+			back.count   = transfer.Readback(list, renderer.VisibleCount(), sizeof(uint32_t));
+			back.values  = transfer.Readback(list, renderer.SortedValues(), count * sizeof(uint32_t));
+			back.records = transfer.Readback(list, renderer.RasterSplats(), count * sizeof(RasterSplat));
 			readbacks.push_back(back);
 
 			Submit(device, list, fence, f + 1);
@@ -197,9 +173,7 @@ std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &spla
 	}
 	device.destroy(target);
 	device.destroy(fence);
-	raster.Destroy(device);
-	sorter.Destroy(device);
-	precompute.Destroy(device);
+	renderer.Destroy(device);
 	return results;
 }
 

@@ -603,16 +603,27 @@ RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
 	scene.Add(wide);
 	visible += 1;
 
-	const std::vector<Expected> expected = Reference(scene, frame, 0);
-	RHI_ASSERT_EQ(visible, expected.size());
+	// The same splats are culled when the projection flips y and focal[1] is negative
+	SplatFrame flipped    = frame;
+	flipped.projection[5] = -flipped.projection[5];
+	flipped.focal[1]      = -flipped.focal[1];
 
 	TestDevice test;
 	RHI_ASSERT(test.valid);
-	const Output output = RunOnGpu(test.device, scene, frame, 0).front();
+	for (const SplatFrame &each : {frame, flipped})
+	{
+		const std::vector<Expected> expected = Reference(scene, each, 0);
+		RHI_ASSERT_EQ(visible, expected.size());
+
+		const Output output = RunOnGpu(test.device, scene, each, 0).front();
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(uint32_t(visible), output.count);
-	RHI_ASSERT(Matches(output, expected, frame.sortAscending));
+		if (uint32_t(visible) != output.count || !Matches(output, expected, each.sortAscending))
+		{
+			std::cerr << "focal y " << each.focal[1] << ": " << output.count << " splats visible, not " << visible << std::endl;
+			return false;
+		}
 #endif
+	}
 	return true;
 }
 

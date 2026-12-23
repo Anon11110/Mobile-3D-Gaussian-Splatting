@@ -16,7 +16,8 @@ class SplatRaster
 	// `sortedIndices`: uint indices into the RasterSplat records in `rasterSplats`, farthest first.
 	// `drawArgs`: one DrawIndexedIndirectArgs with indexCount 4 and one instance per splat, in a buffer with
 	// BufferUsage::IndirectArgs.
-	// Clip space is RojoRHI's (+y up) and centerClip passes through unchanged: supply a projection for that.
+	// Clip space is RojoRHI's (+y up) and centerClip passes through unchanged, so the projection decides which
+	// way up the picture is.
 	//
 	// Before the pass, the caller makes the indices and records visible to VertexShader shader reads and the
 	// draw arguments to IndirectArgs. Blending reads the attachment, so the attachment's barrier covers colour

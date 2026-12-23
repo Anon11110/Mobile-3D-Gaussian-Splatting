@@ -21,7 +21,9 @@ struct SplatInputs
 };
 
 // Camera and splat settings, the fields of FrameUBO (shaders/shaderio.h). Matrices are in glm order.
-// The projection is +y up and focal[1] is positive; FrameUBO in the current renderer has both flipped.
+// Clip space is +y up, and focal is projection[0][0] * viewport[0] / 2 and projection[1][1] * viewport[1] / 2
+// with their signs. projection[1][1] may have either sign. A negative one puts world +y at the bottom of the
+// image, as the current renderer does (see MakeSplatFrame).
 struct SplatFrame
 {
 	float    view[16];
