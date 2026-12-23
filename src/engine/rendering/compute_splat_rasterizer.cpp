@@ -61,13 +61,14 @@ void ComputeSplatRasterizer::Resize(uint32_t screenWidth, uint32_t screenHeight)
 		bufferDesc.size            = newTilesX * newTilesY * sizeof(int32_t) * 2;        // int2 per tile
 		m_tileRanges               = m_device->CreateBuffer(bufferDesc);
 
-		// Rebind ranges descriptor set with new buffer
-		if (m_rangesDescriptorSet)
+		// Rebind ranges and raster descriptor sets with new buffer
+		if (m_rangesDescriptorSet && m_rasterDescriptorSet)
 		{
 			rhi::BufferBinding binding = {};
 			binding.buffer             = m_tileRanges.Get();
 			binding.type               = rhi::DescriptorType::STORAGE_BUFFER;
 			m_rangesDescriptorSet->BindBuffer(1, binding);
+			m_rasterDescriptorSet->BindBuffer(2, binding);
 		}
 	}
 
