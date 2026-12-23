@@ -7,6 +7,7 @@
 #include <format>
 #include <optional>
 #include <system_error>
+#include <utility>
 
 namespace msplat::rojo::renderer
 {
@@ -143,6 +144,7 @@ bool ParseSize(std::string_view text, Options &options)
 std::expected<Options, std::string> ParseOptions(std::span<const char *const> arguments)
 {
 	Options options;
+	bool    sceneGiven = false;
 	for (size_t i = 0; i < arguments.size(); ++i)
 	{
 		const std::string_view name = arguments[i];
@@ -187,7 +189,11 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		bool valid = true;
 		if (name == "--scene")
 		{
-			options.scene = value;
+			if (!std::exchange(sceneGiven, true))
+			{
+				options.scenes.clear();        // The default
+			}
+			options.scenes.emplace_back(value);
 		}
 		else if (name == "--capture")
 		{

@@ -1,4 +1,5 @@
 #include "splat_scene.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -50,12 +51,12 @@ uint32_t PackHalf2x16(float a, float b)
 	return static_cast<uint32_t>(FloatToHalf(a)) | (static_cast<uint32_t>(FloatToHalf(b)) << 16);
 }
 
-// The file holds all red coefficients, then green, then blue; the shader wants them by coefficient.
+// The file holds all red coefficients, then green, then blue; the shader wants them by coefficient. Without
+// coefficients the words are zero.
 void PackSh(const engine::SplatSoA &splats, std::vector<uint32_t> &words)
 {
 	const uint32_t perSplat   = splats.shCoeffsPerSplat;
 	const uint32_t perChannel = perSplat / 3;
-	words.reserve(size_t(splats.numSplats) * kShWordsPerSplat);
 
 	for (uint32_t splat = 0; splat < splats.numSplats; ++splat)
 	{
@@ -77,44 +78,59 @@ void PackSh(const engine::SplatSoA &splats, std::vector<uint32_t> &words)
 
 }        // namespace
 
-PackedSplats PackSplats(const engine::SplatSoA &splats, const math::mat4 &model)
+PackedSplats PackSplats(std::span<const SplatModel> models)
 {
-	const uint32_t count = splats.numSplats;
+	size_t count = 0;
+	bool   hasSh = false;
+	for (const SplatModel &model : models)
+	{
+		count += model.splats->numSplats;
+		hasSh = hasSh || model.splats->shCoeffsPerSplat > 0;
+	}
 
 	PackedSplats packed;
-	packed.positions.reserve(size_t(count) * 4);
-	packed.covariances.reserve(size_t(count) * 8);
-	packed.colors.reserve(size_t(count) * 2);
-	packed.meshIndices.assign(count, 0);
-	for (int column = 0; column < 4; ++column)
+	packed.positions.reserve(count * 4);
+	packed.covariances.reserve(count * 8);
+	packed.colors.reserve(count * 2);
+	packed.shRest.reserve(hasSh ? count * kShWordsPerSplat : 0);
+	packed.meshIndices.reserve(count);
+	packed.modelMatrices.reserve(models.size() * 16);
+
+	for (uint32_t mesh = 0; mesh < models.size(); ++mesh)
 	{
-		for (int row = 0; row < 4; ++row)
+		const engine::SplatSoA &splats = *models[mesh].splats;
+		const float *const      matrix = &models[mesh].matrix[0][0];
+		packed.modelMatrices.insert(packed.modelMatrices.end(), matrix, matrix + 16);
+		packed.meshIndices.insert(packed.meshIndices.end(), splats.numSplats, mesh);
+
+		for (uint32_t i = 0; i < splats.numSplats; ++i)
 		{
-			packed.modelMatrix[column * 4 + row] = model[column][row];
+			packed.positions.insert(packed.positions.end(), {splats.posX[i], splats.posY[i], splats.posZ[i], 0.0f});
+
+			const math::vec3 scale = engine::TransformScale({splats.scaleX[i], splats.scaleY[i], splats.scaleZ[i]});
+			// The file's rot_0 to rot_3 are (w, x, y, z)
+			const math::vec4 rotation = math::Normalize(math::vec4(splats.rotY[i], splats.rotZ[i], splats.rotW[i], splats.rotX[i]));
+			float            covariance[6];
+			engine::ComputeCovariance3D(scale, rotation, covariance);
+			packed.covariances.insert(packed.covariances.end(), {covariance[0], covariance[1], covariance[2], 0.0f, covariance[3], covariance[4], covariance[5], 0.0f});
+
+			const math::vec3 rgb = engine::ComputeSHDegree0Color(splats.fDc0[i], splats.fDc1[i], splats.fDc2[i]);
+			packed.colors.push_back(PackHalf2x16(rgb.x, rgb.y));
+			packed.colors.push_back(PackHalf2x16(rgb.z, engine::TransformOpacity(splats.opacity[i])));
+		}
+
+		if (hasSh)
+		{
+			PackSh(splats, packed.shRest);
 		}
 	}
-
-	for (uint32_t i = 0; i < count; ++i)
-	{
-		packed.positions.insert(packed.positions.end(), {splats.posX[i], splats.posY[i], splats.posZ[i], 0.0f});
-
-		const math::vec3 scale = engine::TransformScale({splats.scaleX[i], splats.scaleY[i], splats.scaleZ[i]});
-		// The file's rot_0 to rot_3 are (w, x, y, z)
-		const math::vec4 rotation = math::Normalize(math::vec4(splats.rotY[i], splats.rotZ[i], splats.rotW[i], splats.rotX[i]));
-		float            covariance[6];
-		engine::ComputeCovariance3D(scale, rotation, covariance);
-		packed.covariances.insert(packed.covariances.end(), {covariance[0], covariance[1], covariance[2], 0.0f, covariance[3], covariance[4], covariance[5], 0.0f});
-
-		const math::vec3 rgb = engine::ComputeSHDegree0Color(splats.fDc0[i], splats.fDc1[i], splats.fDc2[i]);
-		packed.colors.push_back(PackHalf2x16(rgb.x, rgb.y));
-		packed.colors.push_back(PackHalf2x16(rgb.z, engine::TransformOpacity(splats.opacity[i])));
-	}
-
-	if (splats.shCoeffsPerSplat > 0)
-	{
-		PackSh(splats, packed.shRest);
-	}
 	return packed;
+}
+
+PackedSplats PackSplats(const engine::SplatSoA &splats, const math::mat4 &model)
+{
+	const SplatModel one{&splats, model};
+	return PackSplats(std::span(&one, 1));
 }
 
 void ConvertAxes(engine::SplatSoA &splats)
@@ -152,28 +168,43 @@ Result<std::shared_ptr<engine::SplatSoA>> LoadSplats(const std::filesystem::path
 
 Result<SplatScene> SplatScene::Create(Device &device, const engine::SplatSoA &splats, const math::mat4 &model)
 {
-	if (splats.empty())
+	const SplatModel one{&splats, model};
+	return Create(device, std::span(&one, 1));
+}
+
+Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel> models)
+{
+	uint64_t count    = 0;
+	uint32_t shDegree = 0;
+	for (const SplatModel &model : models)
 	{
-		return std::unexpected(Error{ErrorCategory::Unsupported, "splat scene: there are no splats"});
+		if (model.splats->empty())
+		{
+			return std::unexpected(Error{ErrorCategory::Unsupported, "splat scene: there are no splats"});
+		}
+		count += model.splats->numSplats;
+		shDegree = std::max(shDegree, model.splats->shDegree);
 	}
-	const uint32_t limit = SplatPrecompute::MaxSplats(device, splats.shDegree);
-	if (splats.numSplats > limit)
+	const uint32_t limit = SplatPrecompute::MaxSplats(device, shDegree);
+	if (count > limit)
 	{
-		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("splat scene: {} splats exceed the device's limit of {} at SH degree {}", splats.numSplats, limit, splats.shDegree)});
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("splat scene: {} splats exceed the device's limit of {} at SH degree {}", count, limit, shDegree)});
 	}
 
-	const PackedSplats packed = PackSplats(splats, model);
+	const PackedSplats packed = PackSplats(models);
 
 	SplatScene scene;
-	scene.m_positions.reserve(splats.numSplats);
-	for (uint32_t i = 0; i < splats.numSplats; ++i)
+	scene.m_inputs.count    = static_cast<uint32_t>(count);
+	scene.m_inputs.shDegree = shDegree;
+	scene.m_modelMatrices   = packed.modelMatrices;
+	scene.m_positions.resize(count);
+	uint32_t first = 0;
+	for (uint32_t i = 0; i < models.size(); ++i)
 	{
-		const math::vec3 world(model * math::vec4(splats.posX[i], splats.posY[i], splats.posZ[i], 1.0f));
-		const bool       finite = std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z);
-		scene.m_positions.push_back(finite ? world : math::vec3(0.0f));
+		scene.m_firstSplat.push_back(first);
+		scene.SetMatrix(i, *models[i].splats, models[i].matrix);
+		first += models[i].splats->numSplats;
 	}
-	scene.m_inputs.count    = splats.numSplats;
-	scene.m_inputs.shDegree = splats.shDegree;
 
 	struct Upload
 	{
@@ -187,7 +218,6 @@ Result<SplatScene> SplatScene::Create(Device &device, const engine::SplatSoA &sp
 	    Upload{scene.m_inputs.colors, std::as_bytes(std::span(packed.colors)), "splat colours"},
 	    Upload{scene.m_inputs.shRest, std::as_bytes(std::span(packed.shRest)), "splat SH"},
 	    Upload{scene.m_inputs.meshIndices, std::as_bytes(std::span(packed.meshIndices)), "splat mesh indices"},
-	    Upload{scene.m_inputs.modelMatrices, std::as_bytes(std::span(packed.modelMatrix)), "splat model matrices"},
 	};
 	for (size_t i = 0; i < uploads.size(); ++i)
 	{
@@ -206,6 +236,28 @@ Result<SplatScene> SplatScene::Create(Device &device, const engine::SplatSoA &sp
 		uploads[i].address = device.address(*buffer);
 	}
 	return scene;
+}
+
+SplatInputs SplatScene::Inputs(CommandList &list) const
+{
+	SplatInputs inputs = m_inputs;
+	if (!m_modelMatrices.empty())
+	{
+		inputs.modelMatrices = list.uploadFrameData(std::as_bytes(std::span(m_modelMatrices)));
+	}
+	return inputs;
+}
+
+void SplatScene::SetMatrix(uint32_t model, const engine::SplatSoA &splats, const math::mat4 &matrix)
+{
+	std::memcpy(&m_modelMatrices[size_t(model) * 16], &matrix[0][0], 16 * sizeof(float));
+	const uint32_t first = m_firstSplat[model];
+	for (uint32_t i = 0; i < splats.numSplats; ++i)
+	{
+		const math::vec3 world(matrix * math::vec4(splats.posX[i], splats.posY[i], splats.posZ[i], 1.0f));
+		const bool       finite = std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z);
+		m_positions[first + i]  = finite ? world : math::vec3(0.0f);
+	}
 }
 
 void SplatScene::Destroy(Device &device)

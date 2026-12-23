@@ -60,7 +60,8 @@ class SplatRenderer
 	// made then, a later call may succeed, and Prepare, Rasterize and Draw must wait for one that does. A GPU
 	// sorter that could not be replaced stays as it was.
 	// The CPU sort needs `positions`, those of the splats Prepare will be given, in their order. They are kept
-	// from the first call that chooses the CPU, and stay alive and unchanged until Destroy.
+	// from the first call that chooses the CPU, and stay alive until Destroy. Their values may change between
+	// frames, as SplatScene::SetMatrix changes them; their number may not.
 	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent, const SplatSettings &settings = {},
 	                             const SplatPositions *positions = nullptr);
 

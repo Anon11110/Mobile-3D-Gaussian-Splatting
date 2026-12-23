@@ -28,7 +28,8 @@ struct CpuSortTimes
 class CpuSort
 {
   public:
-	// `positions` is read by every later Record, so it stays alive and unchanged until Destroy.
+	// `positions` is kept until Destroy. Only Record reads it, on the thread that calls it, and the sort thread
+	// works on a copy that Record hands over. So its values may change between calls, but not its size.
 	static rojoRHI::Result<CpuSort> Create(rojoRHI::Device &device, const SplatPositions &positions);
 	void                            Destroy(rojoRHI::Device &device);
 

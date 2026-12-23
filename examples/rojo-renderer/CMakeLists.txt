@@ -2,6 +2,9 @@
 
 add_executable(rojo-renderer
     main.cpp
+    models.h
+    models.cpp
+    models_ui.cpp
     backend_name.h
     capture.h
     capture.cpp

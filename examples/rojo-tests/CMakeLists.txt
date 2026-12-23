@@ -6,6 +6,7 @@ add_executable(rojo-tests
     test_cpu_sort.cpp
     test_device.cpp
     test_imgui.cpp
+    test_models.cpp
     test_radix_sorter.cpp
     test_rojo_renderer.cpp
     test_rojo_ui.cpp
@@ -18,6 +19,8 @@ add_executable(rojo-tests
     # The parts of rojo-renderer that need no window
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/capture.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/frame.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/models.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/models_ui.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/options.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/orbit.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ppm.cpp

@@ -107,7 +107,7 @@ RHI_TEST(RojoRendererOptionsDefaults)
 {
 	const auto options = Parse({});
 	RHI_ASSERT(options.has_value());
-	RHI_ASSERT(options->scene == std::filesystem::path("assets/splats/flowers_1/flowers_1.ply"));
+	RHI_ASSERT(options->scenes == std::vector<std::filesystem::path>{"assets/splats/flowers_1/flowers_1.ply"});
 	RHI_ASSERT(IsNear(options->cameraPosition, {0.0f, 0.0f, 3.0f}));
 	RHI_ASSERT(IsNear(options->cameraTarget, {0.0f, 0.0f, 0.0f}));
 	RHI_ASSERT_EQ(uint32_t(1280), options->size.width);
@@ -124,6 +124,18 @@ RHI_TEST(RojoRendererOptionsDefaults)
 	RHI_ASSERT(options->splats.sortMethod == msplat::rojo::RadixSorter::SortMethod::Prescan);
 	RHI_ASSERT(options->splats.sortVariant == msplat::rojo::RadixSorter::ShaderVariant::Portable);
 	RHI_ASSERT(!options->splats.waitForSort);
+	return true;
+}
+
+// Each --scene adds a model, in order, and the first replaces the default. Whether a file exists shows when it
+// is loaded.
+RHI_TEST(RojoRendererOptionsReadsEveryScene)
+{
+	const auto options = Parse({"--scene", "b.ply", "--scene", "no such file.ply", "--orbit", "--scene", "b.ply"});
+	RHI_ASSERT(options.has_value());
+	RHI_ASSERT(options->scenes == (std::vector<std::filesystem::path>{"b.ply", "no such file.ply", "b.ply"}));
+	RHI_ASSERT(Refused({"--scene"}));
+	RHI_ASSERT(kUsage.find("repeated") != std::string_view::npos);
 	return true;
 }
 
@@ -172,7 +184,7 @@ RHI_TEST(RojoRendererOptionsReadsEveryOption)
 		std::cerr << options.error() << std::endl;
 		return false;
 	}
-	RHI_ASSERT(options->scene == std::filesystem::path("a b.splat"));
+	RHI_ASSERT(options->scenes == std::vector<std::filesystem::path>{"a b.splat"});
 	RHI_ASSERT(IsNear(options->cameraPosition, {1.5f, -0.5f, 2.5f}));
 	RHI_ASSERT(IsNear(options->cameraTarget, {0.1f, 0.0f, -3.0f}));
 	RHI_ASSERT_EQ(uint32_t(641), options->size.width);

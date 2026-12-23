@@ -126,7 +126,7 @@ void Window::Show(const std::string &title)
 	glfwShowWindow(m_handle);
 }
 
-Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
+Result<void> RunWindow(Device &device, const Window &window, SceneModels &models, const Options &options, const UiInfo &info)
 {
 	GLFWwindow *handle    = window.Handle();
 	Swapchain   swapchain = Check(device.createSwapchain({.nativeSurface = GetNativeSurface(handle), .format = kColorFormat, .label = "main"}), "createSwapchain");
@@ -181,17 +181,21 @@ Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &rend
 
 		// --orbit places the camera every frame, so there is nothing to reset then
 		ui->SetTimings(timings.Shown());
-		if (ui->NewFrame(camera, extent, !options.orbit, settings))
+		if (ui->NewFrame(camera, extent, !options.orbit, settings, &models))
 		{
 			camera = MakeCamera(options);
 			SetAspect(camera, extent);
 		}
-		resized = renderer.Resize(device, extent, settings, &scene.Positions());
-		if (!resized)
+		// A scene that Apply replaces comes with a renderer that is resized already
+		if (!models.Apply(device, extent, settings))
 		{
-			break;
+			resized = models.Renderer().Resize(device, extent, settings, &models.Scene().Positions());
+			if (!resized)
+			{
+				break;
+			}
 		}
-		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent, settings, timings, seconds) ? 1 : 0;
+		presented += PresentFrame(device, swapchain, models.Renderer(), models.Scene(), camera, *ui, extent, settings, timings, seconds) ? 1 : 0;
 	}
 	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
 	if (options.timings)

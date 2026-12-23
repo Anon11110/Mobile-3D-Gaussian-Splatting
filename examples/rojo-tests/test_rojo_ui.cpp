@@ -1,9 +1,14 @@
 // The panel of rojo-renderer, drawn offscreen as for a capture with --ui.
 
+#include "models.h"
 #include "splat_renderer.h"
 #include "test_support.h"
 #include "ui.h"
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <imgui.h>
+#include <random>
 
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
@@ -11,6 +16,10 @@ using msplat::rojo::RadixSorter;
 using msplat::rojo::SortDevice;
 using msplat::rojo::SplatSettings;
 using msplat::rojo::SplatTechnique;
+using msplat::rojo::renderer::LoadModel;
+using msplat::rojo::renderer::ModelMatrix;
+using msplat::rojo::renderer::SceneModels;
+using msplat::rojo::renderer::Transform;
 using msplat::rojo::renderer::Ui;
 
 namespace
@@ -42,7 +51,8 @@ struct PanelTarget
 	uint64_t frame = 0;
 	bool     valid = false;
 
-	SplatSettings settings;        // What the panel shows and changes
+	SplatSettings settings;                // What the panel shows and changes
+	SceneModels  *models = nullptr;        // Likewise, if any; changed as in the window
 
 	explicit PanelTarget(Device &device) :
 	    device(device)
@@ -71,7 +81,13 @@ struct PanelTarget
 	// Ui::NewFrame does.
 	bool Draw(Ui &ui, bool canReset = true, Extent2D display = {kWidth, kHeight})
 	{
-		const bool reset = ui.NewFrame(msplat::app::Camera{}, display, canReset, settings);
+		if (models)
+		{
+			// Room for a model's controls, which the panel at its first size scrolls to
+			ImGui::SetWindowSize("3DGS Renderer Controls", ImVec2(400.0f, 600.0f));
+			ImGui::SetWindowPos("3DGS Renderer Controls", ImVec2(10.0f, -100.0f));
+		}
+		const bool reset = ui.NewFrame(msplat::app::Camera{}, display, canReset, settings, models);
 		device.beginFrame();
 		CommandList      list = device.acquireCommandList(QueueType::Graphics, "panel");
 		const std::array toTarget{TextureBarrier{.texture = target, .srcStage = Stage::Copy, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
@@ -85,6 +101,10 @@ struct PanelTarget
 		list.copyTextureToBuffer(target, {.extent = {kWidth, kHeight, 1}}, readback, {.rowPitch = kRowPitch});
 		Submit(device, list, fence, ++frame);
 		device.wait({fence, frame}, UINT64_MAX);
+		if (models)
+		{
+			models->Apply(device, display, settings);
+		}
 		return reset;
 	}
 
@@ -306,5 +326,233 @@ RHI_TEST(RojoRendererUiChoosesTheSort)
 	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
 	Click(panel, ui, kSubgroupX, kVariantY);
 	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+	return true;
+}
+
+namespace
+{
+
+// Where the model controls are, with the window as PanelTarget places it. The first model is open.
+constexpr float kShift       = -110.0f;        // The window's top is 100 above the target's
+constexpr float kLoadX       = 304.0f;
+constexpr float kLoadY       = 453.0f + kShift;
+constexpr float kComboX      = 138.0f;
+constexpr float kFirstModelY = 473.0f + kShift;
+constexpr float kRemoveY     = 490.0f + kShift;
+constexpr float kPositionY   = 509.0f + kShift;
+constexpr float kRotationY   = 532.0f + kShift;
+constexpr float kScaleY      = 555.0f + kShift;
+constexpr float kResetY      = 575.0f + kShift;
+constexpr float kModelNodeX  = 70.0f;
+constexpr float kRemoveX     = 63.0f;
+constexpr float kResetX      = 95.0f;
+constexpr float kScaleX      = 158.0f;
+constexpr float kXs[3]       = {77.0f, 158.0f, 239.0f};
+
+// Presses at (x, y), moves `by` pixels to the right and lets go.
+void Drag(PanelTarget &panel, Ui &ui, float x, float y, float by)
+{
+	ImGuiIO &io = ImGui::GetIO();
+	io.AddMousePosEvent(x, y);
+	panel.Draw(ui);
+	io.AddMouseButtonEvent(0, true);
+	panel.Draw(ui);
+	io.AddMousePosEvent(x + by, y);
+	panel.Draw(ui);
+	io.AddMouseButtonEvent(0, false);
+	panel.Draw(ui);
+}
+
+// A working directory with the files of two of the panel's models, one splat in the garden and two in the kitchen.
+struct ModelDirectory
+{
+	std::filesystem::path previous = std::filesystem::current_path();
+	std::filesystem::path path     = std::filesystem::temp_directory_path() / std::format("msplat-rojo-panel-{}", std::random_device{}());
+
+	ModelDirectory()
+	{
+		std::filesystem::create_directories(path / "assets/splats/garden");
+		std::filesystem::create_directories(path / "assets/splats/kitchen");
+		std::filesystem::current_path(path);
+		Write("assets/splats/garden/garden-7k.splat", 1);
+		Write("assets/splats/kitchen/kitchen-7k.splat", 2);
+	}
+	ModelDirectory(const ModelDirectory &)            = delete;
+	ModelDirectory &operator=(const ModelDirectory &) = delete;
+	~ModelDirectory()
+	{
+		std::error_code ignored;
+		std::filesystem::current_path(previous, ignored);
+		std::filesystem::remove_all(path, ignored);
+	}
+
+	static void Write(const char *file, uint32_t count)
+	{
+		std::ofstream out(file, std::ios::binary);
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const float   values[6] = {0.3f + float(i), -0.2f, 0.1f, 0.1f, 0.1f, 0.1f};
+			const uint8_t bytes[8]  = {255, 255, 255, 255, 255, 128, 128, 128};
+			out.write(reinterpret_cast<const char *>(values), sizeof(values));
+			out.write(reinterpret_cast<const char *>(bytes), sizeof(bytes));
+		}
+	}
+};
+
+// Whether the scene's centres of `model`, which starts at splat `first`, are those of its transform.
+bool Placed(const SceneModels &models, size_t model, size_t first)
+{
+	const auto              &splats = *models.Models()[model].splats;
+	const msplat::math::mat4 matrix = ModelMatrix(models.Models()[model].transform);
+	const msplat::math::vec3 world(matrix * msplat::math::vec4(splats.posX[0], splats.posY[0], splats.posZ[0], 1.0f));
+	const float              error = msplat::math::Length(models.Scene().Positions()[first] - world);
+	if (error > 1e-5f)
+	{
+		std::cerr << "model " << model << " is " << error << " from its place" << std::endl;
+	}
+	return error <= 1e-5f;
+}
+
+}        // namespace
+
+// Load and Remove, offering the files that exist.
+RHI_TEST(RojoRendererUiLoadsAndRemovesModels)
+{
+	const ModelDirectory directory;
+	TestDevice           test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui   ui(test.device, nullptr, {}, true);
+	auto models = SceneModels::Create(test.device, {});
+	RHI_ASSERT(models.has_value());
+	panel.models = &*models;
+
+	// The first file that exists is offered
+	Click(panel, ui, kLoadX, kLoadY);
+	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	RHI_ASSERT(models->Models()[0].name == "Garden (7K)");
+
+	// The list has the two that exist, so its second entry is the kitchen
+	Click(panel, ui, kComboX, kLoadY);
+	Click(panel, ui, kComboX, kLoadY + 36.0f);
+	RHI_ASSERT_EQ(4, models->selected);
+	Click(panel, ui, kLoadX, kLoadY);
+	RHI_ASSERT_EQ(size_t(2), models->Models().size());
+	RHI_ASSERT(models->Models()[1].name == "Kitchen (7K)");
+	RHI_ASSERT_EQ(uint32_t(3), models->Scene().Count());
+
+	Click(panel, ui, kModelNodeX, kFirstModelY);
+	Click(panel, ui, kRemoveX, kRemoveY);
+	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	RHI_ASSERT(models->Models()[0].name == "Kitchen (7K)");
+	RHI_ASSERT_EQ(uint32_t(2), models->Scene().Count());
+	models->Destroy(test.device);
+	return true;
+}
+
+// Each component of position and rotation, the scale and Reset, from values that they have to change.
+RHI_TEST(RojoRendererUiMovesAModel)
+{
+	const ModelDirectory directory;
+	TestDevice           test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui         ui(test.device, nullptr, {}, true);
+	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
+	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
+	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
+	RHI_ASSERT(models.has_value());
+	panel.models = &*models;
+
+	Transform expected{.position = {1.0f, 2.0f, 3.0f}, .rotation = {10.0f, 20.0f, 30.0f}, .scale = 2.0f};
+	models->SetTransform(0, expected);
+	Click(panel, ui, kModelNodeX, kFirstModelY);
+	const auto matches = [&] {
+		const Transform &actual = models->Models()[0].transform;
+		if (msplat::math::Length(actual.position - expected.position) > 1e-4f || msplat::math::Length(actual.rotation - expected.rotation) > 1e-4f ||
+		    std::abs(actual.scale - expected.scale) > 1e-4f)
+		{
+			std::cerr << std::format("position {} {} {}, rotation {} {} {}, scale {}", actual.position.x, actual.position.y, actual.position.z,
+			                         actual.rotation.x, actual.rotation.y, actual.rotation.z, actual.scale)
+			          << std::endl;
+			return false;
+		}
+		// The other model stays
+		return Placed(*models, 0, 0) && Placed(*models, 1, 1) && models->Models()[1].transform.position == msplat::math::vec3(0.0f);
+	};
+	RHI_ASSERT(matches());
+
+	// 0.1 per pixel for the position, 1 degree for the rotation, 0.01 for the scale
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		Drag(panel, ui, kXs[axis], kPositionY, 20.0f);
+		expected.position[axis] += 2.0f;
+		RHI_ASSERT(matches());
+		Drag(panel, ui, kXs[axis], kRotationY, -15.0f);
+		expected.rotation[axis] -= 15.0f;
+		RHI_ASSERT(matches());
+	}
+	Drag(panel, ui, kScaleX, kScaleY, 30.0f);
+	expected.scale += 0.3f;
+	RHI_ASSERT(matches());
+
+	Click(panel, ui, kResetX, kResetY);
+	expected = {};
+	RHI_ASSERT(matches());
+
+	// The ends of the current renderer's ranges
+	models->SetTransform(0, {.position = {99.0f, -99.0f, 0.0f}, .rotation = {179.0f, 0.0f, 0.0f}, .scale = 9.9f});
+	expected = {.position = {100.0f, -99.0f, 0.0f}, .rotation = {180.0f, 0.0f, 0.0f}, .scale = 10.0f};
+	Drag(panel, ui, kXs[0], kPositionY, 50.0f);
+	Drag(panel, ui, kXs[0], kRotationY, 50.0f);
+	Drag(panel, ui, kScaleX, kScaleY, 50.0f);
+	RHI_ASSERT(matches());
+	Drag(panel, ui, kXs[1], kPositionY, -60.0f);
+	Drag(panel, ui, kScaleX - 60.0f, kScaleY, -1200.0f);
+	expected.position.y = -100.0f;
+	expected.scale      = 0.01f;
+	RHI_ASSERT(matches());
+	models->Destroy(test.device);
+	return true;
+}
+
+// A file that cannot be loaded leaves the models, and the panel says why, in red.
+RHI_TEST(RojoRendererUiShowsWhyALoadFailed)
+{
+	const ModelDirectory directory;
+	std::ofstream("assets/splats/garden/garden-7k.splat", std::ios::binary) << "not splats";
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui   ui(test.device, nullptr, {}, true);
+	auto models = SceneModels::Create(test.device, {});
+	RHI_ASSERT(models.has_value());
+	panel.models = &*models;
+
+	const auto red = [&] {
+		const auto *pixels = reinterpret_cast<const uint8_t *>(test.device.cpuPointer(panel.readback));
+		int         count  = 0;
+		for (size_t i = 0; i < size_t(kRowPitch) * kHeight; i += 4)
+		{
+			count += pixels[i + 2] > 200 && pixels[i + 1] > 60 && pixels[i + 1] < 140 && pixels[i] > 60 && pixels[i] < 140;
+		}
+		return count;
+	};
+	panel.Draw(ui);
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT_EQ(0, red());
+#endif
+	Click(panel, ui, kLoadX, kLoadY);
+	RHI_ASSERT(models->Models().empty());
+	RHI_ASSERT(models->Message().find("garden-7k.splat") != std::string::npos);
+	panel.Draw(ui);
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(red() > 100);
+#endif
+	models->Destroy(test.device);
 	return true;
 }

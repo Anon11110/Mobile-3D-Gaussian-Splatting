@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "check.h"
 #include "frame.h"
+#include "models.h"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +48,7 @@ void BuildSortChoice(SplatSettings &settings)
 
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
 bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const app::Camera &camera, Extent2D framebuffer, bool measured,
-                bool canResetCamera, SplatSettings &settings, bool &visible)
+                bool canResetCamera, SplatSettings &settings, bool &visible, SceneModels *models)
 {
 	bool reset = false;
 	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
@@ -78,8 +79,8 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		ImGui::SeparatorText("Scene");
 		ImGui::Text("Backend: %s", info.backend.c_str());
 		ImGui::Text("Device: %s", info.adapter.c_str());
-		ImGui::Text("Splats: %u", info.splatCount);
-		ImGui::Text("SH degree: %u", info.shDegree);
+		ImGui::Text("Splats: %u", models ? models->Scene().Count() : info.splatCount);
+		ImGui::Text("SH degree: %u", models ? models->Scene().ShDegree() : info.shDegree);
 
 		ImGui::SeparatorText("Camera");
 		const math::vec3 position = camera.GetPosition();
@@ -115,6 +116,10 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		if (settings.technique != SplatTechnique::ComputeRaster)
 		{
 			BuildSortChoice(settings);
+		}
+		if (models)
+		{
+			BuildModelSection(*models);
 		}
 	}
 	ImGui::End();
@@ -166,7 +171,7 @@ bool Ui::WantsKeyboard() const
 	return ImGui::GetIO().WantCaptureKeyboard;
 }
 
-bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera, SplatSettings &settings)
+bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera, SplatSettings &settings, SceneModels *models)
 {
 	imgui::newFrame();
 	if (m_window)
@@ -182,7 +187,7 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	// In a display of a few pixels ImGui would move the panel off its top left, and it would stay there
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
-	const bool   reset   = m_visible && fits && BuildPanel(m_info, m_timings, camera, framebuffer, m_window, canResetCamera, settings, m_visible);
+	const bool   reset   = m_visible && fits && BuildPanel(m_info, m_timings, camera, framebuffer, m_window, canResetCamera, settings, m_visible, models);
 	ImGui::Render();
 	return reset;
 }

@@ -12,6 +12,8 @@ struct GLFWwindow;
 namespace msplat::rojo::renderer
 {
 
+class SceneModels;
+
 // What the panel says about a run.
 struct UiInfo
 {
@@ -49,8 +51,11 @@ class Ui
 	bool WantsKeyboard() const;
 
 	// Builds the panel for one frame into a target of `framebuffer` pixels. Call once per frame, with no device
-	// frame open. The panel shows and changes `settings`. With canResetCamera the panel offers to reset the camera; returns true when that was pressed.
-	bool NewFrame(const app::Camera &camera, rojoRHI::Extent2D framebuffer, bool canResetCamera, SplatSettings &settings);
+	// frame open. The panel shows and changes `settings`, and `models` if given, whose splats it then counts in
+	// place of UiInfo's. With canResetCamera the panel offers to reset the camera; returns true when that was
+	// pressed.
+	bool NewFrame(const app::Camera &camera, rojoRHI::Extent2D framebuffer, bool canResetCamera, SplatSettings &settings,
+	              SceneModels *models = nullptr);
 
 	// Draws what NewFrame built over `target`, in a render pass of its own. Call once after NewFrame, inside the
 	// device frame and outside a render pass. The target is in Layout::ColorAttachment, last written by colour

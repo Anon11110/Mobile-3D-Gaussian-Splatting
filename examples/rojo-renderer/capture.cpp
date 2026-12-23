@@ -16,7 +16,7 @@ namespace msplat::rojo::renderer
 
 using namespace rojoRHI;
 
-Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
+Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info, SceneModels *models)
 {
 	const Extent2D extent = options.size;
 	// Buffer rows of a texture copy are a multiple of 256 bytes apart
@@ -50,7 +50,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 		if (ui)
 		{
 			ui->SetTimings(timings.Shown());
-			ui->NewFrame(camera, extent, !options.orbit, settings);
+			ui->NewFrame(camera, extent, !options.orbit, settings, models);
 		}
 		resized = renderer.Resize(device, extent, settings, &scene.Positions());
 		if (!resized)

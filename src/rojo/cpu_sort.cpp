@@ -109,9 +109,10 @@ void CpuSort::Destroy(Device &device)
 }
 
 // The sorter cannot say which request a result answers: it publishes one before it takes the next request, and
-// drops a request while one is pending. So a result counts only if it is in order for `view`, and the request
-// is repeated until one is. Once no other sort is pending the request is taken and its result passes, so this
-// ends. A repeated request that is taken after all only sorts the same view again.
+// drops a request while one is pending. So a result counts only if it is in order for `view` and the positions
+// as they are now, and the request is repeated until one is. Once no other sort is pending the request is taken,
+// with a copy of those positions, and its result passes, so this ends. A repeated request that is taken after all
+// only sorts the same view again.
 std::span<const uint32_t> CpuSort::WaitForOrder(const math::mat4 &view)
 {
 	for (;;)

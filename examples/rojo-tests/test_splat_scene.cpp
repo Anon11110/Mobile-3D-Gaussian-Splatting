@@ -280,7 +280,7 @@ std::optional<Image> Draw(const SplatSoA &splats, const SplatFrame &frame)
 
 	device.beginFrame();
 	CommandList list = device.acquireCommandList(QueueType::Graphics, "splats");
-	renderer->Prepare(device, list, scene->Inputs(), frame);
+	renderer->Prepare(device, list, scene->Inputs(list), frame);
 
 	const std::array toTarget{TextureBarrier{.texture = target, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
 	list.barrier({}, {}, toTarget);
@@ -347,7 +347,7 @@ RHI_TEST(SplatScenePacksSplatsWithoutSh)
 	                     "colors"));
 	RHI_ASSERT(packed.shRest.empty());
 	RHI_ASSERT(SameWords(packed.meshIndices, {0, 0, 0}, "meshIndices"));
-	RHI_ASSERT(AllNear(packed.modelMatrix, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1}, 0.0, "modelMatrix"));
+	RHI_ASSERT(AllNear(packed.modelMatrices, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1}, 0.0, "modelMatrices"));
 	return true;
 }
 
@@ -561,12 +561,6 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 	RHI_ASSERT(scene.has_value() && renderer.has_value());
 	RHI_ASSERT_EQ(uint32_t(2), scene->Count());
 	RHI_ASSERT_EQ(uint32_t(3), scene->ShDegree());
-	const msplat::rojo::SplatInputs inputs = scene->Inputs();
-	for (Addr address : {inputs.positions, inputs.covariances, inputs.colors, inputs.shRest, inputs.meshIndices, inputs.modelMatrices})
-	{
-		RHI_ASSERT(address.lo != 0 || address.hi != 0);
-	}
-
 	uint32_t                 count = 0;
 	std::vector<uint32_t>    order;
 	std::vector<RasterSplat> records;
@@ -575,8 +569,13 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		Fence    fence = device.createFence(0, "upload").value();
 
 		device.beginFrame();
-		CommandList list = device.acquireCommandList(QueueType::Graphics, "upload");
-		renderer->Prepare(device, list, scene->Inputs(), frame);
+		CommandList                     list   = device.acquireCommandList(QueueType::Graphics, "upload");
+		const msplat::rojo::SplatInputs inputs = scene->Inputs(list);
+		for (Addr address : {inputs.positions, inputs.covariances, inputs.colors, inputs.shRest, inputs.meshIndices, inputs.modelMatrices})
+		{
+			RHI_ASSERT(address.lo != 0 || address.hi != 0);
+		}
+		renderer->Prepare(device, list, inputs, frame);
 		list.barrier(std::array{kComputeToCopy});
 		const Buffer countBack   = transfer.Readback(list, renderer->VisibleCount(), sizeof(uint32_t));
 		const Buffer orderBack   = transfer.Readback(list, renderer->SortedValues(), 2 * sizeof(uint32_t));
