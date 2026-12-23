@@ -1,6 +1,7 @@
 #include "backend_name.h"
 #include "capture.h"
 #include "check.h"
+#include "debug_failures.h"
 #include "frame.h"
 #include "options.h"
 #include "splat_renderer.h"
@@ -75,11 +76,7 @@ void Run(const Options &options, const msplat::engine::SplatSoA &splats)
 
 int main(int argc, char **argv)
 {
-#ifdef _WIN32
-	// A Debug build shows a dialog on abort(), which would block an unattended run
-	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-	_set_error_mode(_OUT_TO_STDERR);
-#endif
+	rhi::test::disable_failure_dialogs();
 
 	const std::expected<Options, std::string> options = ParseOptions({argv + 1, argv + argc});
 	if (!options)

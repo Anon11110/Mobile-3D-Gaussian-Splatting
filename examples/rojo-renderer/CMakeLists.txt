@@ -34,6 +34,7 @@ else()
     message(FATAL_ERROR "rojo-renderer: RojoRHI v1.3.3 presents on macOS and Windows only")
 endif()
 
+target_include_directories(rojo-renderer PRIVATE ${CMAKE_SOURCE_DIR}/rhi/tests)  # debug_failures.h
 target_link_libraries(rojo-renderer PRIVATE msplat-rojo msplat-rojo-imgui-adapter msplat-imgui-rojo core RojoRHI::RojoRHI glfw)
 target_compile_definitions(rojo-renderer PRIVATE "MSPLAT_ROJO_BACKEND=\"${ROJORHI_BACKEND}\"")
 rojorhi_d3d12_copy_runtime(rojo-renderer)

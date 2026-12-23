@@ -1,9 +1,7 @@
+#include "debug_failures.h"
 #include "test_framework.h"
 #include <chrono>
 #include <iomanip>
-#ifdef _WIN32
-#include <cstdlib>
-#endif
 
 namespace rhi {
 namespace test {
@@ -65,11 +63,7 @@ int run_tests(const std::string& filter = "all") {
 } // namespace rhi
 
 int main(int argc, char* argv[]) {
-#ifdef _WIN32
-    // A Debug build shows a dialog on abort(), which would block an unattended run
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    _set_error_mode(_OUT_TO_STDERR);
-#endif
+    rhi::test::disable_failure_dialogs();
 
     std::string filter = "all";
 
