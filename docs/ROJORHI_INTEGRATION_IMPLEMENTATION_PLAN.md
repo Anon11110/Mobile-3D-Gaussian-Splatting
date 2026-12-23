@@ -159,9 +159,22 @@ changes needed:
 - A scripted window check on D3D12 passed with no validation messages: clear colour, resize larger and
   smaller, 40 quick size changes, minimise, maximise, restore and close.
 
-Other GPUs and WARP (the D3D12 software adapter) are not tested.
+Results for stage 3 at commit `89af52b`, same machine, with no source changes:
 
-Stage 3 code has not yet run on Windows. Remaining: stages 3 and 4 on D3D12, and Vulkan. Nothing has
+- All D3D12 shader libraries package, and MSVC Debug and Release builds have no warnings.
+- 62 of 62 `rojo-tests` pass in Debug with validation, in Release, with GPU-based validation and
+  on WARP (the D3D12 software adapter).
+- `flowers_1` default view compared with the unfixed current renderer on Vulkan: PSNR 70.5 dB,
+  largest difference 2 of 255 (WARP: 55.7 dB, 12). Four other still views in Debug: 65.0 to
+  70.8 dB. The train scene: 62.8 dB, largest difference 3.
+- No validation messages in the Debug captures. A window presented 120 frames in Debug.
+- GPU-based validation and WARP are CMake options, set when configuring:
+  `-DROJORHI_D3D12_DEBUG=gbv` and `-DROJORHI_D3D12_ADAPTER=warp`. As environment variables they have
+  no effect.
+- Not checked: the ImGui panel, `--orbit`, and resize, minimise and manual close with a scene
+  loaded; other GPUs.
+
+Remaining: the unchecked items above, stage 4 on D3D12, and Vulkan. Nothing has
 run with RojoRHI on Vulkan or Android.
 
 ## Known differences from the current renderer
