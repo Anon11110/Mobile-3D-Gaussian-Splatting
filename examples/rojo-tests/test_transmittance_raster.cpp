@@ -786,6 +786,7 @@ RHI_TEST(TransmittanceCaptureUsesTheOptions)
 
 	std::ifstream     file(path, std::ios::binary);
 	const std::string image{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	file.close();        // Windows does not remove an open file
 	std::filesystem::remove(path);
 	const std::string header = "P6\n96 64\n255\n";
 	RHI_ASSERT(image.starts_with(header) && image.size() == header.size() + 96 * 64 * 3);
