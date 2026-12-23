@@ -151,7 +151,7 @@ On last-generation flagship mobile GPUs (Snapdragon 8 Elite / Exynos 2500) at 32
 
 ## Experimental RojoRHI Backend
 
-An experimental [RojoRHI](https://github.com/AmanThuL/rojo-rhi) backend is being integrated behind the CMake option `MSPLAT_ENABLE_ROJORHI` (off by default). The existing RHI remains the default. The RojoRHI backend cannot load or draw a scene yet; see the [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) for its status and build instructions.
+An experimental [RojoRHI](https://github.com/AmanThuL/rojo-rhi) backend is being integrated behind the CMake option `MSPLAT_ENABLE_ROJORHI` (off by default). The existing RHI remains the default. The RojoRHI backend draws a scene on Metal, but not every rendering path is ported; see the [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) for its status and build instructions.
 
 ## Windows
 

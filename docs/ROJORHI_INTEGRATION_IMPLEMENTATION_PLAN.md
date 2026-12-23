@@ -21,7 +21,9 @@ ctest --test-dir build-rojo --output-on-failure
 build-rojo/bin/rojo-renderer
 ```
 
-`rojo-renderer` does not draw splats yet. It clears its window.
+Run `rojo-renderer` from the repository root, or pass `--scene <file>`. Options: `--scene <file>`,
+`--camera px,py,pz,tx,ty,tz`, `--size`, `--frames`, `--capture file.ppm` (renders to a file without
+opening a window), `--orbit`, `--ui` / `--no-ui` (`--ui` needs `--capture`) and `--help`.
 
 Requirements:
 
@@ -29,8 +31,8 @@ Requirements:
   On Windows, D3D12 has been run on one GPU; see stage 5.
 - The dependencies of the normal build, including the Vulkan SDK and the other submodules. The
   current renderer is configured in the same build tree.
-- Network access when configuring, which downloads the Slang compiler and backend dependencies that
-  the release pins.
+- Network access on the first configure, which downloads the Slang compiler, backend dependencies
+  that the release pins and Dear ImGui from GitHub.
 
 Run the tests in Debug. RojoRHI's Debug validation is what catches missing barriers; Release tests can
 pass without them.
@@ -79,22 +81,40 @@ Results on an Apple M3 Max:
 - Precompute plus sort gives the same order as the current renderer's CPU sorter for 20,000 splats.
 - All shaders package for metal4 and vulkan, and the SPIR-V passes `spirv-val`.
 
-No scene is drawn yet, and no image has been compared with the current renderer.
-
 ## Stage 3: Default hardware raster path on Metal
 - **Goal**: Load a scene and render it with ImGui in `rojo-renderer`.
 - **Success Criteria**: Image matches `3dgs-renderer` (the current renderer) for the same scene and camera.
 - **Tests**: Image comparison on `flowers_1.ply`, fetched by `scripts/download_assets.py flowers_1`.
-- **Status**: Not Started
+- **Status**: Complete
 
-ImGui support is still to be solved: the CMake build of RojoRHI v1.3.3 does not include its ImGui
-adapter. Also, `cmake/imgui.cmake` always links Vulkan and `imgui_impl_vulkan`; a D3D12 build must use
-neither.
+Results on an Apple M3 Max at commit `89af52b`:
+
+- `rojo-renderer` loads a scene and renders it with Dear ImGui.
+- Compared with the current renderer on `flowers_1` at 1280x720 across five still views: PSNR is 63.7
+  to 69.8 dB, with no channel off by more than 3 levels of 255. Causes: 32-bit instead of 16-bit colour
+  arithmetic (the largest part); quads split along the other diagonal from the flipped clip space;
+  small rounding differences between the two shader compilers and the order of splats at equal or
+  nearly equal depth. Fed the current renderer's own splat records, the port draws its images bit for
+  bit in all five views. Limits: one scene, still views, SH degree 3, one Mac.
+- Moving camera: frame 40 of an orbit differs from a still taken at the same position in at most 13
+  pixels, by one level each.
+- Resize down to 1x1, minimise and restore produced no validation errors. These checks were scripted
+  and not tried with a real mouse or keyboard.
+- Tests: 63 pass on Metal in Debug with Metal validation, 63 in Release and 64 on the null backend.
+  With `MSPLAT_ENABLE_ROJORHI` off, 19 RHI and 72 unit tests pass and nothing is downloaded.
+- About 5 ms per frame at 1280x720 in Release, measured by wall clock, not GPU timers.
+- Known gaps: file names outside the system code page do not load; with `--frames`, a minimised window
+  waits until restored.
+
+ImGui is handled separately for the RojoRHI build. `cmake/imgui_rojo.cmake` downloads a pinned Dear
+ImGui (public `ocornut/imgui` commit `83f66862`), so the first configure needs access to GitHub.
+`cmake/rojorhi_imgui.cmake` provides a temporary target for RojoRHI's ImGui adapter until RojoRHI's
+CMake build has one. The current renderer keeps its own ImGui; the two never link into one executable.
 
 ## Stage 4: Remaining paths
 - **Goal**: Port every technique that works in the current renderer, all with equal priority. These
   include the compute raster path, the integrated-scan and wave-optimised sorts, the CPU sort backend,
-  async compute, transmittance culling and GPU scope timings.
+  async compute, transmittance culling, GPU scope timings and multi-model scenes.
 - **Success Criteria**: Each path matches the in-house RHI's output for the same technique.
 - **Tests**: Image comparison of each technique with its own reference image; sort tests on every
   variant.
@@ -106,12 +126,15 @@ from the hardware path by about 41 dB PSNR.
 
 What some techniques need:
 
+- **Multiple models per scene**: the port handles one model per scene, while the current renderer can
+  load, remove and transform several; that must be ported too.
 - **Wave (subgroup) operations**, which RojoRHI v1.3.3 does not promise. The scatter shaders of both
   integrated-scan sort variants, including the one called portable, use them, sized for 32 lanes. So do
   the subgroup histogram and prefix scan of the wave-optimised sort, and compute raster's preprocess
   shader, which also uses `half`. Only the prescan portable sort is wave-free, and it is the one ported.
-- **Transmittance culling** needs to read the colour attachment in the pass that writes it. v1.3.3
-  offers no such read. The technique is deferred, not dropped.
+- **Transmittance culling** needs to read the colour attachment in the pass that writes it. RojoRHI
+  v1.3.3 offers no such read. The plan is to split the render pass instead, at the cost of extra pass
+  boundaries. It is not done yet.
 - **The CPU sort backend** needs `splat_raster.vert.hlsl` ported and a per-frame upload of sorted
   indices. For transmittance culling it also needs ascending order, which the current CPU backend does
   not provide.
@@ -132,13 +155,14 @@ changes needed:
 - All four shader libraries package for d3d12, and also for vulkan.
 - 25 `rojo-tests` pass on D3D12 in Debug with RojoRHI and D3D12 validation on, also with GPU-based
   validation, and in Release.
-- `rojo-renderer --frames 120` presents 120 frames without validation messages. The colour on screen
-  has not been checked by eye, nor have resize, minimise and manual close.
+- `rojo-renderer --frames 120` presents 120 frames without validation messages.
+- A scripted window check on D3D12 passed with no validation messages: clear colour, resize larger and
+  smaller, 40 quick size changes, minimise, maximise, restore and close.
 
 Other GPUs and WARP (the D3D12 software adapter) are not tested.
 
-Remaining: everything that depends on stages 3 and 4, and Vulkan. Nothing has run with RojoRHI on
-Vulkan or Android.
+Stage 3 code has not yet run on Windows. Remaining: stages 3 and 4 on D3D12, and Vulkan. Nothing has
+run with RojoRHI on Vulkan or Android.
 
 ## Known differences from the current renderer
 - Pipeline statistics and heap usage are not available.
@@ -155,8 +179,9 @@ Vulkan or Android.
   per splat, read only by the SH evaluation) to be split.
 
 ## Notes for later stages
-- The renderer must fill `SplatFrame` with a projection that does not flip y and a positive `focal[1]`,
-  unlike the current renderer: RojoRHI's clip space has +y up.
+- The renderer passes `Camera`'s projection matrix unchanged (`[1][1]` negative) with a negative
+  `focal[1]`. RojoRHI's clip space has +y up, and the image is meant to have world +y at the bottom,
+  as in the current renderer.
 - Chunked draws (used only by transmittance culling) must pass their first instance through the root
   block (per-draw shader parameters) or `drawId`, or every chunk draws the first chunk's splats.
 - The compute raster path needs a fullscreen pass to reach the swapchain: there is no scaled blit, and
