@@ -1,15 +1,24 @@
-#include "native_surface.h"
+#include "backend_name.h"
+#include "capture.h"
+#include "check.h"
+#include "frame.h"
+#include "options.h"
+#include "splat_renderer.h"
+#include "splat_scene.h"
+#include "window.h"
 
-#include <GLFW/glfw3.h>
-#include <array>
 #include <cstdlib>
+#include <format>
 #include <iostream>
+#include <memory>
+#include <msplat/engine/splat/splat_soa.h>
+#include <optional>
 #include <rojoRHI/RHI.h>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 
 using namespace rojoRHI;
+using namespace msplat::rojo;
+using namespace msplat::rojo::renderer;
 
 namespace
 {
@@ -20,16 +29,6 @@ constexpr bool kValidation = false;
 constexpr bool kValidation = true;
 #endif
 
-template <class T>
-T Check(Result<T> result, const char *what)
-{
-	if (!result)
-	{
-		throw std::runtime_error(std::string(what) + " failed: " + result.error().message);
-	}
-	return *result;
-}
-
 void LogMessage(MessageSeverity severity, std::string_view message, void *)
 {
 	const char *level = severity == MessageSeverity::Error ? "error" : severity == MessageSeverity::Warning ? "warning" :
@@ -37,75 +36,43 @@ void LogMessage(MessageSeverity severity, std::string_view message, void *)
 	std::cerr << "[RojoRHI " << level << "] " << message << std::endl;
 }
 
-Extent2D FramebufferSize(GLFWwindow *window)
+void Run(const Options &options, const msplat::engine::SplatSoA &splats)
 {
-	int width = 0, height = 0;
-	glfwGetFramebufferSize(window, &width, &height);
-	return {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
-}
-
-// Clears the swapchain image. Returns false when no image was available.
-bool RenderFrame(Device &device, Swapchain &swapchain, Extent2D extent)
-{
-	device.beginFrame();
-	const Texture image    = swapchain.acquire();
-	const bool    acquired = image.bits != 0;
-	if (acquired)
+	// Before the device: on WARP, glfwCreateWindow aborts inside Windows when a device already exists. It stays
+	// hidden until its title is known, and it outlives the device, whose swapchain presents to it.
+	std::optional<Window> window;
+	if (options.capture.empty())
 	{
-		CommandList      list = device.acquireCommandList(QueueType::Graphics, "frame");
-		const std::array toTarget{TextureBarrier{.texture = image, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
-		list.barrier({}, {}, toTarget);
-
-		const std::array colors{ColorAttachment{.texture = image, .load = LoadOp::Clear, .clear = {0.1f, 0.2f, 0.4f, 1.0f}}};
-		list.beginRenderPass({.colors = colors, .area = {0, 0, extent.width, extent.height}, .label = "clear"});
-		list.endRenderPass();
-
-		const std::array toPresent{TextureBarrier{.texture = image, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::Present}};
-		list.barrier({}, {}, toPresent);
-		list.end();
-
-		Queue graphics = device.queue(QueueType::Graphics);
-		graphics.submit(std::array{list});
-		graphics.present(swapchain);
+		window.emplace(options.size);
 	}
-	device.endFrame();
-	return acquired;
-}
-
-void Run(GLFWwindow *window, uint32_t maxFrames)
-{
 	Device device = Check(createDevice({.validation = kValidation, .framesInFlight = 2, .label = "rojo-renderer"}), "createDevice");
-	std::cout << "RojoRHI device: " << device.capabilities().adapterName << " (" << device.capabilities().floorName << ")" << std::endl;
 
-	Extent2D  extent    = FramebufferSize(window);
-	Swapchain swapchain = Check(device.createSwapchain({.nativeSurface = GetNativeSurface(window), .label = "main"}), "createSwapchain");
+	const std::string_view backend = BackendName(MSPLAT_ROJO_BACKEND);
+	const std::string_view adapter = device.capabilities().adapterName;
+	std::cout << "RojoRHI device: " << adapter << ", backend " << backend << " (" << device.capabilities().floorName << ")" << std::endl;
 
-	uint32_t presented = 0;
-	while (!glfwWindowShouldClose(window) && (maxFrames == 0 || presented < maxFrames))
+	SplatScene    scene    = Check(SplatScene::Create(device, splats), "Loading the scene");
+	SplatRenderer renderer = Check(SplatRenderer::Create(device, scene.Count(), kColorFormat), "Creating the splat passes");
+
+	const UiInfo info{.backend = std::string(backend), .adapter = std::string(adapter), .splatCount = scene.Count(), .shDegree = scene.ShDegree()};
+
+	if (window)
 	{
-		glfwPollEvents();
-		const Extent2D current = FramebufferSize(window);
-		if (current.width == 0 || current.height == 0)
-		{
-			glfwWaitEvents();        // minimised
-			continue;
-		}
-		if (current.width != extent.width || current.height != extent.height)
-		{
-			swapchain.resize(current);
-			extent = current;
-		}
-		presented += RenderFrame(device, swapchain, extent) ? 1 : 0;
+		window->Show(std::format("3DGS Renderer (RojoRHI, {}, {})", backend, adapter));
+		RunWindow(device, *window, renderer, scene, options, info);
 	}
-	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
+	else
+	{
+		RunCapture(device, renderer, scene, options, info);
+	}
 
-	device.destroy(swapchain);
+	renderer.Destroy(device);
+	scene.Destroy(device);
 	destroyDevice(device);
 }
 
 }        // namespace
 
-// Usage: rojo-renderer [--frames N]   Exits after N presented frames; runs until closed by default.
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -114,31 +81,36 @@ int main(int argc, char **argv)
 	_set_error_mode(_OUT_TO_STDERR);
 #endif
 
-	const uint32_t maxFrames = argc == 3 && std::string_view(argv[1]) == "--frames" ? static_cast<uint32_t>(std::atoi(argv[2])) : 0;
-
-	setMessageCallback(LogMessage, nullptr);
-	if (!glfwInit())
+	const std::expected<Options, std::string> options = ParseOptions({argv + 1, argv + argc});
+	if (!options)
 	{
-		std::cerr << "Failed to initialize GLFW" << std::endl;
+		std::cerr << options.error() << std::endl
+		          << kUsage;
 		return 1;
 	}
-	glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-	GLFWwindow *window = glfwCreateWindow(1280, 720, "3DGS Renderer (RojoRHI)", nullptr, nullptr);
-
-	int status = 1;
-	if (window)
+	if (options->help)
 	{
-		try
-		{
-			Run(window, maxFrames);
-			status = 0;
-		}
-		catch (const std::exception &e)
-		{
-			std::cerr << e.what() << std::endl;
-		}
-		glfwDestroyWindow(window);
+		std::cout << kUsage;
+		return 0;
 	}
-	glfwTerminate();
-	return status;
+
+	setMessageCallback(LogMessage, nullptr);
+	try
+	{
+		// Before the device and the window, so that a wrong path fails at once
+		const Result<std::shared_ptr<msplat::engine::SplatSoA>> splats = LoadSplats(options->scene);
+		if (!splats)
+		{
+			std::cerr << splats.error().message << std::endl
+			          << "The default scene, " << Options{}.scene.generic_string() << ", is downloaded with: python3 scripts/download_assets.py flowers_1" << std::endl;
+			return 1;
+		}
+		Run(*options, **splats);
+		return 0;
+	}
+	catch (const std::exception &e)
+	{
+		std::cerr << e.what() << std::endl;
+		return 1;
+	}
 }

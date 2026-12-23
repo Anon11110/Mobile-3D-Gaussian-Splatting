@@ -5,15 +5,27 @@ add_executable(rojo-tests
     test_device.cpp
     test_imgui.cpp
     test_radix_sorter.cpp
+    test_rojo_renderer.cpp
+    test_rojo_ui.cpp
     test_splat_pipeline.cpp
     test_splat_precompute.cpp
     test_splat_raster.cpp
     test_splat_scene.cpp
     # The GPU order is compared with the CPU sorter's; linking engine would bring in Vulkan
     ${CMAKE_SOURCE_DIR}/src/engine/sorting/cpu_splat_sorter.cpp
+    # The parts of rojo-renderer that need no window
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/capture.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/frame.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/options.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/orbit.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ppm.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ui.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/view.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/camera.cpp
 )
 
 target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/rhi/tests)
+target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/examples/rojo-renderer)
 target_link_libraries(rojo-tests PRIVATE msplat-rojo msplat-rojo-imgui-adapter core)
 msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares.slang)
 

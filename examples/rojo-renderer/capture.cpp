@@ -1,0 +1,88 @@
+#include "capture.h"
+#include "check.h"
+#include "frame.h"
+#include "ppm.h"
+#include "view.h"
+#include <array>
+#include <format>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <stdexcept>
+
+namespace msplat::rojo::renderer
+{
+
+using namespace rojoRHI;
+
+void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
+{
+	const Extent2D extent = options.size;
+	// Buffer rows of a texture copy are a multiple of 256 bytes apart
+	const uint32_t rowPitch = (extent.width * 4 + 255) / 256 * 256;
+	const uint64_t size     = uint64_t(rowPitch) * extent.height;
+
+	const Texture target   = Check(device.createTexture({.format = kColorFormat, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::RenderTarget, .label = "capture"}), "createTexture");
+	const Buffer  readback = Check(device.createBuffer({.size = size, .memory = Memory::Readback, .label = "capture"}), "createBuffer");
+	const Fence   fence    = Check(device.createFence(0, "capture"), "createFence");
+
+	app::Camera       camera = MakeCamera(options);
+	const uint32_t    frames = options.frames > 0 ? options.frames : 1;
+	std::optional<Ui> ui;
+	if (options.ui)
+	{
+		ui.emplace(device, nullptr, info, true);
+	}
+	// As in the window, a frame waits only for the one that had its frame slot, so frames overlap
+	for (uint32_t frame = 0; frame < frames; ++frame)
+	{
+		const bool last = frame + 1 == frames;
+		if (options.orbit)
+		{
+			PlaceOrbitCamera(camera, options, frame);
+		}
+		if (ui)
+		{
+			ui->NewFrame(camera, extent, !options.orbit);
+		}
+		device.beginFrame();
+		CommandList list = device.acquireCommandList(QueueType::Graphics, "capture");
+		RecordSplats(device, list, renderer, scene, camera, target, extent);
+		if (ui)
+		{
+			ui->Record(list, target, extent);
+		}
+		if (last)
+		{
+			const std::array toCopy{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::CopySrc}};
+			list.barrier({}, {}, toCopy);
+			list.copyTextureToBuffer(target, {.extent = {extent.width, extent.height, 1}}, readback, {.rowPitch = rowPitch});
+		}
+		list.end();
+
+		const std::array signal{FenceValue{fence, 1}};
+		device.queue(QueueType::Graphics).submit(std::array{list}, {}, std::span(signal).first(last ? 1 : 0));
+		device.endFrame();
+	}
+	if (!device.wait({fence, 1}, UINT64_MAX))
+	{
+		throw std::runtime_error("the GPU did not finish the captured frames");
+	}
+
+	const std::span<const std::byte> pixels(device.cpuPointer(readback), size);
+	const auto                       written = WritePpm(options.capture, extent.width, extent.height, pixels, rowPitch);
+
+	device.destroy(fence);
+	device.destroy(readback);
+	device.destroy(target);
+	if (!written)
+	{
+		throw std::runtime_error(written.error());
+	}
+
+	// The position is printed so that --camera reads back the same floats
+	const math::vec3 position = camera.GetPosition();
+	std::cout << std::format("Wrote {}: {}x{}, frame {} of {}, camera position {},{},{}", options.capture.string(), extent.width, extent.height, frames, frames, position.x, position.y, position.z) << std::endl;
+}
+
+}        // namespace msplat::rojo::renderer

@@ -1,0 +1,44 @@
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <msplat/core/math/math.h>
+#include <rojoRHI/RHI.h>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace msplat::rojo::renderer
+{
+
+inline constexpr std::string_view kUsage =
+    "Usage: rojo-renderer [options]\n"
+    "  --scene <file>              splat file (default assets/splats/flowers_1/flowers_1.ply)\n"
+    "  --camera px,py,pz,tx,ty,tz  camera position and target (default 0,0,3,0,0,0)\n"
+    "  --size WxH                  window size, or image size with --capture (default 1280x720)\n"
+    "  --frames N                  exit after N frames; with --capture, render N frames (default 1)\n"
+    "  --orbit                     circle the target by one degree per frame\n"
+    "  --capture <file.ppm>        open no window; write the last frame to the file\n"
+    "  --ui                        with --capture, draw the panel into the image\n"
+    "  --no-ui                     start with the panel hidden; H shows it\n"
+    "  --help                      print this and exit\n";
+
+struct Options
+{
+	std::filesystem::path scene = "assets/splats/flowers_1/flowers_1.ply";
+	math::vec3            cameraPosition{0.0f, 0.0f, 3.0f};
+	math::vec3            cameraTarget{0.0f, 0.0f, 0.0f};
+	rojoRHI::Extent2D     size{1280, 720};
+	uint32_t              frames = 0;        // 0: not given
+	bool                  orbit  = false;
+	bool                  ui     = false;        // --ui: draw the panel into the captured image
+	bool                  noUi   = false;        // --no-ui: the window starts with the panel hidden
+	bool                  help   = false;        // --help: print the usage and do nothing else
+	std::filesystem::path capture;               // Empty: draw to a window
+};
+
+// The arguments after the program's name. The error says what is wrong with them.
+std::expected<Options, std::string> ParseOptions(std::span<const char *const> arguments);
+
+}        // namespace msplat::rojo::renderer

@@ -1,0 +1,146 @@
+#include "ui.h"
+#include "check.h"
+#include "frame.h"
+
+#include <array>
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <rojoRHI/ImGuiAdapter.h>
+
+namespace msplat::rojo::renderer
+{
+
+using namespace rojoRHI;
+
+namespace
+{
+
+// The shortest display side the panel is built for
+constexpr float kMinDisplay = 64.0f;
+
+// Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
+bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuffer, bool measured, bool canResetCamera, bool &visible)
+{
+	bool reset = false;
+	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+	// A size on both axes, so that ImGui draws the window in its first frame
+	ImGui::SetNextWindowSize(ImVec2(400, 285), ImGuiCond_FirstUseEver);
+	if (ImGui::Begin("3DGS Renderer Controls", &visible))
+	{
+		ImGui::SeparatorText("Performance");
+		if (measured)
+		{
+			const float fps = ImGui::GetIO().Framerate;        // The average of the last 60 frames
+			ImGui::Text("FPS: %.1f", fps);
+			ImGui::Text("Frame time: %.2f ms", 1000.0f / fps);
+		}
+		else
+		{
+			ImGui::TextUnformatted("FPS: not measured");
+			ImGui::TextUnformatted("Frame time: not measured");
+		}
+		ImGui::Text("Framebuffer: %ux%u", framebuffer.width, framebuffer.height);
+
+		ImGui::SeparatorText("Scene");
+		ImGui::Text("Backend: %s", info.backend.c_str());
+		ImGui::Text("Device: %s", info.adapter.c_str());
+		ImGui::Text("Splats: %u", info.splatCount);
+		ImGui::Text("SH degree: %u", info.shDegree);
+
+		ImGui::SeparatorText("Camera");
+		const math::vec3 position = camera.GetPosition();
+		ImGui::Text("Position: %.3f, %.3f, %.3f", position.x, position.y, position.z);
+		ImGui::BeginDisabled(!canResetCamera);
+		reset = ImGui::Button("Reset camera");
+		ImGui::EndDisabled();
+		ImGui::TextDisabled("WASD QE move, right drag turns, H hides");
+	}
+	ImGui::End();
+	return reset;
+}
+
+}        // namespace
+
+Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
+    m_info(std::move(info)), m_window(window != nullptr), m_visible(visible)
+{
+	IMGUI_CHECKVERSION();
+	ImGui::CreateContext();
+	ImGui::GetIO().IniFilename = nullptr;        // No imgui.ini in the working directory
+	if (m_window && !ImGui_ImplGlfw_InitForOther(window, true))
+	{
+		ImGui::DestroyContext();
+		throw std::runtime_error("Failed to initialize Dear ImGui's GLFW backend");
+	}
+	const Result<void> initialised = imgui::init({.device = device, .colorFormat = kColorFormat});
+	if (!initialised)
+	{
+		if (m_window)
+		{
+			ImGui_ImplGlfw_Shutdown();
+		}
+		ImGui::DestroyContext();
+		Check(initialised, "Initializing Dear ImGui");
+	}
+}
+
+Ui::~Ui()
+{
+	imgui::shutdown();
+	if (m_window)
+	{
+		ImGui_ImplGlfw_Shutdown();
+	}
+	ImGui::DestroyContext();
+}
+
+bool Ui::WantsMouse() const
+{
+	return ImGui::GetIO().WantCaptureMouse;
+}
+
+bool Ui::WantsKeyboard() const
+{
+	return ImGui::GetIO().WantCaptureKeyboard;
+}
+
+bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera)
+{
+	imgui::newFrame();
+	if (m_window)
+	{
+		ImGui_ImplGlfw_NewFrame();
+	}
+	else
+	{
+		ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(framebuffer.width), static_cast<float>(framebuffer.height));
+	}
+	// Runs while the panel is hidden too, so that WantsMouse and WantsKeyboard stay right
+	ImGui::NewFrame();
+	// In a display of a few pixels ImGui would move the panel off its top left, and it would stay there
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
+	const bool   reset   = m_visible && fits && BuildPanel(m_info, camera, framebuffer, m_window, canResetCamera, m_visible);
+	ImGui::Render();
+	return reset;
+}
+
+void Ui::Record(CommandList &list, Texture target, Extent2D extent)
+{
+	ImDrawData *drawData = ImGui::GetDrawData();
+	imgui::prepare(list, drawData);
+	if (drawData->TotalVtxCount == 0)
+	{
+		return;
+	}
+
+	const std::array toBlend{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::ColorAttachment}};
+	list.barrier({}, {}, toBlend);
+
+	const std::array colors{ColorAttachment{.texture = target, .load = LoadOp::Load}};
+	list.beginRenderPass({.colors = colors, .area = {0, 0, extent.width, extent.height}, .label = "ui"});
+	imgui::render(list, drawData);
+	list.endRenderPass();
+}
+
+}        // namespace msplat::rojo::renderer
