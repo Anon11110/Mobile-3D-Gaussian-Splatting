@@ -11,6 +11,7 @@ add_executable(rojo-tests
     test_splat_precompute.cpp
     test_splat_raster.cpp
     test_splat_scene.cpp
+    test_transmittance_raster.cpp
     # The GPU order is compared with the CPU sorter's; linking engine would bring in Vulkan
     ${CMAKE_SOURCE_DIR}/src/engine/sorting/cpu_splat_sorter.cpp
     # The parts of rojo-renderer that need no window

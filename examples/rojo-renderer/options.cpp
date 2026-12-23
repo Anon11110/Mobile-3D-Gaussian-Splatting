@@ -110,7 +110,13 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			options.noUi = true;
 			continue;
 		}
-		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture")
+		if (name == "--transmittance-culling")
+		{
+			options.splats.technique = SplatTechnique::TransmittanceCulling;
+			continue;
+		}
+		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture" &&
+		    name != "--chunks" && name != "--saturation-threshold")
 		{
 			return std::unexpected(std::format("unknown option {}", name));
 		}
@@ -137,6 +143,18 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		else if (name == "--size")
 		{
 			valid = ParseSize(value, options);
+		}
+		else if (name == "--chunks")
+		{
+			const std::optional<uint32_t> chunks    = ParseCount(value, TransmittanceRaster::kMaxChunks);
+			valid                                   = chunks.has_value();
+			options.splats.transmittance.chunkCount = chunks.value_or(0);
+		}
+		else if (name == "--saturation-threshold")
+		{
+			const std::optional<float> threshold             = ParseNumber(std::string(value));
+			valid                                            = threshold && *threshold >= kMinSaturationThreshold && *threshold <= kMaxSaturationThreshold;
+			options.splats.transmittance.saturationThreshold = threshold.value_or(0.0f);
 		}
 		else
 		{

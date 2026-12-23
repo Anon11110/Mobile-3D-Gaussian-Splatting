@@ -1,5 +1,6 @@
 #pragma once
 
+#include "splat_renderer.h"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -22,6 +23,9 @@ inline constexpr std::string_view kUsage =
     "  --capture <file.ppm>        open no window; write the last frame to the file\n"
     "  --ui                        with --capture, draw the panel into the image\n"
     "  --no-ui                     start with the panel hidden; H shows it\n"
+    "  --transmittance-culling     draw nearest first in chunks, skipping saturated pixels\n"
+    "  --chunks N                  chunks of --transmittance-culling, 1 to 8 (default 4)\n"
+    "  --saturation-threshold X    transmittance below which a pixel is saturated, 0.001 to 1.001 (default 0.01)\n"
     "  --help                      print this and exit\n";
 
 struct Options
@@ -36,6 +40,7 @@ struct Options
 	bool                  noUi   = false;        // --no-ui: the window starts with the panel hidden
 	bool                  help   = false;        // --help: print the usage and do nothing else
 	std::filesystem::path capture;               // Empty: draw to a window
+	SplatSettings         splats;                // The technique, which the panel can change in a window
 };
 
 // The arguments after the program's name. The error says what is wrong with them.

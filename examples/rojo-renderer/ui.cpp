@@ -19,12 +19,13 @@ namespace
 constexpr float kMinDisplay = 64.0f;
 
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
-bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuffer, bool measured, bool canResetCamera, bool &visible)
+bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuffer, bool measured, bool canResetCamera, SplatSettings &settings,
+                bool &visible)
 {
 	bool reset = false;
 	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
 	// A size on both axes, so that ImGui draws the window in its first frame
-	ImGui::SetNextWindowSize(ImVec2(400, 285), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(400, 380), ImGuiCond_FirstUseEver);
 	if (ImGui::Begin("3DGS Renderer Controls", &visible))
 	{
 		ImGui::SeparatorText("Performance");
@@ -54,6 +55,27 @@ bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuf
 		reset = ImGui::Button("Reset camera");
 		ImGui::EndDisabled();
 		ImGui::TextDisabled("WASD QE move, right drag turns, H hides");
+
+		ImGui::SeparatorText("Rendering");
+		bool culling = settings.technique == SplatTechnique::TransmittanceCulling;
+		if (ImGui::Checkbox("Transmittance culling", &culling))
+		{
+			settings.technique = culling ? SplatTechnique::TransmittanceCulling : SplatTechnique::Hardware;
+		}
+		if (culling)
+		{
+			ImGui::Indent();
+			int chunks = static_cast<int>(settings.transmittance.chunkCount);
+			ImGui::SetNextItemWidth(180.0f);        // Leaves room for the labels
+			if (ImGui::SliderInt("Chunk count", &chunks, 1, TransmittanceRaster::kMaxChunks, "%d", ImGuiSliderFlags_AlwaysClamp))
+			{
+				settings.transmittance.chunkCount = static_cast<uint32_t>(chunks);
+			}
+			ImGui::SetNextItemWidth(180.0f);
+			ImGui::SliderFloat("Saturation threshold", &settings.transmittance.saturationThreshold, kMinSaturationThreshold, kMaxSaturationThreshold, "%.3f",
+			                   ImGuiSliderFlags_AlwaysClamp);
+			ImGui::Unindent();
+		}
 	}
 	ImGui::End();
 	return reset;
@@ -104,7 +126,7 @@ bool Ui::WantsKeyboard() const
 	return ImGui::GetIO().WantCaptureKeyboard;
 }
 
-bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera)
+bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera, SplatSettings &settings)
 {
 	imgui::newFrame();
 	if (m_window)
@@ -120,7 +142,7 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	// In a display of a few pixels ImGui would move the panel off its top left, and it would stay there
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
-	const bool   reset   = m_visible && fits && BuildPanel(m_info, camera, framebuffer, m_window, canResetCamera, m_visible);
+	const bool   reset   = m_visible && fits && BuildPanel(m_info, camera, framebuffer, m_window, canResetCamera, settings, m_visible);
 	ImGui::Render();
 	return reset;
 }

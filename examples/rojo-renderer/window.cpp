@@ -71,7 +71,8 @@ Extent2D FramebufferSize(GLFWwindow *window)
 }
 
 // Draws into the swapchain's image and presents it. Returns false when no image was available.
-bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer, const SplatScene &scene, const app::Camera &camera, Ui &ui, Extent2D extent)
+bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer, const SplatScene &scene, const app::Camera &camera, Ui &ui, Extent2D extent,
+                  const SplatSettings &settings)
 {
 	device.beginFrame();
 	const Texture image    = swapchain.acquire();
@@ -79,7 +80,7 @@ bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer,
 	if (acquired)
 	{
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "frame");
-		RecordSplats(device, list, renderer, scene, camera, image, extent);
+		RecordSplats(device, list, renderer, scene, camera, image, extent, settings);
 		ui.Record(list, image, extent);
 
 		const std::array toPresent{TextureBarrier{.texture = image, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::Present}};
@@ -142,8 +143,9 @@ void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, co
 	std::optional<Ui> ui(std::in_place, device, handle, info, !options.noUi);
 	input.ui = &*ui;
 
-	uint32_t presented = 0;
-	double   lastTime  = glfwGetTime();
+	SplatSettings settings  = options.splats;        // As the panel has them
+	uint32_t      presented = 0;
+	double        lastTime  = glfwGetTime();
 	while (!glfwWindowShouldClose(handle) && (options.frames == 0 || presented < options.frames))
 	{
 		glfwPollEvents();
@@ -174,12 +176,12 @@ void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, co
 		lastTime = time;
 
 		// --orbit places the camera every frame, so there is nothing to reset then
-		if (ui->NewFrame(camera, extent, !options.orbit))
+		if (ui->NewFrame(camera, extent, !options.orbit, settings))
 		{
 			camera = MakeCamera(options);
 			SetAspect(camera, extent);
 		}
-		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent) ? 1 : 0;
+		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent, settings) ? 1 : 0;
 	}
 	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
 

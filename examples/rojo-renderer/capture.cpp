@@ -29,6 +29,7 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 	app::Camera       camera = MakeCamera(options);
 	const uint32_t    frames = options.frames > 0 ? options.frames : 1;
 	std::optional<Ui> ui;
+	SplatSettings     settings = options.splats;
 	if (options.ui)
 	{
 		ui.emplace(device, nullptr, info, true);
@@ -43,11 +44,11 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 		}
 		if (ui)
 		{
-			ui->NewFrame(camera, extent, !options.orbit);
+			ui->NewFrame(camera, extent, !options.orbit, settings);
 		}
 		device.beginFrame();
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "capture");
-		RecordSplats(device, list, renderer, scene, camera, target, extent);
+		RecordSplats(device, list, renderer, scene, camera, target, extent, settings);
 		if (ui)
 		{
 			ui->Record(list, target, extent);

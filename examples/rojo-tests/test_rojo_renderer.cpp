@@ -117,6 +117,9 @@ RHI_TEST(RojoRendererOptionsDefaults)
 	RHI_ASSERT(!options->ui);
 	RHI_ASSERT(!options->noUi);
 	RHI_ASSERT(options->capture.empty());
+	RHI_ASSERT(options->splats.technique == msplat::rojo::SplatTechnique::Hardware);
+	RHI_ASSERT_EQ(uint32_t(4), options->splats.transmittance.chunkCount);
+	RHI_ASSERT(options->splats.transmittance.saturationThreshold == 0.01f);
 	return true;
 }
 
@@ -140,6 +143,33 @@ RHI_TEST(RojoRendererOptionsReadsEveryOption)
 	RHI_ASSERT(!options->noUi);
 	const auto window = Parse({"--no-ui"});
 	RHI_ASSERT(window.has_value() && window->noUi && !window->ui);
+	return true;
+}
+
+RHI_TEST(RojoRendererOptionsReadsTransmittanceCulling)
+{
+	const auto options = Parse({"--transmittance-culling", "--chunks", "7", "--saturation-threshold", "0.25"});
+	RHI_ASSERT(options.has_value());
+	RHI_ASSERT(options->splats.technique == msplat::rojo::SplatTechnique::TransmittanceCulling);
+	RHI_ASSERT_EQ(uint32_t(7), options->splats.transmittance.chunkCount);
+	RHI_ASSERT(options->splats.transmittance.saturationThreshold == 0.25f);
+
+	// The settings alone are what the panel starts with when the box is ticked
+	const auto settings = Parse({"--chunks", "1", "--saturation-threshold", "1.001"});
+	RHI_ASSERT(settings.has_value() && settings->splats.technique == msplat::rojo::SplatTechnique::Hardware);
+	RHI_ASSERT_EQ(uint32_t(1), settings->splats.transmittance.chunkCount);
+	RHI_ASSERT(settings->splats.transmittance.saturationThreshold == 1.001f);
+	RHI_ASSERT(Parse({"--chunks", "8", "--saturation-threshold", "0.001"}).has_value());
+
+	// The ranges of the current renderer's sliders
+	for (const char *chunks : {"", "0", "9", "-1", "2.5", "four"})
+	{
+		RHI_ASSERT(Refused({"--chunks", chunks}));
+	}
+	for (const char *threshold : {"", "0", "0.0009", "1.002", "-0.5", "nan", "half"})
+	{
+		RHI_ASSERT(Refused({"--saturation-threshold", threshold}));
+	}
 	return true;
 }
 

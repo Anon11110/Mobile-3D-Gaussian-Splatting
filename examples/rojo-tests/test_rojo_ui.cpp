@@ -1,11 +1,14 @@
 // The panel of rojo-renderer, drawn offscreen as for a capture with --ui.
 
+#include "splat_renderer.h"
 #include "test_support.h"
 #include "ui.h"
 #include <imgui.h>
 
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
+using msplat::rojo::SplatSettings;
+using msplat::rojo::SplatTechnique;
 using msplat::rojo::renderer::Ui;
 
 namespace
@@ -24,6 +27,8 @@ struct PanelTarget
 	Fence    fence;
 	uint64_t frame = 0;
 	bool     valid = false;
+
+	SplatSettings settings;        // What the panel shows and changes
 
 	explicit PanelTarget(Device &device) :
 	    device(device)
@@ -52,7 +57,7 @@ struct PanelTarget
 	// Ui::NewFrame does.
 	bool Draw(Ui &ui, bool canReset = true, Extent2D display = {kWidth, kHeight})
 	{
-		const bool reset = ui.NewFrame(msplat::app::Camera{}, display, canReset);
+		const bool reset = ui.NewFrame(msplat::app::Camera{}, display, canReset, settings);
 		device.beginFrame();
 		CommandList      list = device.acquireCommandList(QueueType::Graphics, "panel");
 		const std::array toTarget{TextureBarrier{.texture = target, .srcStage = Stage::Copy, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
@@ -98,6 +103,19 @@ bool ClickReset(PanelTarget &panel, Ui &ui, bool canReset)
 	io.AddMouseButtonEvent(0, false);
 	reset |= panel.Draw(ui, canReset);
 	return reset;
+}
+
+// Clicks at (x, y), a frame for each event.
+void Click(PanelTarget &panel, Ui &ui, float x, float y)
+{
+	ImGuiIO &io = ImGui::GetIO();
+	panel.Draw(ui);
+	io.AddMousePosEvent(x, y);
+	panel.Draw(ui);
+	io.AddMouseButtonEvent(0, true);
+	panel.Draw(ui);
+	io.AddMouseButtonEvent(0, false);
+	panel.Draw(ui);
 }
 
 }        // namespace
@@ -193,5 +211,26 @@ RHI_TEST(RojoRendererUiResetsOnlyWhenAllowed)
 
 	RHI_ASSERT(!ClickReset(panel, ui, false));
 	RHI_ASSERT(ClickReset(panel, ui, true));        // The same click, so it was on the button
+	return true;
+}
+
+// The box switches the technique. Its sliders, shown only then, change the two settings.
+RHI_TEST(RojoRendererUiChoosesTransmittanceCulling)
+{
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui ui(test.device, nullptr, {}, true);
+
+	Click(panel, ui, 27.0f, 314.0f);        // The box
+	RHI_ASSERT(panel.settings.technique == SplatTechnique::TransmittanceCulling);
+	Click(panel, ui, 42.0f, 337.0f);        // The left end of the chunk slider
+	RHI_ASSERT_EQ(uint32_t(1), panel.settings.transmittance.chunkCount);
+	Click(panel, ui, 42.0f, 360.0f);        // The left end of the threshold slider
+	RHI_ASSERT(panel.settings.transmittance.saturationThreshold < 0.05f);
+	RHI_ASSERT(panel.settings.transmittance.saturationThreshold >= 0.001f);
+	Click(panel, ui, 27.0f, 314.0f);
+	RHI_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
 	return true;
 }

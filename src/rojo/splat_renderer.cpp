@@ -20,7 +20,7 @@ constexpr GlobalBarrier kFrameStart{
 // The sort reads the pairs and the count.
 constexpr GlobalBarrier kPrecomputeToSort{
     .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite};
-// The draw reads the sorted indices, the raster records and the draw arguments.
+// The draws read the sorted indices, the visible count, the raster records and the draw arguments.
 constexpr GlobalBarrier kSortToDraw{
     .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::VertexShader | Stage::IndirectArgs, .dstAccess = Access::ShaderRead | Access::IndirectArgs};
 
@@ -69,31 +69,67 @@ Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, 
 		return std::unexpected(raster.error());
 	}
 
+	Result<TransmittanceRaster> transmittance = TransmittanceRaster::Create(device, colorFormat);
+	if (!transmittance)
+	{
+		raster->Destroy(device);
+		sorter->Destroy(device);
+		precompute->Destroy(device);
+		return std::unexpected(transmittance.error());
+	}
+
 	SplatRenderer renderer;
-	renderer.m_precompute = *precompute;
-	renderer.m_sorter     = *sorter;
-	renderer.m_raster     = *raster;
+	renderer.m_transmittance = *transmittance;
+	renderer.m_precompute    = *precompute;
+	renderer.m_sorter        = *sorter;
+	renderer.m_raster        = *raster;
 	return renderer;
 }
 
 void SplatRenderer::Destroy(Device &device)
 {
+	m_transmittance.Destroy(device);
 	m_raster.Destroy(device);
 	m_sorter.Destroy(device);
 	m_precompute.Destroy(device);
 }
 
-void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame)
+void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, const SplatSettings &settings)
 {
+	m_settings = settings;
 	list.barrier(std::array{kFrameStart});
 	m_precompute.Record(device, list, inputs, frame, m_sorter.Pairs(), m_sorter.Count());
 	list.barrier(std::array{kPrecomputeToSort});
 	m_sorter.Record(device, list);
+	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
+	{
+		m_transmittance.WriteDrawArgs(device, list, m_sorter.Count(), m_settings.transmittance.chunkCount);
+	}
 	list.barrier(std::array{kSortToDraw});
+}
+
+Result<void> SplatRenderer::Rasterize(Device &device, CommandList &list, Extent2D extent)
+{
+	if (m_settings.technique != SplatTechnique::TransmittanceCulling)
+	{
+		return {};
+	}
+	Result<void> resized = m_transmittance.Resize(device, extent);
+	if (!resized)
+	{
+		return resized;
+	}
+	m_transmittance.Rasterize(device, list, m_sorter.SortedValues(), m_precompute.RasterSplats(), m_sorter.Count(), m_settings.transmittance.saturationThreshold);
+	return {};
 }
 
 void SplatRenderer::Draw(Device &device, CommandList &list)
 {
+	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
+	{
+		m_transmittance.Composite(device, list);
+		return;
+	}
 	m_raster.Draw(device, list, m_sorter.SortedValues(), m_precompute.RasterSplats(), m_precompute.DrawArgs());
 }
 
