@@ -16,6 +16,14 @@
 extern "C" const char *Android_ResolveAssetPath(const char *assetPath);
 #endif
 
+// The surface can dictate an extent other than the window size, so sizes come from the back buffer
+static void GetBackBufferSize(rhi::IRHISwapchain *swapchain, uint32_t &width, uint32_t &height)
+{
+	rhi::IRHITextureView *backBufferView = swapchain->GetBackBufferView(0);
+	width                                = backBufferView->GetWidth();
+	height                               = backBufferView->GetHeight();
+}
+
 GaussianSplatRendererApp::GaussianSplatRendererApp()
 {
 	m_fpsHistory.fill(0.0f);
@@ -55,8 +63,8 @@ bool GaussianSplatRendererApp::OnInit(app::DeviceManager *deviceManager)
 	m_orbitDistance = math::Length(m_camera.GetPosition() - m_orbitTarget);
 #endif
 
-	int width, height;
-	deviceManager->GetPlatformAdapter()->GetFramebufferSize(&width, &height);
+	uint32_t width, height;
+	GetBackBufferSize(swapchain, width, height);
 	float aspectRatio = static_cast<float>(width) / static_cast<float>(height);
 
 	m_camera.SetPerspectiveProjection(45.0f, aspectRatio, 0.1f, 1000.0f);
@@ -547,11 +555,11 @@ bool GaussianSplatRendererApp::OnInit(app::DeviceManager *deviceManager)
 	// Initialize compute rasterizer
 	if (m_scene->GetTotalSplatCount() > 0)
 	{
-		int fbWidth, fbHeight;
-		deviceManager->GetPlatformAdapter()->GetFramebufferSize(&fbWidth, &fbHeight);
+		uint32_t fbWidth, fbHeight;
+		GetBackBufferSize(swapchain, fbWidth, fbHeight);
 
 		m_computeRasterizer = container::make_unique<engine::ComputeSplatRasterizer>(device, vfs);
-		m_computeRasterizer->Initialize(static_cast<uint32_t>(fbWidth), static_cast<uint32_t>(fbHeight), m_scene->GetTotalSplatCount());
+		m_computeRasterizer->Initialize(fbWidth, fbHeight, m_scene->GetTotalSplatCount());
 
 		m_computeRasterizer->SetProfilingCallbacks(
 		    [this](rhi::IRHICommandList *cmd, bool begin) { RecordComputePreprocessTimestamp(cmd, begin); },
@@ -2646,12 +2654,12 @@ void GaussianSplatRendererApp::ReinitializeSortBackend(uint32_t newSplatCount)
 	// Reinitialize compute rasterizer with new splat count
 	if (m_computeRasterizer)
 	{
-		int fbWidth, fbHeight;
-		m_deviceManager->GetPlatformAdapter()->GetFramebufferSize(&fbWidth, &fbHeight);
+		uint32_t fbWidth, fbHeight;
+		GetBackBufferSize(m_deviceManager->GetSwapchain(), fbWidth, fbHeight);
 
 		// Recreate with new max splat count
 		m_computeRasterizer = container::make_unique<engine::ComputeSplatRasterizer>(device, vfs);
-		m_computeRasterizer->Initialize(static_cast<uint32_t>(fbWidth), static_cast<uint32_t>(fbHeight), newSplatCount);
+		m_computeRasterizer->Initialize(fbWidth, fbHeight, newSplatCount);
 
 		m_computeRasterizer->SetProfilingCallbacks(
 		    [this](rhi::IRHICommandList *cmd, bool begin) { RecordComputePreprocessTimestamp(cmd, begin); },
@@ -2674,26 +2682,25 @@ void GaussianSplatRendererApp::RecreateSwapchain()
 	// Wait for all GPU work to complete
 	device->WaitIdle();
 
+	// On Android, swapchain is already resized by the platform
 #if !defined(__ANDROID__)
 	// Get new window dimensions
-	int width, height;
-	glfwGetFramebufferSize(m_deviceManager->GetWindow(), &width, &height);
+	int windowWidth, windowHeight;
+	glfwGetFramebufferSize(m_deviceManager->GetWindow(), &windowWidth, &windowHeight);
 
 	// Wait if window is minimized
-	while (width == 0 || height == 0)
+	while (windowWidth == 0 || windowHeight == 0)
 	{
-		glfwGetFramebufferSize(m_deviceManager->GetWindow(), &width, &height);
+		glfwGetFramebufferSize(m_deviceManager->GetWindow(), &windowWidth, &windowHeight);
 		glfwWaitEvents();
 	}
 
 	// Resize swapchain
-	swapchain->Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
-#else
-	// On Android, swapchain is already resized by the platform
-	rhi::IRHITextureView *resizeBackbufferView = swapchain->GetBackBufferView(0);
-	uint32_t              width                = resizeBackbufferView->GetWidth();
-	uint32_t              height               = resizeBackbufferView->GetHeight();
+	swapchain->Resize(static_cast<uint32_t>(windowWidth), static_cast<uint32_t>(windowHeight));
 #endif
+
+	uint32_t width, height;
+	GetBackBufferSize(swapchain, width, height);
 
 	// Update camera aspect ratio
 	float aspectRatio = static_cast<float>(width) / static_cast<float>(height);
@@ -2702,11 +2709,11 @@ void GaussianSplatRendererApp::RecreateSwapchain()
 	// Resize compute rasterizer if initialized
 	if (m_computeRasterizer && m_computeRasterizer->IsInitialized())
 	{
-		m_computeRasterizer->Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+		m_computeRasterizer->Resize(width, height);
 	}
 
 	// Resize transmittance culling resources
-	ResizeTransmCullingResources(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+	ResizeTransmCullingResources(width, height);
 
 	LOG_INFO("Swapchain resized: {}x{}", width, height);
 }
@@ -4228,8 +4235,8 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 	m_stencilUpdateFragmentShader = m_shaderFactory->getOrCreateShader("shaders/compiled/transm_stencil_update_fs", rhi::ShaderStage::FRAGMENT);
 
 	// Create per-frame accumulation and depth/stencil textures for multi-frame-in-flight
-	int fbWidth, fbHeight;
-	m_deviceManager->GetPlatformAdapter()->GetFramebufferSize(&fbWidth, &fbHeight);
+	uint32_t fbWidth, fbHeight;
+	GetBackBufferSize(swapchain, fbWidth, fbHeight);
 
 	// Create sampler for composite pass (shared)
 	rhi::SamplerDesc samplerDesc{};
@@ -4260,8 +4267,8 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 	{
 		// Accumulation texture
 		rhi::TextureDesc accumDesc{};
-		accumDesc.width             = static_cast<uint32_t>(fbWidth);
-		accumDesc.height            = static_cast<uint32_t>(fbHeight);
+		accumDesc.width             = fbWidth;
+		accumDesc.height            = fbHeight;
 		accumDesc.format            = swapchain->GetBackBuffer(0)->GetFormat();
 		accumDesc.isRenderTarget    = true;
 		accumDesc.isInputAttachment = true;
@@ -4282,8 +4289,8 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 
 		// Depth/stencil texture
 		rhi::TextureDesc dsDesc{};
-		dsDesc.width              = static_cast<uint32_t>(fbWidth);
-		dsDesc.height             = static_cast<uint32_t>(fbHeight);
+		dsDesc.width              = fbWidth;
+		dsDesc.height             = fbHeight;
 		dsDesc.format             = rhi::TextureFormat::D32_SFLOAT_S8_UINT;
 		dsDesc.isDepthStencil     = true;
 		m_depthStencilTextures[i] = device->CreateTexture(dsDesc);
