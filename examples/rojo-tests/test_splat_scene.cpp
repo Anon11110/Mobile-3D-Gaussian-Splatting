@@ -602,13 +602,13 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 
 	struct Expected
 	{
-		double                x, y, depth;           // In view space
-		double                sigmaX, sigmaY;        // In the world: the model matrix doubles them
+		double                x, y, depth;                   // In view space
+		double                sigmaX, sigmaY, sigmaZ;        // In the world: the model matrix doubles them
 		double                opacity;
 		std::array<double, 3> dc;
 	};
-	const Expected a{1.5, 0.5, 6.0, 0.2, 0.4, 0.5, {1.0, 0.0, -1.0}};
-	const Expected b{-1.0, 1.5, 8.0, 0.4, 0.2, 1.0, {-0.5, 0.5, 1.0}};
+	const Expected a{1.5, 0.5, 6.0, 0.2, 0.4, 0.1, 0.5, {1.0, 0.0, -1.0}};
+	const Expected b{-1.0, 1.5, 8.0, 0.4, 0.2, 0.1, 1.0, {-0.5, 0.5, 1.0}};
 
 	// The farther splat, b, draws first
 	for (size_t i = 0; i < 2; ++i)
@@ -621,14 +621,23 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		RHI_ASSERT(Near(record.centerClip[1], -cot * splat.y, 1e-4, name + " clip y"));
 		RHI_ASSERT(Near(record.centerClip[3], splat.depth, 1e-4, name + " clip w"));
 
-		// Screen variances in pixels, then 0.3 of filter blur; the ellipse's radii are sqrt(8) sigma
+		// Screen covariance in pixels. Off the axis, the depth extent shows through x / depth and y / depth,
+		// and the y flip makes the covariance of the two negative.
 		const double focal = cot * kWidth * 0.5 / splat.depth;
-		const double varX  = focal * focal * splat.sigmaX * splat.sigmaX;
-		const double varY  = focal * focal * splat.sigmaY * splat.sigmaY;
-		const double major = std::sqrt(8.0 * (std::max(varX, varY) + 0.3)) * 2.0 / kWidth;
-		const double minor = std::sqrt(8.0 * (std::min(varX, varY) + 0.3)) * 2.0 / kWidth;
+		const double tx    = splat.x / splat.depth;
+		const double ty    = splat.y / splat.depth;
+		const double varX  = focal * focal * (splat.sigmaX * splat.sigmaX + tx * tx * splat.sigmaZ * splat.sigmaZ);
+		const double varY  = focal * focal * (splat.sigmaY * splat.sigmaY + ty * ty * splat.sigmaZ * splat.sigmaZ);
+		const double covXY = -focal * focal * tx * ty * splat.sigmaZ * splat.sigmaZ;
+
+		// 0.3 of filter blur; the ellipse's radii are sqrt(8) sigma along the covariance's eigenvectors
+		const double mid    = 0.5 * (varX + varY) + 0.3;
+		const double spread = std::hypot(0.5 * (varX - varY), covXY);
+		const double major  = std::sqrt(8.0 * (mid + spread)) * 2.0 / kWidth;
+		const double minor  = std::sqrt(8.0 * (mid - spread)) * 2.0 / kWidth;
+		const double angle  = 0.5 * std::atan2(2.0 * covXY, varX - varY);
 		// The first axis is the longer one and the second is a quarter turn from it
-		const std::array<double, 4> basis = varX > varY ? std::array{major, 0.0, 0.0, minor} : std::array{0.0, major, -minor, 0.0};
+		const std::array<double, 4> basis{major * std::cos(angle), major * std::sin(angle), -minor * std::sin(angle), minor * std::cos(angle)};
 		const std::array            actualBasis{record.ndcBasis1[0], record.ndcBasis1[1], record.ndcBasis2[0], record.ndcBasis2[1]};
 		for (int axis = 0; axis < 4; ++axis)
 		{
@@ -656,7 +665,7 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 			color[1] += 0.5 * -k(15, 4) * y * z;
 			color[2] += 0.5 * k(105, 16) * z * (x * x - y * y);
 		}
-		const double alpha = splat.opacity * std::sqrt(varX * varY / ((varX + 0.3) * (varY + 0.3)));
+		const double alpha = splat.opacity * std::sqrt((varX * varY - covXY * covXY) / ((varX + 0.3) * (varY + 0.3) - covXY * covXY));
 		// The colour is stored in half floats, good to about 1e-3
 		for (int channel = 0; channel < 3; ++channel)
 		{

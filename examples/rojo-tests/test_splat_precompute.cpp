@@ -213,6 +213,31 @@ std::array<double, kShCoeffs> ShBasis(const glm::dvec3 &direction)
 	        -k(35, 32) * x * (x * x - 3 * y * y)};
 }
 
+// The derivative of the pixel projection, screen x = focal.x * X / -Z and screen y = focal.y * Y / -Z, by
+// central differences. A splat centre that projects further than 1.3 half viewports from the image centre,
+// along x or y, is moved in to that limit first: the derivative is taken there.
+glm::dmat3x2 ScreenJacobian(const SplatFrame &frame, glm::dvec3 at)
+{
+	for (int k = 0; k < 2; ++k)
+	{
+		const double limit = 1.3 * 0.5 * frame.viewport[k] / std::abs(double(frame.focal[k])) * -at.z;
+		at[k]              = std::clamp(at[k], -limit, limit);
+	}
+
+	const auto pixel = [&](const glm::dvec3 &point) {
+		return glm::dvec2(frame.focal[0] * point.x / -point.z, frame.focal[1] * point.y / -point.z);
+	};
+	const double step = 1e-5 * -at.z;
+	glm::dmat3x2 jacobian;
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		glm::dvec3 offset(0.0);
+		offset[axis]   = step;
+		jacobian[axis] = (pixel(at + offset) - pixel(at - offset)) / (2.0 * step);
+	}
+	return jacobian;
+}
+
 std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uint32_t index, uint32_t shDegree)
 {
 	const glm::dmat4 view(glm::make_mat4(frame.view));
@@ -235,12 +260,11 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const glm::dmat3 toView  = glm::dmat3(view) * glm::dmat3(model);
 	const glm::dmat3 rotated = toView * mesh * glm::transpose(toView);
 
-	// As in the existing renderer, only the x and y terms of the Jacobian reach the screen covariance
-	const double jx = frame.focal[0] / viewPosition.z;
-	const double jy = frame.focal[1] / viewPosition.z;
-	double       a  = jx * jx * rotated[0][0];
-	const double b  = jx * jy * rotated[1][0];
-	double       c  = jy * jy * rotated[1][1];
+	const glm::dmat3x2 jacobian = ScreenJacobian(frame, glm::dvec3(viewPosition));
+	const glm::dmat2   screen   = jacobian * rotated * glm::transpose(jacobian);
+	double             a        = screen[0][0];
+	const double       b        = screen[1][0];
+	double             c        = screen[1][1];
 
 	double alphaScale = 1.0;
 	if (frame.enableSplatFilter != 0)
@@ -494,6 +518,14 @@ bool Matches(const Output &output, std::vector<Expected> expected, uint32_t sort
 	return true;
 }
 
+// The same camera with y flipped, so that focal[1] changes sign.
+SplatFrame FlipY(SplatFrame frame)
+{
+	frame.projection[5] = -frame.projection[5];
+	frame.focal[1]      = -frame.focal[1];
+	return frame;
+}
+
 Scene VisibleScene(uint32_t count, uint32_t seed)
 {
 	Scene       scene;
@@ -604,9 +636,7 @@ RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
 	visible += 1;
 
 	// The same splats are culled when the projection flips y and focal[1] is negative
-	SplatFrame flipped    = frame;
-	flipped.projection[5] = -flipped.projection[5];
-	flipped.focal[1]      = -flipped.focal[1];
+	const SplatFrame flipped = FlipY(frame);
 
 	TestDevice test;
 	RHI_ASSERT(test.valid);
@@ -621,6 +651,144 @@ RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
 		{
 			std::cerr << "focal y " << each.focal[1] << ": " << output.count << " splats visible, not " << visible << std::endl;
 			return false;
+		}
+#endif
+	}
+	return true;
+}
+
+// Rotated, elongated splats towards the corners of the view, and large ones centred outside it, past the
+// limit on each side, that still reach into it.
+RHI_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
+{
+	// The quads are not turned or scaled, so that their extent is the splat's own
+	SplatFrame frame      = MakeFrame();
+	frame.maxSplatRadius  = 4096.0f;
+	frame.inverseFocalAdj = 1.0f;
+	std::ranges::copy(std::array{1.0f, 0.0f, 0.0f, 1.0f}, frame.screenRotation);
+
+	Scene       scene;
+	SplatSource source(7);
+	float       depth = 3.0f;
+	const auto  add   = [&](glm::vec2 ndc, glm::vec3 sigma, std::optional<uint32_t> mesh) {
+		Splat splat              = source.Visible(depth);
+		splat.viewPosition       = SplatSource::ViewPosition(ndc, depth);
+		const glm::quat rotation = glm::normalize(glm::quat(source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1)));
+		const glm::mat3 basis    = glm::mat3_cast(rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), sigma * depth));
+		splat.covariance         = basis * glm::transpose(basis);
+		splat.mesh               = mesh.value_or(splat.mesh);
+		scene.Add(splat);
+		depth += 0.05f;
+	};
+
+	for (int i = 0; i < 64; ++i)
+	{
+		const glm::vec2 corner((i & 1) != 0 ? 1.0f : -1.0f, (i & 2) != 0 ? 1.0f : -1.0f);
+		add(corner * glm::vec2(source.Uniform(0.6f, 0.95f), source.Uniform(0.6f, 0.95f)), {0.06f, 0.02f, 0.01f}, std::nullopt);
+	}
+	const uint32_t inside = scene.Count();
+
+	for (float distance : {1.6f, 2.0f, 3.0f})
+	{
+		for (int i = 0; i < 32; ++i)
+		{
+			const int axis = i % 2;
+			glm::vec2 ndc;
+			ndc[axis]     = (i & 2) != 0 ? distance : -distance;
+			ndc[1 - axis] = source.Uniform(-0.6f, 0.6f);
+			add(ndc, {0.8f, 0.5f, 0.35f}, 0);        // Mesh 0 does not shrink them
+		}
+	}
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	for (const SplatFrame &each : {frame, FlipY(frame)})
+	{
+		const std::vector<Expected> expected = Reference(scene, each, 0);
+		RHI_ASSERT_EQ(size_t(scene.Count()), expected.size());
+
+		// The quads of the splats outside the view do reach into it
+		for (uint32_t i = inside; i < scene.Count(); ++i)
+		{
+			const Expected  &splat  = expected[i];
+			const glm::dvec2 centre = glm::dvec2(splat.centerClip) / splat.centerClip.w;
+			for (int k = 0; k < 2; ++k)
+			{
+				RHI_ASSERT(std::abs(centre[k]) - std::hypot(splat.basis1[k], splat.basis2[k]) < 1.0);
+			}
+		}
+
+		const Output output = RunOnGpu(test.device, scene, each, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+		if (!Matches(output, expected, each.sortAscending))
+		{
+			std::cerr << "focal y " << each.focal[1] << std::endl;
+			return false;
+		}
+#endif
+	}
+	return true;
+}
+
+// A sphere off the axis is seen at an angle: with square pixels, its ellipse is as wide as on the axis
+// across the line from the image centre, and longer by 1 / cos of that angle along it.
+RHI_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
+{
+	const glm::mat4 projection = glm::perspective(glm::radians(60.0f), kViewportWidth / kViewportHigh, 0.1f, 100.0f);
+	SplatFrame      frame      = MakeFrame();
+	std::memcpy(frame.projection, &projection[0][0], sizeof(frame.projection));
+	frame.focal[0]          = projection[0][0] * kViewportWidth * 0.5f;
+	frame.focal[1]          = projection[1][1] * kViewportHigh * 0.5f;
+	frame.splatScale        = 1.0f;
+	frame.maxSplatRadius    = 2048.0f;
+	frame.enableSplatFilter = 0;
+	frame.inverseFocalAdj   = 1.0f;
+	std::ranges::copy(std::array{1.0f, 0.0f, 0.0f, 1.0f}, frame.screenRotation);
+
+	// X / depth and Y / depth of each sphere
+	const std::array tangents{glm::vec2(0.6f, 0.4f), glm::vec2(-0.8f, 0.3f), glm::vec2(0.5f, -0.45f), glm::vec2(-0.7f, -0.5f)};
+	constexpr float  kSigma = 0.1f;
+
+	Scene       scene;
+	SplatSource source(8);
+	for (size_t i = 0; i < tangents.size(); ++i)
+	{
+		const float depth  = 4.0f + static_cast<float>(i);
+		Splat       splat  = source.Visible(depth);
+		splat.viewPosition = glm::vec3(tangents[i] * depth, -depth);
+		splat.covariance   = glm::mat3(kSigma * kSigma);
+		splat.mesh         = 0;        // Its model matrix does not scale
+		scene.Add(splat);
+	}
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	for (const SplatFrame &each : {frame, FlipY(frame)})
+	{
+		const Output output = RunOnGpu(test.device, scene, each, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+		RHI_ASSERT_EQ(uint32_t(tangents.size()), output.count);
+		const glm::dvec2 halfViewport(kViewportWidth * 0.5, kViewportHigh * 0.5);
+		const double     focal = std::abs(double(each.focal[0]));
+		for (uint32_t i = 0; i < output.count; ++i)
+		{
+			const RasterSplat &record = output.splats[i];
+			const double       depth  = record.centerClip[3];
+			const size_t       sphere = static_cast<size_t>(std::lround(depth - 4.0));
+			RHI_ASSERT(sphere < tangents.size());
+
+			// The quad's half axes and the splat's offset from the image centre, in pixels
+			const glm::dvec2 major   = glm::dvec2(record.ndcBasis1[0], record.ndcBasis1[1]) * halfViewport;
+			const glm::dvec2 minor   = glm::dvec2(record.ndcBasis2[0], record.ndcBasis2[1]) * halfViewport;
+			const glm::dvec2 outward = glm::normalize(glm::dvec2(record.centerClip[0], record.centerClip[1]) / depth * halfViewport);
+
+			const double flat    = std::sqrt(8.0) * kSigma * focal / depth;
+			const double stretch = std::sqrt(1.0 + glm::dot(glm::dvec2(tangents[sphere]), glm::dvec2(tangents[sphere])));
+			RHI_ASSERT(Near("major radius", sphere, flat * stretch, glm::length(major), kTolerance * flat));
+			RHI_ASSERT(Near("minor radius", sphere, flat, glm::length(minor), kTolerance * flat));
+			// The sine of the angle between the major axis and the outward direction
+			const double turned = major.x * outward.y - major.y * outward.x;
+			RHI_ASSERT(Near("major axis direction", sphere, 0.0, turned / glm::length(major), kTolerance));
 		}
 #endif
 	}

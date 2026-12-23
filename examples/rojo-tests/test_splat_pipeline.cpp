@@ -188,7 +188,8 @@ struct ScreenSplat
 	glm::vec4 color;
 };
 
-// The renderer's projection gives an isotropic splat a screen sigma of sigma * focal / depth.
+// On the axis, an isotropic splat has a screen sigma of sigma * focal / depth. Off it, its ellipse is
+// longer along the line from the centre.
 Splat ToWorld(const SplatFrame &frame, const ScreenSplat &splat)
 {
 	return {WorldPosition(frame, splat.ndc, splat.depth), splat.pixelSigma * splat.depth / frame.focal[0], splat.color};

@@ -118,15 +118,18 @@ struct Covariance2D
 Covariance2D projectCovariance3D(PrecomputeRoot root, float4x4 view, float3x3 cov3D, float3 viewPos)
 {
     float rz = 1.0 / viewPos.z;
-    float rz2 = rz * rz;
     float fx = root.focal.x;
     float fy = root.focal.y;
 
-    // J matches the existing renderer.
+    // Limit the off-axis terms for splats far outside the view
+    float2 lim = 1.3 * 0.5 * root.viewport / abs(root.focal);
+    float  tx  = clamp(viewPos.x * rz, -lim.x, lim.x);
+    float  ty  = clamp(viewPos.y * rz, -lim.y, lim.y);
+    // Jacobian of the pixel projection, negated: the sign cancels in J T J^T
     float3x3 J = float3x3(
-        fx * rz, 0.0,     0.0,
-        0.0,     fy * rz, 0.0,
-        -(fx * viewPos.x) * rz2, -(fy * viewPos.y) * rz2, 0.0
+        fx * rz, 0.0,     -fx * rz * tx,
+        0.0,     fy * rz, -fy * rz * ty,
+        0.0,     0.0,     0.0
     );
 
     float3x3 W = float3x3(view[0].xyz, view[1].xyz, view[2].xyz);
