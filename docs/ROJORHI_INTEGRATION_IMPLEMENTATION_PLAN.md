@@ -26,7 +26,7 @@ build-rojo/bin/rojo-renderer
 Requirements:
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (D3D12).
-  Nothing has run on Windows yet.
+  On Windows, D3D12 has been run on one GPU; see stage 5.
 - The dependencies of the normal build, including the Vulkan SDK and the other submodules. The
   current renderer is configured in the same build tree.
 - Network access when configuring, which downloads the Slang compiler and backend dependencies that
@@ -45,7 +45,8 @@ python3 third-party/rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
     shaders/slang/SplatRaster.slang shaders/slang/TestSquares.slang
 ```
 
-`<slangc>` is the compiler CMake downloads, under `<build>/_deps/starter_slang-*/bin/`.
+`<slangc>` is the compiler CMake downloads, under `<build>/_deps/starter_slang-*/bin/`. On Windows it
+must be given as an absolute path.
 
 ## Stage 1: Build and window
 - **Goal**: RojoRHI builds behind `MSPLAT_ENABLE_ROJORHI` and clears a window on Metal 4.
@@ -120,12 +121,24 @@ What some techniques need:
 - **Success Criteria**: Every shader packages for d3d12, `rojo-tests` passes and `rojo-renderer` matches
   the macOS image.
 - **Tests**: Same as stages 1 to 4.
-- **Status**: Not Started
+- **Status**: In Progress
 
 Packaging shaders for d3d12 needs DXC (the DirectX Shader Compiler). The pinned Slang package for macOS
-does not include it, so this is done on Windows and is unverified.
+does not include it, so this is done on Windows.
 
-So far nothing has run with RojoRHI on D3D12, Vulkan or Android.
+Results at commit `a635d18` on an NVIDIA RTX 3080 Ti, Windows 11, MSVC and Ninja, with no code or build
+changes needed:
+
+- All four shader libraries package for d3d12, and also for vulkan.
+- 25 `rojo-tests` pass on D3D12 in Debug with RojoRHI and D3D12 validation on, also with GPU-based
+  validation, and in Release.
+- `rojo-renderer --frames 120` presents 120 frames without validation messages. The colour on screen
+  has not been checked by eye, nor have resize, minimise and manual close.
+
+Other GPUs and WARP (the D3D12 software adapter) are not tested.
+
+Remaining: everything that depends on stages 3 and 4, and Vulkan. Nothing has run with RojoRHI on
+Vulkan or Android.
 
 ## Known differences from the current renderer
 - Pipeline statistics and heap usage are not available.
