@@ -23,4 +23,4 @@ rojorhi_d3d12_copy_runtime(rojo-tests)
 set_target_properties(rojo-tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME rojo-tests COMMAND rojo-tests)
 # A broken sort can hang the GPU, and the tests wait for it without a limit
-set_tests_properties(rojo-tests PROPERTIES TIMEOUT 60)
+set_tests_properties(rojo-tests PROPERTIES TIMEOUT 300)

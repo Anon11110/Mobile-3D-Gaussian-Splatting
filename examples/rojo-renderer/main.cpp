@@ -108,6 +108,12 @@ void Run(GLFWwindow *window, uint32_t maxFrames)
 // Usage: rojo-renderer [--frames N]   Exits after N presented frames; runs until closed by default.
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+	// A Debug build shows a dialog on abort(), which would block an unattended run
+	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+	_set_error_mode(_OUT_TO_STDERR);
+#endif
+
 	const uint32_t maxFrames = argc == 3 && std::string_view(argv[1]) == "--frames" ? static_cast<uint32_t>(std::atoi(argv[2])) : 0;
 
 	setMessageCallback(LogMessage, nullptr);
