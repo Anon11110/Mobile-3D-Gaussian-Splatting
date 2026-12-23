@@ -8,6 +8,7 @@
 #include "transmittance_raster.h"
 #include <cstdint>
 #include <msplat/core/math/math.h>
+#include <optional>
 #include <rojoRHI/RHI.h>
 
 namespace msplat::rojo
@@ -82,6 +83,16 @@ class SplatRenderer
 	// Rasterize for another technique than Hardware, inside a render pass, after setting its viewport and
 	// scissor to the whole attachment. The caller's barrier for the attachment covers colour reads and writes.
 	void Draw(rojoRHI::Device &device, rojoRHI::CommandList &list);
+
+	// The CPU sort's times, if the last Prepare used it.
+	std::optional<CpuSortTimes> CpuTimes() const
+	{
+		if (m_settings.technique == SplatTechnique::ComputeRaster || m_settings.sort != SortDevice::Cpu)
+		{
+			return std::nullopt;
+		}
+		return m_cpu.Times();
+	}
 
 	// The compute raster pass, for its capacity and for reading back.
 	const rojo::ComputeRaster &Compute() const

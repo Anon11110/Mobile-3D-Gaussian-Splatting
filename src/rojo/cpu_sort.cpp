@@ -50,6 +50,11 @@ bool IsFarthestFirst(std::span<const uint32_t> order, const SplatPositions &posi
 	return true;
 }
 
+double MillisecondsSince(std::chrono::steady_clock::time_point start)
+{
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
 }        // namespace
 
 Result<CpuSort> CpuSort::Create(Device &device, const SplatPositions &positions)
@@ -112,14 +117,35 @@ std::span<const uint32_t> CpuSort::WaitForOrder(const math::mat4 &view)
 	for (;;)
 	{
 		// Empty without a new result. Stays valid until the next request.
-		const auto order = m_sorter->GetSortedIndices();
-		if (!order.empty() && IsFarthestFirst({order.data(), order.size()}, *m_positions, view))
+		const std::span<const uint32_t> order = TakeOrder();
+		if (!order.empty() && IsFarthestFirst(order, *m_positions, view))
 		{
-			return {order.data(), order.size()};
+			return order;
 		}
-		m_sorter->RequestSort(*m_positions, view);
+		Request(view);
 		std::this_thread::sleep_for(std::chrono::microseconds(200));
 	}
+}
+
+void CpuSort::Request(const math::mat4 &view)
+{
+	// The sorter drops a request while one is pending, so the time is that of the first
+	if (!m_asked)
+	{
+		m_asked = std::chrono::steady_clock::now();
+	}
+	m_sorter->RequestSort(*m_positions, view);
+}
+
+std::span<const uint32_t> CpuSort::TakeOrder()
+{
+	const auto order = m_sorter->GetSortedIndices();
+	if (!order.empty() && m_asked)
+	{
+		m_times.sortMs = MillisecondsSince(*m_asked);
+		m_asked.reset();
+	}
+	return {order.data(), order.size()};
 }
 
 void CpuSort::Record(Device &device, CommandList &list, const math::mat4 &view, bool wait)
@@ -137,15 +163,16 @@ void CpuSort::Record(Device &device, CommandList &list, const math::mat4 &view, 
 	}
 	else
 	{
-		const auto latest = m_sorter->GetSortedIndices();
-		order             = {latest.data(), latest.size()};
+		order = TakeOrder();
 	}
 
 	if (!order.empty())
 	{
 		m_slot                = (m_slot + 1) % kRingSize;
 		const uint64_t offset = m_slot * order.size_bytes();
+		const auto     start  = std::chrono::steady_clock::now();
 		std::memcpy(static_cast<std::byte *>(device.cpuPointer(m_upload)) + offset, order.data(), order.size_bytes());
+		m_times.copyMs = MillisecondsSince(start);
 		list.copyBuffer(m_upload, offset, m_order, 0, order.size_bytes());
 		list.barrier(std::array{GlobalBarrier{.srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::VertexShader | Stage::Copy, .dstAccess = Access::ShaderRead | Access::CopyRead}});
 		m_current = true;
@@ -153,7 +180,7 @@ void CpuSort::Record(Device &device, CommandList &list, const math::mat4 &view, 
 	// After the copy above: the sorter may overwrite the result from here on
 	if (!wait)
 	{
-		m_sorter->RequestSort(*m_positions, view);
+		Request(view);
 	}
 }
 

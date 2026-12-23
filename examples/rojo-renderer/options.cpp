@@ -151,6 +151,11 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			options.help = true;
 			return options;
 		}
+		if (name == "--timings")
+		{
+			options.timings = true;
+			continue;
+		}
 		if (name == "--orbit")
 		{
 			options.orbit = true;

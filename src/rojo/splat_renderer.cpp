@@ -164,7 +164,9 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	const bool cpu = m_settings.sort == SortDevice::Cpu;
 	// Also what orders a copy of a new CPU order after the earlier frames' reads of the old one
 	list.barrier(std::array{kFrameStart});
+	list.beginScope("precompute");
 	m_precompute.Record(device, list, inputs, frame, m_sorter.Pairs(), m_sorter.Count(), cpu);
+	list.endScope();
 	list.barrier(std::array{kPrecomputeToSort});
 	if (cpu)
 	{
@@ -175,7 +177,9 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	}
 	else
 	{
+		list.beginScope("sort");
 		m_sorter.Record(device, list);
+		list.endScope();
 		m_cpu.Invalidate();
 	}
 	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
@@ -193,7 +197,9 @@ void SplatRenderer::Rasterize(Device &device, CommandList &list)
 	}
 	else if (m_settings.technique == SplatTechnique::TransmittanceCulling)
 	{
+		list.beginScope("transmittance culling");
 		m_transmittance.Rasterize(device, list, SortedValues(), m_precompute.RasterSplats(), m_sorter.Count(), m_settings.transmittance.saturationThreshold);
+		list.endScope();
 	}
 }
 

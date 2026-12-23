@@ -72,9 +72,10 @@ Extent2D FramebufferSize(GLFWwindow *window)
 
 // Draws into the swapchain's image and presents it. Returns false when no image was available.
 bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer, const SplatScene &scene, const app::Camera &camera, Ui &ui, Extent2D extent,
-                  const SplatSettings &settings)
+                  const SplatSettings &settings, FrameTimings &timings, double seconds)
 {
 	device.beginFrame();
+	timings.Collect(device, renderer.CpuTimes(), seconds);
 	const Texture image    = swapchain.acquire();
 	const bool    acquired = image.bits != 0;
 	if (acquired)
@@ -147,6 +148,7 @@ Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &rend
 	uint32_t      presented = 0;
 	double        lastTime  = glfwGetTime();
 	Result<void>  resized;
+	FrameTimings  timings(options.timings);
 	while (!glfwWindowShouldClose(handle) && (options.frames == 0 || presented < options.frames))
 	{
 		glfwPollEvents();
@@ -174,9 +176,11 @@ Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &rend
 		{
 			camera.Update(options.frames > 0 ? kFixedTimeStep : TimeStep(time, lastTime), handle);
 		}
-		lastTime = time;
+		const double seconds = time - lastTime;
+		lastTime             = time;
 
 		// --orbit places the camera every frame, so there is nothing to reset then
+		ui->SetTimings(timings.Shown());
 		if (ui->NewFrame(camera, extent, !options.orbit, settings))
 		{
 			camera = MakeCamera(options);
@@ -187,9 +191,13 @@ Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &rend
 		{
 			break;
 		}
-		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent, settings) ? 1 : 0;
+		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent, settings, timings, seconds) ? 1 : 0;
 	}
 	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
+	if (options.timings)
+	{
+		std::cout << timings.Finish(device) << std::flush;
+	}
 
 	ui.reset();        // Before the device and the window go
 	// The callbacks must not outlive the camera

@@ -2,6 +2,7 @@
 #include "check.h"
 #include "frame.h"
 
+#include <algorithm>
 #include <array>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -45,13 +46,15 @@ void BuildSortChoice(SplatSettings &settings)
 }
 
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
-bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuffer, bool measured, bool canResetCamera, SplatSettings &settings,
-                bool &visible)
+bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const app::Camera &camera, Extent2D framebuffer, bool measured,
+                bool canResetCamera, SplatSettings &settings, bool &visible)
 {
 	bool reset = false;
 	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
 	// A size on both axes, so that ImGui draws the window in its first frame
-	ImGui::SetNextWindowSize(ImVec2(400, 480), ImGuiCond_FirstUseEver);
+	// A window's is taller where there is room, for the GPU times
+	const float height = measured ? std::clamp(ImGui::GetIO().DisplaySize.y - 20.0f, 480.0f, 640.0f) : 480.0f;
+	ImGui::SetNextWindowSize(ImVec2(400, height), ImGuiCond_FirstUseEver);
 	if (ImGui::Begin("3DGS Renderer Controls", &visible))
 	{
 		ImGui::SeparatorText("Performance");
@@ -67,6 +70,10 @@ bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuf
 			ImGui::TextUnformatted("Frame time: not measured");
 		}
 		ImGui::Text("Framebuffer: %ux%u", framebuffer.width, framebuffer.height);
+		for (const TimeLine &line : timings)
+		{
+			ImGui::TextUnformatted(FormatLine(line).c_str());
+		}
 
 		ImGui::SeparatorText("Scene");
 		ImGui::Text("Backend: %s", info.backend.c_str());
@@ -175,7 +182,7 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	// In a display of a few pixels ImGui would move the panel off its top left, and it would stay there
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
-	const bool   reset   = m_visible && fits && BuildPanel(m_info, camera, framebuffer, m_window, canResetCamera, settings, m_visible);
+	const bool   reset   = m_visible && fits && BuildPanel(m_info, m_timings, camera, framebuffer, m_window, canResetCamera, settings, m_visible);
 	ImGui::Render();
 	return reset;
 }

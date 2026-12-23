@@ -16,9 +16,9 @@ struct TestDevice
 	rojoRHI::Device device;
 	bool            valid = false;
 
-	explicit TestDevice(uint32_t framesInFlight = 3)
+	explicit TestDevice(uint32_t framesInFlight = 3, bool scopeTimings = false)
 	{
-		rojoRHI::Result<rojoRHI::Device> created = rojoRHI::createDevice({.validation = kValidation, .framesInFlight = framesInFlight, .label = "rojo-tests"});
+		rojoRHI::Result<rojoRHI::Device> created = rojoRHI::createDevice({.validation = kValidation, .scopeTimings = scopeTimings, .framesInFlight = framesInFlight, .label = "rojo-tests"});
 		if (!created)
 		{
 			std::cerr << "createDevice: " << created.error().message << std::endl;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "splat_renderer.h"
+#include "timings.h"
 #include <cstdint>
 #include <msplat/app/camera.h>
 #include <rojoRHI/RHI.h>
@@ -37,6 +38,12 @@ class Ui
 		m_visible = !m_visible;
 	}
 
+	// The lines the Performance section shows under the frame times, from the next NewFrame on.
+	void SetTimings(std::vector<TimeLine> timings)
+	{
+		m_timings = std::move(timings);
+	}
+
 	// Whether the mouse or the keyboard is the panel's, as of the last NewFrame.
 	bool WantsMouse() const;
 	bool WantsKeyboard() const;
@@ -51,9 +58,10 @@ class Ui
 	void Record(rojoRHI::CommandList &list, rojoRHI::Texture target, rojoRHI::Extent2D extent);
 
   private:
-	UiInfo m_info;
-	bool   m_window  = false;
-	bool   m_visible = true;
+	UiInfo                m_info;
+	std::vector<TimeLine> m_timings;
+	bool                  m_window  = false;
+	bool                  m_visible = true;
 };
 
 }        // namespace msplat::rojo::renderer

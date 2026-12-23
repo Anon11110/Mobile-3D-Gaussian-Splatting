@@ -46,7 +46,7 @@ void Run(const Options &options, const msplat::engine::SplatSoA &splats)
 	{
 		window.emplace(options.size);
 	}
-	Device device = Check(createDevice({.validation = kValidation, .framesInFlight = 2, .label = "rojo-renderer"}), "createDevice");
+	Device device = Check(createDevice({.validation = kValidation, .scopeTimings = window.has_value() || options.timings, .framesInFlight = 2, .label = "rojo-renderer"}), "createDevice");
 
 	const std::string_view backend = BackendName(MSPLAT_ROJO_BACKEND);
 	const std::string_view adapter = device.capabilities().adapterName;

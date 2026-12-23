@@ -2,6 +2,7 @@
 #include "check.h"
 #include "frame.h"
 #include "ppm.h"
+#include "timings.h"
 #include "view.h"
 #include <array>
 #include <format>
@@ -37,6 +38,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 		ui.emplace(device, nullptr, info, true);
 	}
 	Result<void> resized;
+	FrameTimings timings(options.timings);
 	// As in the window, a frame waits only for the one that had its frame slot, so frames overlap
 	for (uint32_t frame = 0; frame < frames; ++frame)
 	{
@@ -47,6 +49,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 		}
 		if (ui)
 		{
+			ui->SetTimings(timings.Shown());
 			ui->NewFrame(camera, extent, !options.orbit, settings);
 		}
 		resized = renderer.Resize(device, extent, settings, &scene.Positions());
@@ -55,6 +58,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 			break;
 		}
 		device.beginFrame();
+		timings.Collect(device, renderer.CpuTimes(), 1.0 / 60.0);
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "capture");
 		RecordSplats(device, list, renderer, scene, camera, target, extent, settings);
 		if (ui)
@@ -99,6 +103,10 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 	// The position is printed so that --camera reads back the same floats
 	const math::vec3 position = camera.GetPosition();
 	std::cout << std::format("Wrote {}: {}x{}, frame {} of {}, camera position {},{},{}", options.capture.string(), extent.width, extent.height, frames, frames, position.x, position.y, position.z) << std::endl;
+	if (options.timings)
+	{
+		std::cout << timings.Finish(device) << std::flush;
+	}
 	return {};
 }
 

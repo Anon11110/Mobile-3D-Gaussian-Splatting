@@ -518,6 +518,7 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.barrier(std::array{kFrameStart});
 	// Every tile starts empty. Preprocess's barrier after its own fill covers this one too.
 	list.fillBuffer(m_tileRanges, 0, uint64_t(tilesX) * tilesY * 2 * sizeof(int32_t), 0xFFFFFFFF);
+	list.beginScope("precompute");
 	Preprocess(device, list, inputs, frame, m_extent, Instances());
 	list.barrier(std::array{kPreprocessToCount});
 
@@ -529,14 +530,18 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	// For Resize, frames from now
 	list.copyBuffer(m_counter, 0, m_readbacks[m_readback], 0, sizeof(uint32_t));
 	m_readback = (m_readback + 1) % kReadbacks;
+	list.endScope();
 	list.barrier(std::array{kCountToSort});
 
 	// Nearest first
+	list.beginScope("depth sort");
 	m_sorter.Record(device, list);
+	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
 
 	// Then by tile, which the stable sort keeps nearest first
 	const Buffer sorted = m_sorter.SortedValues();
+	list.beginScope("tile sort");
 	list.setPipeline(m_rekey);
 	list.pushRoot(RekeyRoot{.sortedInstances = device.address(sorted), .tiles = device.address(m_tiles), .count = device.address(count), .pairs = device.address(m_sorter.Pairs())});
 	list.declareAccess(std::array{Read(sorted), Read(m_tiles), Read(count), Write(m_sorter.Pairs())});
@@ -544,17 +549,21 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.barrier(std::array{kComputeToCompute});
 
 	m_sorter.Record(device, list);
+	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
 
+	list.beginScope("ranges");
 	list.setPipeline(m_identifyRanges);
 	list.pushRoot(RangesRoot{.sortedInstances = device.address(sorted), .tiles = device.address(m_tiles), .count = device.address(count), .ranges = device.address(m_tileRanges), .tileCount = tilesX * tilesY});
 	list.declareAccess(std::array{Read(sorted), Read(m_tiles), Read(count), Write(m_tileRanges)});
 	list.dispatchIndirect(device.address(m_groups));
+	list.endScope();
 
 	// The texture is written whole, so its contents are dropped. The last frame's composite read it.
 	const std::array toWrite{TextureBarrier{.texture = m_output, .srcStage = Stage::ComputeShader | Stage::FragmentShader, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ShaderWrite}};
 	list.barrier(std::array{kComputeToCompute}, {}, toWrite);
 
+	list.beginScope("tile raster");
 	list.setPipeline(m_rasterize);
 	list.pushRoot(RasterRoot{.gaussians       = device.address(m_gaussians),
 	                         .sortedInstances = device.address(sorted),
@@ -566,6 +575,7 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.declareAccess(std::array{Read(m_gaussians), Read(sorted), Read(m_splats), Read(m_tileRanges),
 	                              ResourceAccess{.texture = m_output, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}});
 	list.dispatch(tilesX, tilesY, 1);
+	list.endScope();
 
 	const std::array toRead{TextureBarrier{.texture = m_output, .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::FragmentShader, .dstAccess = Access::ShaderRead, .oldLayout = Layout::ShaderWrite, .newLayout = Layout::ShaderRead}};
 	list.barrier({}, {}, toRead);

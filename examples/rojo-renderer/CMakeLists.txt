@@ -15,6 +15,8 @@ add_executable(rojo-renderer
     orbit.cpp
     ppm.h
     ppm.cpp
+    timings.h
+    timings.cpp
     ui.h
     ui.cpp
     view.h

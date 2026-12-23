@@ -33,6 +33,7 @@ inline constexpr std::string_view kUsage =
     "                              cpu: on a worker thread; a window may draw an order a few frames old\n"
     "  --sort-method NAME          of --sort gpu: prescan (default) or integrated, for the scan\n"
     "  --sort-variant NAME         shaders of --sort gpu: portable (default) or subgroup\n"
+    "  --timings                   print the median GPU time of each pass at the end\n"
     "  --help                      print this and exit\n";
 
 struct Options
@@ -41,13 +42,14 @@ struct Options
 	math::vec3            cameraPosition{0.0f, 0.0f, 3.0f};
 	math::vec3            cameraTarget{0.0f, 0.0f, 0.0f};
 	rojoRHI::Extent2D     size{1280, 720};
-	uint32_t              frames = 0;        // 0: not given
-	bool                  orbit  = false;
-	bool                  ui     = false;        // --ui: draw the panel into the captured image
-	bool                  noUi   = false;        // --no-ui: the window starts with the panel hidden
-	bool                  help   = false;        // --help: print the usage and do nothing else
-	std::filesystem::path capture;               // Empty: draw to a window
-	SplatSettings         splats;                // The technique, which the panel can change in a window
+	uint32_t              frames  = 0;        // 0: not given
+	bool                  orbit   = false;
+	bool                  ui      = false;        // --ui: draw the panel into the captured image
+	bool                  noUi    = false;        // --no-ui: the window starts with the panel hidden
+	bool                  help    = false;        // --help: print the usage and do nothing else
+	bool                  timings = false;        // --timings: print the GPU times at the end
+	std::filesystem::path capture;                // Empty: draw to a window
+	SplatSettings         splats;                 // The technique, which the panel can change in a window
 };
 
 // The arguments after the program's name. The error says what is wrong with them.
