@@ -214,8 +214,9 @@ RHI_TEST(RojoRendererUiResetsOnlyWhenAllowed)
 	return true;
 }
 
-// The box switches the technique. Its sliders, shown only then, change the two settings.
-RHI_TEST(RojoRendererUiChoosesTransmittanceCulling)
+// The three radio buttons switch the technique. The culling sliders, shown only for culling, change its two
+// settings.
+RHI_TEST(RojoRendererUiChoosesTheTechnique)
 {
 	TestDevice test;
 	RHI_ASSERT(test.valid);
@@ -223,14 +224,22 @@ RHI_TEST(RojoRendererUiChoosesTransmittanceCulling)
 	RHI_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, true);
 
-	Click(panel, ui, 27.0f, 314.0f);        // The box
+	Click(panel, ui, 114.0f, 314.0f);        // "Transmittance"
 	RHI_ASSERT(panel.settings.technique == SplatTechnique::TransmittanceCulling);
 	Click(panel, ui, 42.0f, 337.0f);        // The left end of the chunk slider
 	RHI_ASSERT_EQ(uint32_t(1), panel.settings.transmittance.chunkCount);
 	panel.settings.transmittance.saturationThreshold = 0.5f;
 	Click(panel, ui, 42.0f, 360.0f);        // The left end of the threshold slider, which is its smallest value
 	RHI_ASSERT(std::abs(panel.settings.transmittance.saturationThreshold - 0.001f) < 0.002f);
-	Click(panel, ui, 27.0f, 314.0f);
+
+	Click(panel, ui, 236.0f, 314.0f);        // "Compute"
+	RHI_ASSERT(panel.settings.technique == SplatTechnique::ComputeRaster);
+	// No sliders any more
+	panel.settings.transmittance.chunkCount = 4;
+	Click(panel, ui, 42.0f, 337.0f);
+	RHI_ASSERT_EQ(uint32_t(4), panel.settings.transmittance.chunkCount);
+
+	Click(panel, ui, 27.0f, 314.0f);        // "Hardware"
 	RHI_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
 	return true;
 }

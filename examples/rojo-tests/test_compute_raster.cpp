@@ -1,0 +1,1363 @@
+// Compute raster: the preprocess pass against a CPU reference, the tile ranges, the order inside a tile, the
+// image against the hardware path's, running out of room for instances, and the technique as SplatRenderer and
+// rojo-renderer use it.
+
+#include "capture.h"
+#include "compute_raster.h"
+#include "frame.h"
+#include "splat_renderer.h"
+#include "splat_scene.h"
+#include "test_support.h"
+#include "view.h"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <glm/gtc/packing.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <iterator>
+#include <map>
+#include <msplat/core/math/math.h>
+#include <optional>
+#include <random>
+#include <set>
+
+using namespace rojoRHI;
+using namespace msplat::rojo::test;
+using namespace msplat::rojo::renderer;
+using msplat::rojo::ComputeRaster;
+using msplat::rojo::ComputeRasterSettings;
+using msplat::rojo::Gaussian2D;
+using msplat::rojo::SplatFrame;
+using msplat::rojo::SplatInputs;
+using msplat::rojo::SplatRenderer;
+using msplat::rojo::SplatScene;
+using msplat::rojo::SplatSettings;
+using msplat::rojo::SplatTechnique;
+using msplat::rojo::TileInstances;
+
+namespace
+{
+
+constexpr uint32_t kTile      = 16;
+constexpr uint32_t kUntouched = 0xDEADBEEF;
+constexpr uint32_t kShCoeffs  = 15;
+constexpr uint32_t kShWords   = 24;        // Per splat: 45 halves and 3 of padding
+
+using Image = std::vector<uint8_t>;        // Four channels, row 0 at the top
+
+// ---- Splats and frames ----
+
+const glm::vec3 kEye(0.5f, 0.75f, 4.0f);
+
+glm::mat4 ViewMatrix()
+{
+	return glm::lookAt(kEye, glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+}
+
+// The settings of a target of `extent` pixels. `up` is the sign of projection[1][1].
+SplatFrame MakeFrame(Extent2D extent, float up = 1.0f, const glm::mat4 &view = ViewMatrix(), float maxRadius = 2048.0f)
+{
+	const float width = float(extent.width), height = float(extent.height);
+	glm::mat4   projection = glm::perspective(glm::radians(60.0f), width / height, 0.1f, 100.0f);
+	projection[1][1] *= up;
+	const glm::vec3 eye(glm::inverse(view)[3]);
+
+	SplatFrame frame{
+	    .cameraPos          = {eye.x, eye.y, eye.z, 1.0f},
+	    .viewport           = {width, height},
+	    .focal              = {projection[0][0] * width * 0.5f, projection[1][1] * height * 0.5f},
+	    .splatScale         = 1.0f,
+	    .alphaCullThreshold = 1.0f / 255.0f,
+	    .maxSplatRadius     = maxRadius,
+	    .enableSplatFilter  = 1,
+	    .screenRotation     = {1.0f, 0.0f, 0.0f, 1.0f},
+	    .basisViewport      = {1.0f / width, 1.0f / height},
+	    .inverseFocalAdj    = 1.0f,
+	    .sortAscending      = 0};
+	std::memcpy(frame.view, &view[0][0], sizeof(frame.view));
+	std::memcpy(frame.projection, &projection[0][0], sizeof(frame.projection));
+	return frame;
+}
+
+struct Splat
+{
+	glm::vec3                        position;          // In mesh space
+	glm::mat3                        covariance;        // In mesh space
+	glm::vec4                        color;
+	std::array<glm::vec3, kShCoeffs> sh{};
+	uint32_t                         mesh = 0;
+};
+
+// The input buffers, in the layout the renderer uploads.
+struct Scene
+{
+	std::vector<glm::vec4>  positions;
+	std::vector<glm::vec4>  covariances;
+	std::vector<glm::uvec2> colors;
+	std::vector<uint32_t>   shRest;
+	std::vector<uint32_t>   meshIndices;
+	std::vector<glm::mat4>  modelMatrices{glm::mat4(1.0f)};
+
+	uint32_t Count() const
+	{
+		return static_cast<uint32_t>(positions.size());
+	}
+
+	void Add(const Splat &splat)
+	{
+		positions.emplace_back(splat.position, 0.0f);
+		const glm::mat3 &c = splat.covariance;
+		covariances.emplace_back(c[0][0], c[1][0], c[2][0], 0.0f);
+		covariances.emplace_back(c[1][1], c[2][1], c[2][2], 0.0f);
+		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
+
+		std::array<float, kShWords * 2> halves{};
+		for (uint32_t i = 0; i < kShCoeffs; ++i)
+		{
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				halves[i * 3 + channel] = splat.sh[i][channel];
+			}
+		}
+		for (uint32_t word = 0; word < kShWords; ++word)
+		{
+			shRest.push_back(glm::packHalf2x16({halves[word * 2], halves[word * 2 + 1]}));
+		}
+		meshIndices.push_back(splat.mesh);
+	}
+};
+
+// The world position that appears at `pixel` of the frame's target, `depth` in front of the camera.
+glm::vec3 AtPixel(const SplatFrame &frame, glm::vec2 pixel, float depth)
+{
+	const glm::vec2 ndc(pixel.x / frame.viewport[0] * 2.0f - 1.0f, 1.0f - pixel.y / frame.viewport[1] * 2.0f);
+	const glm::vec4 viewPosition(ndc.x * std::abs(depth) / frame.projection[0], ndc.y * std::abs(depth) / frame.projection[5], -depth, 1.0f);
+	return glm::vec3(glm::inverse(glm::make_mat4(frame.view)) * viewPosition);
+}
+
+// A splat of about `sigma` pixels on every axis, at `pixel` and `depth`.
+Splat Round(const SplatFrame &frame, glm::vec2 pixel, float depth, float sigma, glm::vec4 color)
+{
+	const float world = sigma * depth / std::abs(frame.focal[0]);
+	return {.position = AtPixel(frame, pixel, depth), .covariance = glm::mat3(world * world), .color = color};
+}
+
+// A splat that faces the camera, `major` by `minor` pixels, turned by `angle` in view space.
+Splat Stroke(const SplatFrame &frame, glm::vec2 pixel, float depth, float major, float minor, float angle, glm::vec4 color)
+{
+	const float     perPixel = depth / std::abs(frame.focal[0]);
+	const glm::mat3 toWorld  = glm::transpose(glm::mat3(glm::make_mat4(frame.view)));
+	const glm::mat3 turn     = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0.0f, 0.0f, 1.0f)));
+	const glm::mat3 basis    = toWorld * turn * glm::mat3(glm::scale(glm::mat4(1.0f), glm::vec3(major, minor, minor) * perPixel));
+	return {.position = AtPixel(frame, pixel, depth), .covariance = basis * glm::transpose(basis), .color = color};
+}
+
+// Splats all around the view: most visible, some past each of the culling tests, over three meshes.
+Scene RandomScene(const SplatFrame &frame, uint32_t count, uint32_t seed)
+{
+	std::mt19937 random(seed);
+	const auto   uniform = [&](float low, float high) { return std::uniform_real_distribution<float>(low, high)(random); };
+
+	Scene      scene;
+	const auto model = [](glm::vec3 offset, float angle, glm::vec3 axis, glm::vec3 scale) {
+		return glm::translate(glm::mat4(1.0f), offset) * glm::rotate(glm::mat4(1.0f), angle, glm::normalize(axis)) * glm::scale(glm::mat4(1.0f), scale);
+	};
+	scene.modelMatrices     = {model({0.5f, -0.25f, 0.0f}, 0.7f, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}),
+	                           model({-1.0f, 0.5f, 0.75f}, -1.3f, {1.0f, 1.0f, 0.0f}, {1.5f, 0.5f, 1.0f}),
+	                           model({0.0f, 2.0f, -1.0f}, 2.4f, {0.3f, -0.5f, 0.8f}, {0.75f, 1.25f, 2.0f})};
+	const glm::mat4 toWorld = glm::inverse(glm::make_mat4(frame.view));
+
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		Splat splat;
+		splat.mesh = i % 3;
+		// Mostly inside the view, with a tail to 2.2 in NDC; some near or behind the camera
+		const float     depth = i % 11 == 5 ? uniform(-1.0f, 0.3f) : uniform(0.5f, 6.0f);
+		const float     reach = i % 7 == 3 ? 2.2f : 1.0f;
+		const glm::vec2 ndc(uniform(-reach, reach), uniform(-reach, reach));
+		const glm::vec4 viewPosition(ndc.x * std::abs(depth) / frame.projection[0], ndc.y * std::abs(depth) / frame.projection[5], -depth, 1.0f);
+		splat.position = glm::vec3(glm::inverse(scene.modelMatrices[splat.mesh]) * toWorld * viewPosition);
+
+		const glm::quat rotation = glm::normalize(glm::quat(uniform(-1, 1), uniform(-1, 1), uniform(-1, 1), uniform(-1, 1)));
+		const float     size     = i % 13 == 1 ? 0.6f : 0.12f;
+		const glm::mat3 basis    = glm::mat3_cast(rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), {uniform(0.2f, 1) * size, uniform(0.2f, 1) * size, uniform(0.2f, 1) * size}));
+		splat.covariance         = basis * glm::transpose(basis);
+
+		splat.color = {uniform(0, 1), uniform(0, 1), uniform(0, 1), i % 17 == 2 ? 0.001f : uniform(0.2f, 1)};
+		for (glm::vec3 &coefficient : splat.sh)
+		{
+			coefficient = {uniform(-0.3f, 0.3f), uniform(-0.3f, 0.3f), uniform(-0.3f, 0.3f)};
+		}
+		scene.Add(splat);
+	}
+	return scene;
+}
+
+// ---- CPU reference ----
+
+struct Expected
+{
+	glm::dvec2 screen;
+	glm::dvec3 conic;
+	double     opacity;
+	glm::dvec3 color;
+	double     radius;
+	double     depth;
+};
+
+// Real spherical harmonics of degrees 1 to 3, with the Condon-Shortley signs of 3D Gaussian splatting.
+std::array<double, kShCoeffs> ShBasis(const glm::dvec3 &direction)
+{
+	const double x = direction.x, y = direction.y, z = direction.z;
+	const auto   k = [](double numerator, double denominator) { return std::sqrt(numerator / (denominator * glm::pi<double>())); };
+	return {-k(3, 4) * y,
+	        k(3, 4) * z,
+	        -k(3, 4) * x,
+	        k(15, 4) * x * y,
+	        -k(15, 4) * y * z,
+	        k(5, 16) * (2 * z * z - x * x - y * y),
+	        -k(15, 4) * x * z,
+	        k(15, 16) * (x * x - y * y),
+	        -k(35, 32) * y * (3 * x * x - y * y),
+	        k(105, 4) * x * y * z,
+	        -k(21, 32) * y * (4 * z * z - x * x - y * y),
+	        k(7, 16) * z * (2 * z * z - 3 * x * x - 3 * y * y),
+	        -k(21, 32) * x * (4 * z * z - x * x - y * y),
+	        k(105, 16) * z * (x * x - y * y),
+	        -k(35, 32) * x * (x * x - 3 * y * y)};
+}
+
+std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uint32_t index, uint32_t shDegree)
+{
+	const glm::dmat4 view(glm::make_mat4(frame.view));
+	const glm::dmat4 projection(glm::make_mat4(frame.projection));
+	const glm::dmat4 model(scene.modelMatrices[scene.meshIndices[index]]);
+
+	const glm::vec2 rg = glm::unpackHalf2x16(scene.colors[index].x);
+	const glm::vec2 ba = glm::unpackHalf2x16(scene.colors[index].y);
+	if (ba.y < frame.alphaCullThreshold)
+	{
+		return std::nullopt;
+	}
+	const glm::dvec4 world        = model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0);
+	const glm::dvec4 viewPosition = view * world;
+	if (-viewPosition.z < 0.1)
+	{
+		return std::nullopt;
+	}
+	const glm::dvec4 clip = projection * viewPosition;
+	const glm::dvec2 ndc  = glm::dvec2(clip) / clip.w;
+	if (std::abs(ndc.x) > 1.5 || std::abs(ndc.y) > 1.5)
+	{
+		return std::nullopt;
+	}
+
+	const double width = frame.viewport[0], height = frame.viewport[1];
+	// Pixels, from the top left corner, y down
+	const auto pixel = [&](const glm::dvec3 &point) {
+		const glm::dvec4 c = projection * glm::dvec4(point, 1.0);
+		return glm::dvec2((c.x / c.w + 1.0) * 0.5 * width, (1.0 - c.y / c.w) * 0.5 * height);
+	};
+
+	// The derivative of the pixel position by central differences. A centre that projects further than 1.3
+	// half viewports from the image centre, along x or y, is moved in to that limit first.
+	glm::dvec3 at(viewPosition);
+	for (int k = 0; k < 2; ++k)
+	{
+		const double limit = 1.3 * 0.5 * frame.viewport[k] / std::abs(double(frame.focal[k])) * -at.z;
+		at[k]              = std::clamp(at[k], -limit, limit);
+	}
+	const double step = 1e-5 * -at.z;
+	glm::dmat3x2 jacobian;
+	for (int axis = 0; axis < 3; ++axis)
+	{
+		glm::dvec3 offset(0.0);
+		offset[axis]   = step;
+		jacobian[axis] = (pixel(at + offset) - pixel(at - offset)) / (2.0 * step);
+	}
+
+	const glm::dvec3 upper(scene.covariances[index * 2]);
+	const glm::dvec3 lower(scene.covariances[index * 2 + 1]);
+	const glm::dmat3 mesh(upper.x, upper.y, upper.z, upper.y, lower.x, lower.y, upper.z, lower.y, lower.z);
+	const glm::dmat3 toView = glm::dmat3(view) * glm::dmat3(model);
+	const glm::dmat2 screen = jacobian * (toView * mesh * glm::transpose(toView)) * glm::transpose(jacobian);
+	double           a      = screen[0][0];
+	const double     b      = screen[1][0];
+	double           c      = screen[1][1];
+
+	double alphaScale = 1.0;
+	if (frame.enableSplatFilter != 0)
+	{
+		const double before = std::max(a * c - b * b, 0.0);
+		a += 0.3;
+		c += 0.3;
+		alphaScale = std::clamp(std::sqrt(before / std::max(a * c - b * b, 1e-20)), 0.0, 1.0);
+	}
+	if (a * c - b * b <= 1e-6)
+	{
+		a += 1e-6;
+		c += 1e-6;
+	}
+	const double determinant = a * c - b * b;
+	const double mid         = 0.5 * (a + c);
+	const double spread      = std::sqrt(std::max(0.1, mid * mid - determinant));
+	if (determinant <= 0.0 || mid - spread <= 0.0)
+	{
+		return std::nullopt;
+	}
+
+	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
+	glm::dvec3       rgb(rg.x, rg.y, ba.x);
+	const auto       basis = ShBasis(direction);
+	for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
+	{
+		for (int channel = 0; channel < 3; ++channel)
+		{
+			const uint32_t half = i * 3 + channel;
+			rgb[channel] += basis[i] * glm::unpackHalf2x16(scene.shRest[index * kShWords + half / 2])[half % 2];
+		}
+	}
+
+	return Expected{.screen  = pixel(glm::dvec3(viewPosition)),
+	                .conic   = glm::dvec3(c, -b, a) / determinant,
+	                .opacity = ba.y * alphaScale,
+	                .color   = glm::max(rgb, glm::dvec3(0.0)),
+	                .radius  = std::min(std::sqrt(8.0 * std::max(mid + spread, 1e-8)) * frame.splatScale, double(frame.maxSplatRadius)),
+	                .depth   = -viewPosition.z};
+}
+
+uint32_t Tiles(uint32_t pixels)
+{
+	return (pixels + kTile - 1) / kTile;
+}
+
+// The tiles that the box of `radius` around `screen` touches.
+std::set<uint32_t> TouchedTiles(glm::dvec2 screen, double radius, Extent2D extent)
+{
+	std::set<uint32_t> tiles;
+	const int          right = static_cast<int>(Tiles(extent.width)) - 1, bottom = static_cast<int>(Tiles(extent.height)) - 1;
+	for (int y = std::max(0, static_cast<int>(std::floor((screen.y - radius) / kTile))); y <= std::min(bottom, static_cast<int>(std::floor((screen.y + radius) / kTile))); ++y)
+	{
+		for (int x = std::max(0, static_cast<int>(std::floor((screen.x - radius) / kTile))); x <= std::min(right, static_cast<int>(std::floor((screen.x + radius) / kTile))); ++x)
+		{
+			tiles.insert(y * (right + 1) + x);
+		}
+	}
+	return tiles;
+}
+
+// ---- GPU runs ----
+
+// Uploads a scene's inputs at the start of a list. The buffers live as long as the object.
+class Inputs
+{
+  public:
+	Inputs(Device &device, const Scene &scene, uint32_t shDegree) :
+	    m_device(device), m_scene(scene), m_shDegree(shDegree)
+	{}
+	~Inputs()
+	{
+		for (Buffer buffer : m_buffers)
+		{
+			m_device.destroy(buffer);
+		}
+	}
+
+	SplatInputs Get()
+	{
+		if (m_buffers.empty())
+		{
+			const auto upload = [&](const auto &data) {
+				const auto bytes = std::as_bytes(std::span(data));
+				m_buffers.push_back(m_device.createBuffer({.size = std::max<uint64_t>(bytes.size(), 16), .memory = Memory::Upload, .label = "splat input"}, bytes).value());
+				return m_device.address(m_buffers.back());
+			};
+			m_inputs = {.positions     = upload(m_scene.positions),
+			            .covariances   = upload(m_scene.covariances),
+			            .colors        = upload(m_scene.colors),
+			            .shRest        = upload(m_scene.shRest),
+			            .meshIndices   = upload(m_scene.meshIndices),
+			            .modelMatrices = upload(m_scene.modelMatrices),
+			            .count         = m_scene.Count(),
+			            .shDegree      = m_shDegree};
+		}
+		return m_inputs;
+	}
+
+  private:
+	Device             &m_device;
+	const Scene        &m_scene;
+	uint32_t            m_shDegree;
+	std::vector<Buffer> m_buffers;
+	SplatInputs         m_inputs{};
+};
+
+// What the preprocess pass left in buffers of the test's own, all filled with garbage before.
+struct Preprocessed
+{
+	uint32_t                counter = 0;
+	std::vector<Gaussian2D> gaussians;
+	std::vector<glm::uvec2> pairs;        // Whole buffer, as the three below
+	std::vector<uint32_t>   tiles;
+	std::vector<uint32_t>   splats;
+};
+
+// Runs the pass with room for `capacity` instances in buffers that hold `held`.
+std::optional<Preprocessed> RunPreprocess(const Scene &scene, const SplatFrame &frame, uint32_t shDegree, Extent2D extent,
+                                          uint32_t capacity, uint32_t held)
+{
+	TestDevice test;
+	if (!test.valid)
+	{
+		return std::nullopt;
+	}
+	Device               &device = test.device;
+	Result<ComputeRaster> raster = ComputeRaster::Create(device, Format::RGBA8Unorm, scene.Count());
+	if (!raster)
+	{
+		std::cerr << "Create: " << raster.error().message << std::endl;
+		return std::nullopt;
+	}
+
+	std::vector<std::pair<Buffer, uint64_t>> sized;
+	std::vector<Buffer>                      buffers;
+	const auto                               create = [&](uint64_t size) {
+		sized.emplace_back(Buffer{}, size);
+		buffers.push_back(device.createBuffer({.size = size, .usage = BufferUsage::ShaderWrite, .label = "preprocess test"}).value());
+		sized.back().first = buffers.back();
+		return buffers.back();
+	};
+	const TileInstances outputs{.gaussians = create(scene.Count() * sizeof(Gaussian2D)),
+	                            .pairs     = create(held * sizeof(glm::uvec2)),
+	                            .tiles     = create(held * sizeof(uint32_t)),
+	                            .splats    = create(held * sizeof(uint32_t)),
+	                            .counter   = create(sizeof(uint32_t)),
+	                            .capacity  = capacity};
+	Preprocessed        result;
+	{
+		Inputs      inputs(device, scene, shDegree);
+		Transfer    transfer(device);
+		const Fence fence = device.createFence(0, "preprocessed").value();
+		device.beginFrame();
+		CommandList list = device.acquireCommandList(QueueType::Graphics, "preprocess");
+		for (const auto &[buffer, size] : sized)
+		{
+			list.fillBuffer(buffer, 0, size, kUntouched);
+		}
+		list.barrier(std::array{GlobalBarrier{.srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite}});
+		raster->Preprocess(device, list, inputs.Get(), frame, extent, outputs);
+		list.barrier(std::array{kComputeToCopy});
+		const Buffer gaussians = transfer.Readback(list, outputs.gaussians, scene.Count() * sizeof(Gaussian2D));
+		const Buffer pairs     = transfer.Readback(list, outputs.pairs, held * sizeof(glm::uvec2));
+		const Buffer tiles     = transfer.Readback(list, outputs.tiles, held * sizeof(uint32_t));
+		const Buffer splats    = transfer.Readback(list, outputs.splats, held * sizeof(uint32_t));
+		const Buffer counter   = transfer.Readback(list, outputs.counter, sizeof(uint32_t));
+		SubmitAndWait(device, list, fence);
+
+		result = {.counter   = transfer.Read<uint32_t>(counter, 1)[0],
+		          .gaussians = transfer.Read<Gaussian2D>(gaussians, scene.Count()),
+		          .pairs     = transfer.Read<glm::uvec2>(pairs, held),
+		          .tiles     = transfer.Read<uint32_t>(tiles, held),
+		          .splats    = transfer.Read<uint32_t>(splats, held)};
+		device.destroy(fence);
+	}
+	for (Buffer buffer : buffers)
+	{
+		device.destroy(buffer);
+	}
+	raster->Destroy(device);
+	return result;
+}
+
+// One frame of a ComputeRaster, read back.
+struct Drawn
+{
+	uint32_t                capacity = 0;
+	uint32_t                counter  = 0;
+	std::vector<Gaussian2D> gaussians;
+	std::vector<glm::ivec2> ranges;
+	std::vector<uint32_t>   sorted;        // Of the whole capacity, as the two below
+	std::vector<uint32_t>   tiles;
+	std::vector<uint32_t>   splats;
+	Image                   image;
+
+	// The instances the passes after preprocess see
+	uint32_t Instances() const
+	{
+		return std::min(counter, capacity);
+	}
+};
+
+struct View
+{
+	SplatFrame frame;
+	Extent2D   extent;
+};
+
+// Records one list per view on one ComputeRaster, composites it over opaque black, and reads everything back.
+std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View> views, const ComputeRasterSettings &settings = {})
+{
+	TestDevice test;
+	if (!test.valid)
+	{
+		return std::nullopt;
+	}
+	Device               &device = test.device;
+	Result<ComputeRaster> raster = ComputeRaster::Create(device, Format::RGBA8Unorm, scene.Count(), settings);
+	if (!raster)
+	{
+		std::cerr << "Create: " << raster.error().message << std::endl;
+		return std::nullopt;
+	}
+
+	std::vector<Drawn> results;
+	{
+		Inputs      inputs(device, scene, 0);
+		Transfer    transfer(device);
+		const Fence fence = device.createFence(0, "drawn").value();
+		uint64_t    value = 0;
+		for (const View &view : views)
+		{
+			const uint32_t width = view.extent.width, height = view.extent.height;
+			const uint32_t rowPitch = (width * 4 + 255) / 256 * 256;
+			const Texture  target   = device.createTexture({.format = Format::RGBA8Unorm, .extent = {width, height, 1}, .usage = TextureUsage::RenderTarget, .label = "target"}).value();
+			const Buffer   pixels   = device.createBuffer({.size = uint64_t(rowPitch) * height, .memory = Memory::Readback, .label = "image"}).value();
+
+			const Result<void> resized = raster->Resize(device, view.extent);
+			if (!resized)
+			{
+				std::cerr << "Resize: " << resized.error().message << std::endl;
+				return std::nullopt;
+			}
+			device.beginFrame();
+			CommandList list = device.acquireCommandList(QueueType::Graphics, "compute raster");
+			raster->Rasterize(device, list, inputs.Get(), view.frame);
+
+			const std::array toTarget{TextureBarrier{.texture = target, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
+			list.barrier({}, {}, toTarget);
+			const std::array colors{ColorAttachment{.texture = target, .load = LoadOp::Clear, .clear = {0.0f, 0.0f, 0.0f, 1.0f}}};
+			list.beginRenderPass({.colors = colors, .area = {0, 0, width, height}, .label = "composite"});
+			list.setViewport({.width = float(width), .height = float(height)});
+			list.setScissor({0, 0, width, height});
+			raster->Composite(device, list);
+			list.endRenderPass();
+
+			const std::array toCopy{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::CopySrc}};
+			list.barrier(std::array{kComputeToCopy}, {}, toCopy);
+			list.copyTextureToBuffer(target, {.extent = {width, height, 1}}, pixels, {.rowPitch = rowPitch});
+
+			const TileInstances written  = raster->Instances();
+			const uint32_t      capacity = raster->Capacity();
+			const uint32_t      tiles    = Tiles(width) * Tiles(height);
+			const Buffer        counter  = transfer.Readback(list, written.counter, sizeof(uint32_t));
+			const Buffer        gaussian = transfer.Readback(list, written.gaussians, std::max(scene.Count(), 1u) * sizeof(Gaussian2D));
+			const Buffer        ranges   = transfer.Readback(list, raster->TileRanges(), tiles * sizeof(glm::ivec2));
+			const Buffer        sorted   = transfer.Readback(list, raster->SortedInstances(), capacity * sizeof(uint32_t));
+			const Buffer        tileIds  = transfer.Readback(list, written.tiles, capacity * sizeof(uint32_t));
+			const Buffer        splatIds = transfer.Readback(list, written.splats, capacity * sizeof(uint32_t));
+			Submit(device, list, fence, ++value);
+			device.wait({fence, value}, UINT64_MAX);
+
+			Drawn drawn{.capacity  = capacity,
+			            .counter   = transfer.Read<uint32_t>(counter, 1)[0],
+			            .gaussians = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
+			            .ranges    = transfer.Read<glm::ivec2>(ranges, tiles),
+			            .sorted    = transfer.Read<uint32_t>(sorted, capacity),
+			            .tiles     = transfer.Read<uint32_t>(tileIds, capacity),
+			            .splats    = transfer.Read<uint32_t>(splatIds, capacity),
+			            .image     = Image(size_t(width) * height * 4)};
+			for (uint32_t row = 0; row < height; ++row)
+			{
+				std::memcpy(drawn.image.data() + size_t(row) * width * 4, device.cpuPointer(pixels) + size_t(row) * rowPitch, width * 4);
+			}
+			results.push_back(std::move(drawn));
+			device.destroy(pixels);
+			device.destroy(target);
+		}
+		device.destroy(fence);
+	}
+	raster->Destroy(device);
+	return results;
+}
+
+// The instances of each tile, in the order they are drawn, after checking that the ranges cut the sorted
+// instances into one piece per tile, each nearest first and, at equal depths, in the order of their indices.
+std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn)
+{
+	const auto fail = [](const std::string &message) {
+		std::cerr << message << std::endl;
+		return std::nullopt;
+	};
+	std::vector<std::vector<uint32_t>> lists(drawn.ranges.size());
+	std::vector<bool>                  seen(drawn.Instances(), false);
+	uint32_t                           listed = 0;
+	for (uint32_t tile = 0; tile < drawn.ranges.size(); ++tile)
+	{
+		const glm::ivec2 range = drawn.ranges[tile];
+		if (range == glm::ivec2(-1, -1))
+		{
+			continue;
+		}
+		if (range.x < 0 || range.y <= range.x || uint32_t(range.y) > drawn.Instances())
+		{
+			return fail(std::format("tile {} has the range {} to {} of {} instances", tile, range.x, range.y, drawn.Instances()));
+		}
+		for (int i = range.x; i < range.y; ++i)
+		{
+			const uint32_t instance = drawn.sorted[i];
+			if (instance >= drawn.Instances() || seen[instance] || drawn.tiles[instance] != tile || drawn.splats[instance] >= drawn.gaussians.size())
+			{
+				return fail(std::format("tile {} lists instance {} at {}, which is not one of its own", tile, instance, i));
+			}
+			seen[instance] = true;
+			++listed;
+			if (i > range.x)
+			{
+				const uint32_t before = drawn.sorted[i - 1];
+				const float    near = drawn.gaussians[drawn.splats[before]].depth, far = drawn.gaussians[drawn.splats[instance]].depth;
+				if (near > far || (near == far && before > instance))
+				{
+					return fail(std::format("tile {} draws instance {} at depth {} before instance {} at depth {}", tile, before, near, instance, far));
+				}
+			}
+			lists[tile].push_back(instance);
+		}
+	}
+	if (listed != drawn.Instances())
+	{
+		return fail(std::format("{} of {} instances are in a tile's range", listed, drawn.Instances()));
+	}
+	return lists;
+}
+
+// The splats of each tile are those whose boxes touch it.
+bool ListsTheSplatsOfEachTile(const Drawn &drawn, const Scene &scene, const View &view)
+{
+#ifdef MSPLAT_ROJO_NULL
+	// The null backend writes nothing to check.
+	return true;
+#endif
+	const auto lists = TileLists(drawn);
+	if (!lists)
+	{
+		return false;
+	}
+	std::vector<std::set<uint32_t>> expected(lists->size());
+	uint32_t                        instances = 0;
+	for (uint32_t splat = 0; splat < scene.Count(); ++splat)
+	{
+		if (const std::optional<Expected> projected = Project(scene, view.frame, splat, 0))
+		{
+			for (uint32_t tile : TouchedTiles(projected->screen, projected->radius, view.extent))
+			{
+				expected[tile].insert(splat);
+				++instances;
+			}
+		}
+	}
+	if (instances != drawn.counter || drawn.counter > drawn.capacity)
+	{
+		std::cerr << "expected " << instances << " instances, got " << drawn.counter << " with room for " << drawn.capacity << std::endl;
+		return false;
+	}
+	for (uint32_t tile = 0; tile < lists->size(); ++tile)
+	{
+		std::set<uint32_t> listed;
+		for (uint32_t instance : (*lists)[tile])
+		{
+			listed.insert(drawn.splats[instance]);
+		}
+		if (listed != expected[tile])
+		{
+			std::cerr << "tile " << tile << " lists " << listed.size() << " splats, expected " << expected[tile].size() << std::endl;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool IsBlack(const Image &image)
+{
+	for (size_t i = 0; i < image.size(); ++i)
+	{
+		if (image[i] != (i % 4 == 3 ? 255 : 0))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// ---- Both paths through SplatRenderer ----
+
+struct RendererFrame
+{
+	SplatFrame    frame;
+	Extent2D      extent;
+	SplatSettings settings;
+};
+
+// Each frame over opaque black, submitted without waiting for the one before.
+std::vector<Image> RunFrames(Device &device, SplatRenderer &renderer, const SplatInputs &inputs, std::span<const RendererFrame> frames)
+{
+	struct Output
+	{
+		Texture  target;
+		Buffer   readback;
+		uint32_t rowPitch;
+	};
+	const Fence         fence = device.createFence(0, "frames").value();
+	std::vector<Output> outputs;
+	for (const RendererFrame &frame : frames)
+	{
+		const uint32_t rowPitch = (frame.extent.width * 4 + 255) / 256 * 256;
+		outputs.push_back({device.createTexture({.format = Format::RGBA8Unorm, .extent = {frame.extent.width, frame.extent.height, 1}, .usage = TextureUsage::RenderTarget, .label = "frame"}).value(),
+		                   device.createBuffer({.size = uint64_t(rowPitch) * frame.extent.height, .memory = Memory::Readback, .label = "frame"}).value(),
+		                   rowPitch});
+	}
+	for (size_t f = 0; f < frames.size(); ++f)
+	{
+		const Extent2D extent = frames[f].extent;
+		renderer.Resize(device, extent, frames[f].settings).value();
+		device.beginFrame();
+		CommandList list = device.acquireCommandList(QueueType::Graphics, "frame");
+		renderer.Prepare(device, list, inputs, frames[f].frame, frames[f].settings);
+		renderer.Rasterize(device, list);
+		const std::array toTarget{TextureBarrier{.texture = outputs[f].target, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
+		list.barrier({}, {}, toTarget);
+		const std::array colors{ColorAttachment{.texture = outputs[f].target, .load = LoadOp::Clear, .clear = {0.0f, 0.0f, 0.0f, 1.0f}}};
+		list.beginRenderPass({.colors = colors, .area = {0, 0, extent.width, extent.height}, .label = "splats"});
+		list.setViewport({.width = float(extent.width), .height = float(extent.height)});
+		list.setScissor({0, 0, extent.width, extent.height});
+		renderer.Draw(device, list);
+		list.endRenderPass();
+		const std::array toCopy{TextureBarrier{.texture = outputs[f].target, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::CopySrc}};
+		list.barrier({}, {}, toCopy);
+		list.copyTextureToBuffer(outputs[f].target, {.extent = {extent.width, extent.height, 1}}, outputs[f].readback, {.rowPitch = outputs[f].rowPitch});
+		Submit(device, list, fence, f + 1);
+	}
+	device.wait({fence, frames.size()}, UINT64_MAX);
+
+	std::vector<Image> images;
+	for (size_t f = 0; f < frames.size(); ++f)
+	{
+		const uint32_t width = frames[f].extent.width, height = frames[f].extent.height;
+		Image          image(size_t(width) * height * 4);
+		for (uint32_t row = 0; row < height; ++row)
+		{
+			std::memcpy(image.data() + size_t(row) * width * 4, device.cpuPointer(outputs[f].readback) + size_t(row) * outputs[f].rowPitch, width * 4);
+		}
+		images.push_back(std::move(image));
+		device.destroy(outputs[f].readback);
+		device.destroy(outputs[f].target);
+	}
+	device.destroy(fence);
+	return images;
+}
+
+SplatSettings Technique(SplatTechnique technique)
+{
+	return {.technique = technique};
+}
+
+// The largest difference of any channel of any pixel.
+int Difference(const Image &a, const Image &b)
+{
+	int difference = a.size() == b.size() ? 0 : 255;
+	for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+	{
+		difference = std::max(difference, std::abs(int(a[i]) - int(b[i])));
+	}
+	return difference;
+}
+
+}        // namespace
+
+// Position, conic, radius, colour and the tiles of every splat, against the reference in double.
+RHI_TEST(ComputePreprocessMatchesTheReference)
+{
+	const Extent2D extent{150, 90};        // Not a multiple of the tile
+	for (float up : {1.0f, -1.0f})
+	{
+		for (uint32_t shDegree : {0u, 3u})
+		{
+			const SplatFrame frame = MakeFrame(extent, up, ViewMatrix(), 40.0f);
+			const Scene      scene = RandomScene(frame, 600, 11);
+			const uint32_t   held  = scene.Count() * 64;
+
+			const std::optional<Preprocessed> output = RunPreprocess(scene, frame, shDegree, extent, held, held);
+			RHI_ASSERT(output.has_value());
+#ifndef MSPLAT_ROJO_NULL
+			uint32_t                                culled = 0, limited = 0, capped = 0;
+			std::set<std::pair<uint32_t, uint32_t>> listed;
+			RHI_ASSERT(output->counter <= held);
+			for (uint32_t i = 0; i < output->counter; ++i)
+			{
+				const uint32_t splat = output->splats[i];
+				RHI_ASSERT(splat < scene.Count());
+				RHI_ASSERT(listed.emplace(splat, output->tiles[i]).second);
+				// Nearest first, and the value is the instance's own index
+				RHI_ASSERT_EQ(std::bit_cast<uint32_t>(output->gaussians[splat].depth) | 0x80000000u, output->pairs[i].x);
+				RHI_ASSERT_EQ(i, output->pairs[i].y);
+			}
+			RHI_ASSERT_EQ(kUntouched, output->splats[output->counter]);
+
+			size_t required = 0;
+			for (uint32_t splat = 0; splat < scene.Count(); ++splat)
+			{
+				const Gaussian2D             &actual   = output->gaussians[splat];
+				const std::optional<Expected> expected = Project(scene, frame, splat, shDegree);
+				const auto                    first    = listed.lower_bound({splat, 0});
+				const auto                    last     = listed.lower_bound({splat + 1, 0});
+				if (!expected)
+				{
+					++culled;
+					RHI_ASSERT(actual.screenPos[0] == -10000.0f && actual.radius == 0.0f && actual.conicOpacity[3] == 0.0f);
+					RHI_ASSERT(first == last);
+					continue;
+				}
+				const double scale = std::abs(expected->conic.x) + std::abs(expected->conic.z);
+				bool         same  = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
+				                     std::abs(actual.depth - expected->depth) < 1e-5 * expected->depth &&
+				                     std::abs(actual.radius - expected->radius) < 1e-3 * expected->radius &&
+				                     std::abs(actual.conicOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
+				for (int k = 0; k < 3; ++k)
+				{
+					same = same && std::abs(actual.conicOpacity[k] - expected->conic[k]) < 2e-3 * scale && std::abs(actual.color[k] - expected->color[k]) < 1e-3;
+				}
+				if (!same)
+				{
+					std::cerr << "splat " << splat << ": expected at " << expected->screen.x << ", " << expected->screen.y << " conic " << expected->conic.x << " " << expected->conic.y << " " << expected->conic.z << " radius " << expected->radius
+					          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << actual.conicOpacity[0] << " " << actual.conicOpacity[1] << " " << actual.conicOpacity[2] << " radius " << actual.radius << std::endl;
+					return false;
+				}
+				// A box edge this close to a tile's edge may fall either way
+				const std::set<uint32_t> inner = TouchedTiles(expected->screen, expected->radius - 0.05, extent);
+				const std::set<uint32_t> outer = TouchedTiles(expected->screen, expected->radius + 0.05, extent);
+				std::set<uint32_t>       tiles;
+				for (auto it = first; it != last; ++it)
+				{
+					tiles.insert(it->second);
+				}
+				RHI_ASSERT(std::ranges::includes(tiles, inner));
+				RHI_ASSERT(std::ranges::includes(outer, tiles));
+				required += inner.size();
+				capped += expected->radius == frame.maxSplatRadius;
+				const double x = (expected->screen.x / extent.width) * 2.0 - 1.0;
+				limited += std::abs(x) > 1.3;
+			}
+			// The scene reaches every case
+			RHI_ASSERT(culled > 50 && limited > 0 && capped > 3 && required > 1000);
+#endif
+		}
+	}
+	return true;
+}
+
+RHI_TEST(ComputeTileRangesMarkEmptyAndSingleTiles)
+{
+	const Extent2D   extent{100, 60};        // 7 by 4 tiles
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+
+	Scene one;
+	one.Add(Round(frame, {40.0f, 24.0f}, 4.0f, 1.0f, {1.0f, 0.5f, 0.25f, 0.9f}));
+	Scene corners;
+	corners.Add(Round(frame, {4.0f, 4.0f}, 4.0f, 1.0f, {1.0f, 0.0f, 0.0f, 0.9f}));
+	corners.Add(Round(frame, {99.0f, 58.0f}, 4.0f, 0.5f, {0.0f, 1.0f, 0.0f, 0.9f}));
+
+	const auto single = Draw(one, std::array{view});
+	const auto ends   = Draw(corners, std::array{view});
+	RHI_ASSERT(single.has_value() && ends.has_value());
+	RHI_ASSERT(ListsTheSplatsOfEachTile(single->front(), one, view));
+	RHI_ASSERT(ListsTheSplatsOfEachTile(ends->front(), corners, view));
+#ifndef MSPLAT_ROJO_NULL
+	for (uint32_t tile = 0; tile < 28; ++tile)
+	{
+		RHI_ASSERT((single->front().ranges[tile] == (tile == 9 ? glm::ivec2(0, 1) : glm::ivec2(-1, -1))));
+		RHI_ASSERT((ends->front().ranges[tile] == (tile == 0 ? glm::ivec2(0, 1) : tile == 27 ? glm::ivec2(1, 2) :
+		                                                                                       glm::ivec2(-1, -1))));
+	}
+#endif
+	return true;
+}
+
+// One splat over the whole target, among others that are not, over more than one group of instances.
+RHI_TEST(ComputeTileRangesCoverASplatOverAllTiles)
+{
+	const Extent2D   extent{330, 250};        // 21 by 16 tiles
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+	Scene            scene;
+	scene.Add(Round(frame, {165.0f, 125.0f}, 5.0f, 90.0f, {0.2f, 0.4f, 0.8f, 0.5f}));
+	std::mt19937 random(3);
+	for (uint32_t i = 0; i < 100; ++i)
+	{
+		const auto uniform = [&](float high) { return std::uniform_real_distribution<float>(0.0f, high)(random); };
+		scene.Add(Round(frame, {uniform(330), uniform(250)}, 3.0f + uniform(1.0f), 4.0f, {uniform(1), uniform(1), uniform(1), 0.6f}));
+	}
+
+	const auto drawn = Draw(scene, std::array{view});
+	RHI_ASSERT(drawn.has_value());
+	RHI_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(drawn->front().counter > 512);
+	for (const glm::ivec2 &range : drawn->front().ranges)
+	{
+		RHI_ASSERT(range.x >= 0);
+	}
+#endif
+	return true;
+}
+
+RHI_TEST(ComputeDrawsNothingWithoutVisibleSplats)
+{
+	const Extent2D   extent{100, 60};
+	const SplatFrame frame = MakeFrame(extent);
+	Scene            behind;
+	behind.Add(Round(frame, {50.0f, 30.0f}, -2.0f, 4.0f, {1.0f, 1.0f, 1.0f, 0.9f}));
+
+	for (const Scene &scene : {behind, Scene{}})
+	{
+		const auto drawn = Draw(scene, std::array{View{frame, extent}});
+		RHI_ASSERT(drawn.has_value());
+#ifndef MSPLAT_ROJO_NULL
+		RHI_ASSERT_EQ(uint32_t(0), drawn->front().counter);
+		for (const glm::ivec2 &range : drawn->front().ranges)
+		{
+			RHI_ASSERT((range == glm::ivec2(-1, -1)));
+		}
+		RHI_ASSERT(IsBlack(drawn->front().image));
+#endif
+	}
+	return true;
+}
+
+// The second frame sees less than the first, on the same buffers.
+RHI_TEST(ComputeTileRangesDoNotSurviveTheFrame)
+{
+	const Extent2D   extent{100, 60};
+	const SplatFrame frame = MakeFrame(extent);
+	// The camera turned so far that only the last splat stays
+	const SplatFrame turned = MakeFrame(extent, 1.0f, glm::rotate(glm::mat4(1.0f), glm::radians(55.0f), glm::vec3(0.0f, 1.0f, 0.0f)) * ViewMatrix());
+	Scene            scene;
+	for (uint32_t i = 0; i < 12; ++i)
+	{
+		scene.Add(Round(frame, {10.0f + 7.0f * i, 10.0f + 3.5f * i}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f}));
+	}
+	scene.Add(Round(turned, {50.0f, 30.0f}, 4.0f, 3.0f, {1.0f, 0.0f, 0.0f, 0.9f}));
+
+	const std::array views{View{frame, extent}, View{turned, extent}, View{frame, extent}};
+	const auto       together = Draw(scene, views);
+	const auto       alone    = Draw(scene, std::array{views[1]});
+	RHI_ASSERT(together.has_value() && alone.has_value());
+	for (size_t i = 0; i < views.size(); ++i)
+	{
+		RHI_ASSERT(ListsTheSplatsOfEachTile((*together)[i], scene, views[i]));
+	}
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT((*together)[1].counter * 2 < (*together)[0].counter);
+	RHI_ASSERT((*together)[1].image == alone->front().image);
+	RHI_ASSERT((*together)[0].image == (*together)[2].image);
+#endif
+	return true;
+}
+
+// More splats in one tile than a group loads at once, with some at equal depths. The faint ones barely count;
+// those around the batch boundaries do, so that one too many or too few shows.
+RHI_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
+{
+	const Extent2D   extent{64, 64};
+	const SplatFrame frame = MakeFrame(extent);
+	const glm::vec2  centre(24.5f, 24.5f);        // Of a pixel in tile (1, 1)
+	constexpr int    kSplats = 600;
+
+	std::vector<int> ranks(kSplats);
+	for (int i = 0; i < kSplats; ++i)
+	{
+		ranks[i] = i;
+	}
+	std::shuffle(ranks.begin(), ranks.end(), std::mt19937(5));
+	Scene scene;
+	for (int rank : ranks)
+	{
+		glm::vec4 color(0.5f, 0.5f, 0.5f, 0.0045f);
+		if (rank == 255 || rank == 511)
+		{
+			color = {1.0f, 0.0f, 0.0f, 0.5f};
+		}
+		else if (rank == 256 || rank == 512)
+		{
+			color = {0.0f, 1.0f, 0.0f, 0.5f};
+		}
+		else if (rank == 257)
+		{
+			color = {0.0f, 0.0f, 1.0f, 0.5f};
+		}
+		else if (rank >= 100 && rank < 140)
+		{
+			color = {float(rank % 3 == 0), float(rank % 3 == 1), float(rank % 3 == 2), 0.01f};
+		}
+		// Ranks 100 to 139 share one depth
+		const float depth = 3.0f + 0.002f * float(rank >= 100 && rank < 140 ? 100 : rank);
+		scene.Add(Round(frame, centre, depth, 1.5f, color));
+	}
+
+	const View view{frame, extent};
+	const auto drawn = Draw(scene, std::array{view});
+	RHI_ASSERT(drawn.has_value());
+	RHI_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
+#ifndef MSPLAT_ROJO_NULL
+	const auto lists = TileLists(drawn->front());
+	RHI_ASSERT(lists.has_value());
+	const std::vector<uint32_t> &list = (*lists)[1 * 4 + 1];
+	RHI_ASSERT_EQ(size_t(kSplats), list.size());
+
+	// The blend of the tile shader at the centre pixel, over the list as checked above
+	glm::dvec3 accumulated(0.0);
+	double     transmittance = 1.0;
+	for (uint32_t instance : list)
+	{
+		if (transmittance < 1.0 / 255.0)
+		{
+			break;
+		}
+		const Gaussian2D &g = drawn->front().gaussians[drawn->front().splats[instance]];
+		const double      x = 24.5 - g.screenPos[0], y = 24.5 - g.screenPos[1];
+		const double      power = -0.5 * (g.conicOpacity[0] * x * x + 2.0 * g.conicOpacity[1] * x * y + g.conicOpacity[2] * y * y);
+		const double      alpha = std::min(0.99, g.conicOpacity[3] * std::exp(power));
+		if (alpha < 1.0 / 255.0)
+		{
+			continue;
+		}
+		accumulated += transmittance * alpha * glm::dvec3(g.color[0], g.color[1], g.color[2]);
+		transmittance *= 1.0 - alpha;
+	}
+	for (int channel = 0; channel < 3; ++channel)
+	{
+		const int actual = drawn->front().image[(24 * extent.width + 24) * 4 + channel];
+		if (std::abs(actual - accumulated[channel] * 255.0) > 1.5)
+		{
+			std::cerr << "channel " << channel << ": expected " << accumulated[channel] * 255.0 << " but got " << actual << std::endl;
+			return false;
+		}
+	}
+#endif
+	return true;
+}
+
+// Elongated, turned splats at a size that is not a multiple of the tile. The two paths differ in that:
+// - the quad ends at sqrt(8) standard deviations, while a tile goes on to an alpha of 1/255, so beyond that
+//   ellipse compute raster adds up to opacity * exp(power) <= opacity * exp(-4);
+// - the tile shader keeps the conic, the opacity and the colour in 16 bits, a relative error of up to 2^-11
+//   in each, which moves the power by at most 2^-11 of the sum of the quadratic form's magnitudes;
+// - the hardware path rounds to 8 bits after each splat and compute raster once, which for three splats is
+//   up to 2 levels.
+RHI_TEST(ComputeImageMatchesTheHardwarePath)
+{
+	const Extent2D extent{100, 60};
+	TestDevice     test(2);
+	RHI_ASSERT(test.valid);
+	for (float up : {1.0f, -1.0f})
+	{
+		const SplatFrame frame = MakeFrame(extent, up);
+		Scene            scene;
+		scene.Add(Stroke(frame, {33.3f, 27.1f}, 4.0f, 9.0f, 1.2f, 0.6f, {1.0f, 0.9f, 0.2f, 0.95f}));
+		scene.Add(Stroke(frame, {70.6f, 33.8f}, 3.5f, 8.0f, 1.5f, -1.1f, {0.2f, 0.8f, 1.0f, 0.9f}));
+		scene.Add(Stroke(frame, {48.2f, 41.4f}, 4.5f, 6.0f, 3.0f, 0.3f, {0.9f, 0.3f, 0.7f, 0.6f}));
+
+		SplatRenderer            renderer = SplatRenderer::Create(test.device, scene.Count(), Format::RGBA8Unorm).value();
+		Inputs                   inputs(test.device, scene, 0);
+		const std::array         frames{RendererFrame{frame, extent, Technique(SplatTechnique::Hardware)},
+		                                RendererFrame{frame, extent, Technique(SplatTechnique::ComputeRaster)}};
+		const std::vector<Image> images = RunFrames(test.device, renderer, inputs.Get(), frames);
+		renderer.Destroy(test.device);
+#ifndef MSPLAT_ROJO_NULL
+		uint32_t lit          = 0;
+		double   largestBound = 0.0;
+		for (uint32_t row = 0; row < extent.height; ++row)
+		{
+			for (uint32_t column = 0; column < extent.width; ++column)
+			{
+				double bound = 0.0;
+				for (uint32_t splat = 0; splat < scene.Count(); ++splat)
+				{
+					const Expected   expected = Project(scene, frame, splat, 0).value();
+					const glm::dvec2 d        = glm::dvec2(column + 0.5, row + 0.5) - expected.screen;
+					const double     form     = expected.conic.x * d.x * d.x + 2.0 * expected.conic.y * d.x * d.y + expected.conic.z * d.y * d.y;
+					const double     size     = std::abs(expected.conic.x * d.x * d.x) + 2.0 * std::abs(expected.conic.y * d.x * d.y) + std::abs(expected.conic.z * d.y * d.y);
+					const double     alpha    = expected.opacity * std::exp(-0.5 * form);
+					// 8 standard deviations squared is the rim; a pixel near it may go either way
+					bound += form > 7.9 ? std::min(alpha, expected.opacity * std::exp(-3.95)) : alpha * (0.5 * size + 2.0) / 2048.0;
+				}
+				const double levels = bound * 255.0 + 2.0;
+				largestBound        = std::max(largestBound, levels);
+				const size_t at     = (size_t(row) * extent.width + column) * 4;
+				lit += images[0][at] + images[0][at + 1] + images[0][at + 2] > 60;
+				for (int channel = 0; channel < 4; ++channel)
+				{
+					if (std::abs(int(images[0][at + channel]) - int(images[1][at + channel])) > levels)
+					{
+						std::cerr << "projection sign " << up << ", pixel (" << column << ", " << row << ") channel " << channel << ": hardware " << int(images[0][at + channel])
+						          << ", compute " << int(images[1][at + channel]) << ", bound " << levels << std::endl;
+						return false;
+					}
+				}
+			}
+		}
+		RHI_ASSERT(lit > 300);
+		RHI_ASSERT(largestBound < 16.0);
+#endif
+	}
+	return true;
+}
+
+// Without room for every instance, those that are there are whole, and nothing is written past the room.
+RHI_TEST(ComputePreprocessStaysWithinItsRoom)
+{
+	const Extent2D   extent{150, 90};
+	const SplatFrame frame = MakeFrame(extent);
+	const Scene      scene = RandomScene(frame, 200, 23);
+
+	const auto whole = RunPreprocess(scene, frame, 0, extent, scene.Count() * 64, scene.Count() * 64);
+	RHI_ASSERT(whole.has_value());
+	const uint32_t room = 100, held = 4000;
+	const auto     part = RunPreprocess(scene, frame, 0, extent, room, held);
+	RHI_ASSERT(part.has_value());
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(whole->counter > 2 * room && whole->counter < held);
+	RHI_ASSERT_EQ(whole->counter, part->counter);
+	std::set<std::pair<uint32_t, uint32_t>> all;
+	for (uint32_t i = 0; i < whole->counter; ++i)
+	{
+		all.emplace(whole->splats[i], whole->tiles[i]);
+	}
+	std::set<std::pair<uint32_t, uint32_t>> some;
+	for (uint32_t i = 0; i < held; ++i)
+	{
+		if (i < room)
+		{
+			RHI_ASSERT(all.contains({part->splats[i], part->tiles[i]}));
+			RHI_ASSERT(some.emplace(part->splats[i], part->tiles[i]).second);
+			RHI_ASSERT_EQ(i, part->pairs[i].y);
+		}
+		else
+		{
+			RHI_ASSERT(part->splats[i] == kUntouched && part->tiles[i] == kUntouched && part->pairs[i].x == kUntouched && part->pairs[i].y == kUntouched);
+		}
+	}
+#endif
+	return true;
+}
+
+// A frame that runs out draws what fits. The count of the first frame comes back for the fifth, which makes
+// room for twice as many and draws all of them.
+RHI_TEST(ComputeMakesRoomAfterRunningOut)
+{
+	const Extent2D   extent{100, 60};
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+	Scene            scene;
+	for (uint32_t i = 0; i < 8; ++i)
+	{
+		scene.Add(Round(frame, {20.0f + 8.0f * i, 20.0f + 3.0f * i}, 3.0f + 0.1f * i, 6.0f, {1.0f, 0.5f, 0.0f, 0.4f}));
+	}
+
+	const std::array views{view, view, view, view, view, view};
+	const auto       ample = Draw(scene, std::array{view});
+	const auto       drawn = Draw(scene, views, {.tilesPerSplat = 1});
+	const auto       limit = Draw(scene, views, {.tilesPerSplat = 1, .maxTileInstances = 12});
+	RHI_ASSERT(ample.has_value() && drawn.has_value() && limit.has_value());
+#ifndef MSPLAT_ROJO_NULL
+	const uint32_t wanted = ample->front().counter;
+	RHI_ASSERT(wanted > 24);
+	for (size_t f = 0; f < views.size(); ++f)
+	{
+		const Drawn &grown = (*drawn)[f];
+		RHI_ASSERT_EQ(f < 4 ? scene.Count() : 2 * wanted, grown.capacity);
+		RHI_ASSERT_EQ(wanted, grown.counter);
+		RHI_ASSERT(TileLists(grown).has_value());
+		RHI_ASSERT(f < 4 ? grown.image != ample->front().image : grown.image == ample->front().image);
+		// A limit below the need holds
+		RHI_ASSERT_EQ(f < 4 ? scene.Count() : 12u, (*limit)[f].capacity);
+		RHI_ASSERT(TileLists((*limit)[f]).has_value());
+	}
+#endif
+	return true;
+}
+
+// Frames that overlap on the GPU, with the target's size and the technique changing between them.
+RHI_TEST(ComputeRendererRunsOverlappingFramesThroughResize)
+{
+	TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	Device          &device = test.device;
+	const Extent2D   small{64, 64}, large{150, 90}, wide{96, 48};
+	const SplatFrame smallFrame = MakeFrame(small);
+	Scene            scene;
+	std::mt19937     random(31);
+	for (uint32_t i = 0; i < 300; ++i)
+	{
+		const auto uniform = [&](float low, float high) { return std::uniform_real_distribution<float>(low, high)(random); };
+		scene.Add(Round(smallFrame, {uniform(0, 64), uniform(0, 64)}, 3.0f + 0.005f * i, uniform(1, 5), {uniform(0, 1), uniform(0, 1), uniform(0, 1), 0.7f}));
+	}
+	const glm::mat4     side    = glm::translate(glm::mat4(1.0f), glm::vec3(0.4f, -0.3f, 0.0f)) * ViewMatrix();
+	const SplatSettings compute = Technique(SplatTechnique::ComputeRaster);
+	const std::array    frames{RendererFrame{smallFrame, small, compute},
+	                           RendererFrame{MakeFrame(small, 1.0f, side), small, compute},
+	                           RendererFrame{MakeFrame(large), large, compute},
+	                           RendererFrame{MakeFrame(wide), wide, Technique(SplatTechnique::Hardware)},
+	                           RendererFrame{MakeFrame(wide, 1.0f, side), wide, compute},
+	                           RendererFrame{smallFrame, small, Technique(SplatTechnique::TransmittanceCulling)},
+	                           RendererFrame{smallFrame, small, compute},
+	                           RendererFrame{smallFrame, small, compute}};
+	Inputs              inputs(device, scene, 0);
+
+	// Each on its own renderer, so that nothing is left over from another
+	std::vector<Image> alone;
+	for (const RendererFrame &frame : frames)
+	{
+		SplatRenderer renderer = SplatRenderer::Create(device, scene.Count(), Format::RGBA8Unorm).value();
+		alone.push_back(RunFrames(device, renderer, inputs.Get(), std::span(&frame, 1)).front());
+		renderer.Destroy(device);
+	}
+	SplatRenderer            renderer   = SplatRenderer::Create(device, scene.Count(), Format::RGBA8Unorm).value();
+	const std::vector<Image> overlapped = RunFrames(device, renderer, inputs.Get(), frames);
+	renderer.Destroy(device);
+#ifndef MSPLAT_ROJO_NULL
+	// A left-over frame must not pass for the next one
+	RHI_ASSERT(alone[0] != alone[1]);
+	for (size_t f = 0; f < frames.size(); ++f)
+	{
+		if (overlapped[f] != alone[f])
+		{
+			std::cerr << "frame " << f << " differs from an isolated run's by up to " << Difference(overlapped[f], alone[f]) << std::endl;
+			return false;
+		}
+	}
+#endif
+	return true;
+}
+
+// The hardware path pays nothing for compute raster, and compute raster does not run the hardware path's
+// precompute and sort.
+RHI_TEST(ComputeRendererRunsOnlyItsOwnPasses)
+{
+	TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	Device          &device = test.device;
+	const Extent2D   extent{64, 64};
+	const SplatFrame frame = MakeFrame(extent);
+	Scene            scene;
+	scene.Add(Round(frame, {20.0f, 20.0f}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f}));
+	scene.Add(Round(frame, {40.0f, 40.0f}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f}));
+	const SplatFrame away = MakeFrame(extent, 1.0f, glm::rotate(glm::mat4(1.0f), glm::radians(180.0f), glm::vec3(0.0f, 1.0f, 0.0f)) * ViewMatrix());
+
+	SplatRenderer renderer = SplatRenderer::Create(device, scene.Count(), Format::RGBA8Unorm).value();
+	Inputs        inputs(device, scene, 0);
+	RunFrames(device, renderer, inputs.Get(), std::array{RendererFrame{frame, extent, {}}});
+	RHI_ASSERT_EQ(uint32_t(0), renderer.Compute().Capacity());
+	RunFrames(device, renderer, inputs.Get(), std::array{RendererFrame{away, extent, Technique(SplatTechnique::ComputeRaster)}});
+	RHI_ASSERT_EQ(uint32_t(32), renderer.Compute().Capacity());
+
+	// The hardware path's count of visible splats is still that of its own frame
+	const Buffer back  = device.createBuffer({.size = sizeof(uint32_t), .memory = Memory::Readback, .label = "count"}).value();
+	const Fence  fence = device.createFence(0, "count").value();
+	device.beginFrame();
+	CommandList list = device.acquireCommandList(QueueType::Graphics, "count");
+	list.barrier(std::array{kComputeToCopy});
+	list.copyBuffer(renderer.VisibleCount(), 0, back, 0, sizeof(uint32_t));
+	SubmitAndWait(device, list, fence);
+#ifndef MSPLAT_ROJO_NULL
+	uint32_t count = 0;
+	std::memcpy(&count, device.cpuPointer(back), sizeof(count));
+	RHI_ASSERT_EQ(uint32_t(2), count);
+#endif
+	device.destroy(fence);
+	device.destroy(back);
+	renderer.Destroy(device);
+	return true;
+}
+
+// Textures that cannot be made are reported before the frame starts. Nothing is left half made: the next
+// size that can be made draws as before. With one view slot free, the second of the two views fails.
+RHI_TEST(ComputeRendererReportsAFailedResizeBetweenFrames)
+{
+	TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	Device          &device = test.device;
+	const Extent2D   extent{100, 60};
+	const SplatFrame frame = MakeFrame(extent);
+	Scene            scene;
+	scene.Add(Round(frame, {20.0f, 20.0f}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f}));
+	const RendererFrame drawn{frame, extent, Technique(SplatTechnique::ComputeRaster)};
+
+	for (uint32_t freeSlots : {0u, 1u})
+	{
+		SplatRenderer renderer = SplatRenderer::Create(device, scene.Count(), Format::RGBA8Unorm).value();
+		Inputs        inputs(device, scene, 0);
+		const Image   before = RunFrames(device, renderer, inputs.Get(), std::span(&drawn, 1)).front();
+
+		const IndexRange              spare = device.reserveViews(1).value();
+		const std::vector<IndexRange> taken = TakeViews(device);
+		if (freeSlots == 1)
+		{
+			GiveBackViews(device, std::span(&spare, 1));
+		}
+		const Result<void> resized = renderer.Resize(device, {64, 64}, drawn.settings);
+		RHI_ASSERT(!resized.has_value());
+		GiveBackViews(device, taken);
+		if (freeSlots == 0)
+		{
+			GiveBackViews(device, std::span(&spare, 1));
+		}
+
+		const Image after = RunFrames(device, renderer, inputs.Get(), std::span(&drawn, 1)).front();
+		RHI_ASSERT(before == after);
+		renderer.Destroy(device);
+	}
+	return true;
+}
+
+// The frame that rojo-renderer records, into a capture.
+RHI_TEST(ComputeCaptureUsesTheOptions)
+{
+	const std::filesystem::path path = std::filesystem::temp_directory_path() / std::format("msplat-rojo-compute-{}.ppm", std::random_device{}());
+
+	constexpr float          kShC0 = 0.28209479177387814f;
+	msplat::engine::SplatSoA splats;
+	splats.Resize(1, 0);
+	splats.scaleX[0] = splats.scaleY[0] = splats.scaleZ[0] = std::log(0.1f);
+	splats.rotX[0]                                         = 1.0f;        // The file's rot_0 is the quaternion's w
+	splats.opacity[0]                                      = 4.0f;
+	splats.fDc0[0] = splats.fDc1[0] = splats.fDc2[0] = 0.5f / kShC0;
+
+	TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	SplatScene    scene    = SplatScene::Create(test.device, splats).value();
+	SplatRenderer renderer = SplatRenderer::Create(test.device, scene.Count(), kColorFormat).value();
+	Options       options;
+	options.size    = {96, 64};
+	options.capture = path;
+	options.splats  = Technique(SplatTechnique::ComputeRaster);
+	RHI_ASSERT(RunCapture(test.device, renderer, scene, options, {}).has_value());
+	const uint32_t capacity = renderer.Compute().Capacity();
+	renderer.Destroy(test.device);
+	scene.Destroy(test.device);
+
+	std::ifstream     file(path, std::ios::binary);
+	const std::string image{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	file.close();        // Windows does not remove an open file
+	std::filesystem::remove(path);
+	const std::string header = "P6\n96 64\n255\n";
+	RHI_ASSERT(image.starts_with(header) && image.size() == header.size() + 96 * 64 * 3);
+	RHI_ASSERT(capacity > 0);
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(static_cast<uint8_t>(image[header.size() + (32 * 96 + 48) * 3]) > 200);
+	RHI_ASSERT_EQ(0, int(image[header.size()]));
+#endif
+	return true;
+}

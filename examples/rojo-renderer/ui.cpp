@@ -57,12 +57,14 @@ bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuf
 		ImGui::TextDisabled("WASD QE move, right drag turns, H hides");
 
 		ImGui::SeparatorText("Rendering");
-		bool culling = settings.technique == SplatTechnique::TransmittanceCulling;
-		if (ImGui::Checkbox("Transmittance culling", &culling))
-		{
-			settings.technique = culling ? SplatTechnique::TransmittanceCulling : SplatTechnique::Hardware;
-		}
-		if (culling)
+		int technique = static_cast<int>(settings.technique);
+		ImGui::RadioButton("Hardware", &technique, static_cast<int>(SplatTechnique::Hardware));
+		ImGui::SameLine();
+		ImGui::RadioButton("Transmittance", &technique, static_cast<int>(SplatTechnique::TransmittanceCulling));
+		ImGui::SameLine();
+		ImGui::RadioButton("Compute", &technique, static_cast<int>(SplatTechnique::ComputeRaster));
+		settings.technique = static_cast<SplatTechnique>(technique);
+		if (settings.technique == SplatTechnique::TransmittanceCulling)
 		{
 			ImGui::Indent();
 			int chunks = static_cast<int>(settings.transmittance.chunkCount);

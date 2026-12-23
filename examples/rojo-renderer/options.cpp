@@ -41,6 +41,23 @@ std::optional<float> ParseNumber(const std::string &text)
 	return value;
 }
 
+std::optional<SplatTechnique> ParseTechnique(std::string_view text)
+{
+	if (text == "hardware")
+	{
+		return SplatTechnique::Hardware;
+	}
+	if (text == "transmittance")
+	{
+		return SplatTechnique::TransmittanceCulling;
+	}
+	if (text == "compute")
+	{
+		return SplatTechnique::ComputeRaster;
+	}
+	return std::nullopt;
+}
+
 bool ParseCamera(std::string_view text, Options &options)
 {
 	std::array<float, 6> values{};
@@ -110,13 +127,8 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			options.noUi = true;
 			continue;
 		}
-		if (name == "--transmittance-culling")
-		{
-			options.splats.technique = SplatTechnique::TransmittanceCulling;
-			continue;
-		}
 		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture" &&
-		    name != "--chunks" && name != "--saturation-threshold")
+		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold")
 		{
 			return std::unexpected(std::format("unknown option {}", name));
 		}
@@ -143,6 +155,12 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		else if (name == "--size")
 		{
 			valid = ParseSize(value, options);
+		}
+		else if (name == "--technique")
+		{
+			const std::optional<SplatTechnique> technique = ParseTechnique(value);
+			valid                                         = technique.has_value();
+			options.splats.technique                      = technique.value_or(SplatTechnique::Hardware);
 		}
 		else if (name == "--chunks")
 		{

@@ -78,7 +78,18 @@ Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, 
 		return std::unexpected(transmittance.error());
 	}
 
+	Result<rojo::ComputeRaster> compute = rojo::ComputeRaster::Create(device, colorFormat, maxSplats);
+	if (!compute)
+	{
+		transmittance->Destroy(device);
+		raster->Destroy(device);
+		sorter->Destroy(device);
+		precompute->Destroy(device);
+		return std::unexpected(compute.error());
+	}
+
 	SplatRenderer renderer;
+	renderer.m_compute       = *compute;
 	renderer.m_transmittance = *transmittance;
 	renderer.m_precompute    = *precompute;
 	renderer.m_sorter        = *sorter;
@@ -88,6 +99,7 @@ Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, 
 
 void SplatRenderer::Destroy(Device &device)
 {
+	m_compute.Destroy(device);
 	m_transmittance.Destroy(device);
 	m_raster.Destroy(device);
 	m_sorter.Destroy(device);
@@ -100,6 +112,8 @@ Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatS
 	{
 		case SplatTechnique::TransmittanceCulling:
 			return m_transmittance.Resize(device, extent);
+		case SplatTechnique::ComputeRaster:
+			return m_compute.Resize(device, extent);
 		case SplatTechnique::Hardware:
 			break;
 	}
@@ -109,6 +123,12 @@ Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatS
 void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, const SplatSettings &settings)
 {
 	m_settings = settings;
+	if (m_settings.technique == SplatTechnique::ComputeRaster)
+	{
+		m_inputs = inputs;
+		m_frame  = frame;
+		return;
+	}
 	list.barrier(std::array{kFrameStart});
 	m_precompute.Record(device, list, inputs, frame, m_sorter.Pairs(), m_sorter.Count());
 	list.barrier(std::array{kPrecomputeToSort});
@@ -122,7 +142,11 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 
 void SplatRenderer::Rasterize(Device &device, CommandList &list)
 {
-	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
+	if (m_settings.technique == SplatTechnique::ComputeRaster)
+	{
+		m_compute.Rasterize(device, list, m_inputs, m_frame);
+	}
+	else if (m_settings.technique == SplatTechnique::TransmittanceCulling)
 	{
 		m_transmittance.Rasterize(device, list, m_sorter.SortedValues(), m_precompute.RasterSplats(), m_sorter.Count(), m_settings.transmittance.saturationThreshold);
 	}
@@ -130,6 +154,11 @@ void SplatRenderer::Rasterize(Device &device, CommandList &list)
 
 void SplatRenderer::Draw(Device &device, CommandList &list)
 {
+	if (m_settings.technique == SplatTechnique::ComputeRaster)
+	{
+		m_compute.Composite(device, list);
+		return;
+	}
 	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
 	{
 		m_transmittance.Composite(device, list);

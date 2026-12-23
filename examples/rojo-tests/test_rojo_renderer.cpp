@@ -146,15 +146,33 @@ RHI_TEST(RojoRendererOptionsReadsEveryOption)
 	return true;
 }
 
+RHI_TEST(RojoRendererOptionsReadsTheTechnique)
+{
+	using msplat::rojo::SplatTechnique;
+	for (const auto &[name, technique] : {std::pair{"hardware", SplatTechnique::Hardware}, std::pair{"transmittance", SplatTechnique::TransmittanceCulling},
+	                                      std::pair{"compute", SplatTechnique::ComputeRaster}})
+	{
+		const auto options = Parse({"--technique", name});
+		RHI_ASSERT(options.has_value() && options->splats.technique == technique);
+	}
+	for (const char *technique : {"", "Compute", "culling", "transmittance-culling"})
+	{
+		RHI_ASSERT(Refused({"--technique", technique}));
+	}
+	RHI_ASSERT(Refused({"--technique"}));
+	RHI_ASSERT(Refused({"--transmittance-culling"}));
+	return true;
+}
+
 RHI_TEST(RojoRendererOptionsReadsTransmittanceCulling)
 {
-	const auto options = Parse({"--transmittance-culling", "--chunks", "7", "--saturation-threshold", "0.25"});
+	const auto options = Parse({"--technique", "transmittance", "--chunks", "7", "--saturation-threshold", "0.25"});
 	RHI_ASSERT(options.has_value());
 	RHI_ASSERT(options->splats.technique == msplat::rojo::SplatTechnique::TransmittanceCulling);
 	RHI_ASSERT_EQ(uint32_t(7), options->splats.transmittance.chunkCount);
 	RHI_ASSERT(options->splats.transmittance.saturationThreshold == 0.25f);
 
-	// The settings alone are what the panel starts with when the box is ticked
+	// The settings alone are what the panel starts with when culling is chosen
 	const auto settings = Parse({"--chunks", "1", "--saturation-threshold", "1.001"});
 	RHI_ASSERT(settings.has_value() && settings->splats.technique == msplat::rojo::SplatTechnique::Hardware);
 	RHI_ASSERT_EQ(uint32_t(1), settings->splats.transmittance.chunkCount);

@@ -23,8 +23,10 @@ inline constexpr std::string_view kUsage =
     "  --capture <file.ppm>        open no window; write the last frame to the file\n"
     "  --ui                        with --capture, draw the panel into the image\n"
     "  --no-ui                     start with the panel hidden; H shows it\n"
-    "  --transmittance-culling     draw nearest first in chunks, skipping saturated pixels\n"
-    "  --chunks N                  chunks of --transmittance-culling, 1 to 8 (default 4)\n"
+    "  --technique NAME            hardware: blended quads, farthest first (default)\n"
+    "                              transmittance: nearest first in chunks, skipping saturated pixels\n"
+    "                              compute: tile by tile in compute shaders\n"
+    "  --chunks N                  chunks of --technique transmittance, 1 to 8 (default 4)\n"
     "  --saturation-threshold X    transmittance below which a pixel is saturated, 0.001 to 1.001 (default 0.01)\n"
     "  --help                      print this and exit\n";
 

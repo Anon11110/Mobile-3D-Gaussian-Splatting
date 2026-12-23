@@ -2,6 +2,7 @@
 
 add_executable(rojo-tests
     ${CMAKE_SOURCE_DIR}/rhi/tests/main.cpp
+    test_compute_raster.cpp
     test_device.cpp
     test_imgui.cpp
     test_radix_sorter.cpp
