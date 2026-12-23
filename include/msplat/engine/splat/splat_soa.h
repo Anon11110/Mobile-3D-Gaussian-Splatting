@@ -61,11 +61,11 @@ struct SplatSoA
 		{
 			shDegree = 3;
 		}
-		else if (coeffsPerSplat == 15)
+		else if (coeffsPerSplat == 24)
 		{
 			shDegree = 2;
 		}
-		else if (coeffsPerSplat == 3)
+		else if (coeffsPerSplat == 9)
 		{
 			shDegree = 1;
 		}

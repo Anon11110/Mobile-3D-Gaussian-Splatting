@@ -3,9 +3,122 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <msplat/core/log.h>
 #include <msplat/core/timer.h>
 #include <msplat/engine/splat/splat_loader.h>
+#include <string>
+#include <vector>
+
+namespace
+{
+constexpr uint32_t SH_TEST_SPLATS = 3;
+
+// Distinct for every splat and f_rest property
+float ShRestValue(uint32_t splat, uint32_t property)
+{
+	return static_cast<float>(splat * 100 + property + 1);
+}
+
+// Removes the file when leaving the scope, also when loading throws
+struct TempFile
+{
+	std::filesystem::path path;
+
+	~TempFile()
+	{
+		std::error_code error;
+		std::filesystem::remove(path, error);
+	}
+};
+
+// Writes a binary PLY with restCount f_rest properties; all other properties are zero
+bool WriteShTestPly(const std::filesystem::path &path, uint32_t restCount)
+{
+	std::vector<std::string> properties = {"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"};
+	const size_t             restBegin  = properties.size();
+
+	for (uint32_t i = 0; i < restCount; ++i)
+	{
+		properties.push_back("f_rest_" + std::to_string(i));
+	}
+	for (const char *name : {"opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"})
+	{
+		properties.push_back(name);
+	}
+
+	std::ofstream file(path, std::ios::binary);
+	file << "ply\nformat binary_little_endian 1.0\nelement vertex " << SH_TEST_SPLATS << "\n";
+	for (const auto &name : properties)
+	{
+		file << "property float " << name << "\n";
+	}
+	file << "end_header\n";
+
+	for (uint32_t splat = 0; splat < SH_TEST_SPLATS; ++splat)
+	{
+		std::vector<float> record(properties.size(), 0.0f);
+		for (uint32_t i = 0; i < restCount; ++i)
+		{
+			record[restBegin + i] = ShRestValue(splat, i);
+		}
+		file.write(reinterpret_cast<const char *>(record.data()), record.size() * sizeof(float));
+	}
+
+	return file.good();
+}
+
+// Loads a synthetic PLY with fileCount f_rest properties and checks every value of the expected degree
+bool CheckShLoad(uint32_t fileCount, uint32_t degree)
+{
+	// Total over the three channels
+	const uint32_t restCount = ((degree + 1) * (degree + 1) - 1) * 3;
+	const auto     stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto     plyPath   = std::filesystem::temp_directory_path() /
+	                     ("msplat_sh_rest_" + std::to_string(fileCount) + "_" + std::to_string(stamp) + ".ply");
+	const TempFile tempFile{plyPath};
+
+	if (!WriteShTestPly(plyPath, fileCount))
+	{
+		LOG_WARNING("Failed to write {}", plyPath.string());
+		return false;
+	}
+
+	msplat::engine::SplatLoader loader;
+	auto                        splatData = loader.Load(plyPath).get();
+
+	if (!splatData || splatData->numSplats != SH_TEST_SPLATS)
+	{
+		LOG_WARNING("Splat count mismatch: expected {}", SH_TEST_SPLATS);
+		return false;
+	}
+
+	if (splatData->shDegree != degree || splatData->shCoeffsPerSplat != restCount ||
+	    splatData->fRest.size() != SH_TEST_SPLATS * restCount)
+	{
+		LOG_WARNING("SH layout mismatch: degree {} with {} coefficients ({} values), expected degree {} with {}",
+		            splatData->shDegree, splatData->shCoeffsPerSplat, splatData->fRest.size(), degree, restCount);
+		return false;
+	}
+
+	for (uint32_t splat = 0; splat < SH_TEST_SPLATS; ++splat)
+	{
+		for (uint32_t i = 0; i < restCount; ++i)
+		{
+			// The file may hold more coefficients per channel than are loaded
+			const uint32_t property = i / (restCount / 3) * (fileCount / 3) + i % (restCount / 3);
+			const float    actual   = splatData->fRest[splat * restCount + i];
+			if (actual != ShRestValue(splat, property))
+			{
+				LOG_WARNING("SH mismatch at splat {} slot {}: {}, expected f_rest_{}={}", splat, i, actual, property, ShRestValue(splat, property));
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+}        // namespace
 
 TEST(splat_loader_basic)
 {
@@ -102,4 +215,30 @@ TEST(splat_loader_error_handling)
 	{
 		return true;
 	}
+}
+
+TEST(splat_loader_sh_degree_0)
+{
+	return CheckShLoad(0, 0);
+}
+
+TEST(splat_loader_sh_degree_1)
+{
+	return CheckShLoad(9, 1);
+}
+
+TEST(splat_loader_sh_degree_2)
+{
+	return CheckShLoad(24, 2);
+}
+
+TEST(splat_loader_sh_degree_3)
+{
+	return CheckShLoad(45, 3);
+}
+
+// Degree 4 has 24 coefficients per channel, of which the first 15 are loaded
+TEST(splat_loader_sh_72_values)
+{
+	return CheckShLoad(72, 3);
 }
