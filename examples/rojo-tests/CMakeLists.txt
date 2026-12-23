@@ -3,6 +3,7 @@
 add_executable(rojo-tests
     ${CMAKE_SOURCE_DIR}/rhi/tests/main.cpp
     test_device.cpp
+    test_imgui.cpp
     test_radix_sorter.cpp
     test_splat_pipeline.cpp
     test_splat_precompute.cpp
@@ -13,7 +14,7 @@ add_executable(rojo-tests
 )
 
 target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/rhi/tests)
-target_link_libraries(rojo-tests PRIVATE msplat-rojo core)
+target_link_libraries(rojo-tests PRIVATE msplat-rojo msplat-rojo-imgui-adapter core)
 msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares.slang)
 
 if(ROJORHI_BACKEND STREQUAL "null")
