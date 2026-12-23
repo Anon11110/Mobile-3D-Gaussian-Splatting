@@ -36,7 +36,7 @@ struct PrecomputeRoot
     float maxSplatRadius;
     float inverseFocalAdj;
     uint enableSplatFilter;
-    uint pad;
+    uint keepSplatOrder;         // Precompute only: no compaction and no sort pairs
 };
 
 // SH constants for degrees 1 to 3

@@ -120,6 +120,47 @@ RHI_TEST(RojoRendererOptionsDefaults)
 	RHI_ASSERT(options->splats.technique == msplat::rojo::SplatTechnique::Hardware);
 	RHI_ASSERT_EQ(uint32_t(4), options->splats.transmittance.chunkCount);
 	RHI_ASSERT(options->splats.transmittance.saturationThreshold == 0.01f);
+	RHI_ASSERT(options->splats.sort == msplat::rojo::SortDevice::Gpu);
+	RHI_ASSERT(options->splats.sortMethod == msplat::rojo::RadixSorter::SortMethod::Prescan);
+	RHI_ASSERT(options->splats.sortVariant == msplat::rojo::RadixSorter::ShaderVariant::Portable);
+	RHI_ASSERT(!options->splats.waitForSort);
+	return true;
+}
+
+RHI_TEST(RojoRendererOptionsReadsTheSort)
+{
+	using msplat::rojo::RadixSorter;
+	using msplat::rojo::SortDevice;
+	const auto cpu = Parse({"--sort", "cpu", "--sort-method", "integrated", "--sort-variant", "subgroup"});
+	RHI_ASSERT(cpu.has_value());
+	RHI_ASSERT(cpu->splats.sort == SortDevice::Cpu);
+	RHI_ASSERT(cpu->splats.sortMethod == RadixSorter::SortMethod::IntegratedScan);
+	RHI_ASSERT(cpu->splats.sortVariant == RadixSorter::ShaderVariant::SubgroupOptimized);
+
+	// The later of two wins
+	const auto gpu = Parse({"--sort", "cpu", "--sort", "gpu", "--sort-method", "integrated", "--sort-method", "prescan", "--sort-variant", "subgroup", "--sort-variant", "portable"});
+	RHI_ASSERT(gpu.has_value());
+	RHI_ASSERT(gpu->splats.sort == SortDevice::Gpu);
+	RHI_ASSERT(gpu->splats.sortMethod == RadixSorter::SortMethod::Prescan);
+	RHI_ASSERT(gpu->splats.sortVariant == RadixSorter::ShaderVariant::Portable);
+
+	for (const char *sort : {"", "CPU", "both", "gpu "})
+	{
+		RHI_ASSERT(Refused({"--sort", sort}));
+	}
+	for (const char *method : {"", "Prescan", "scan", "integrated-scan"})
+	{
+		RHI_ASSERT(Refused({"--sort-method", method}));
+	}
+	for (const char *variant : {"", "Portable", "waves", "subgroupoptimized"})
+	{
+		RHI_ASSERT(Refused({"--sort-variant", variant}));
+	}
+	for (const char *name : {"--sort", "--sort-method", "--sort-variant"})
+	{
+		RHI_ASSERT(Refused({name}));
+		RHI_ASSERT(kUsage.find(name) != std::string_view::npos);
+	}
 	return true;
 }
 
@@ -488,6 +529,67 @@ RHI_TEST(RojoRendererCaptureWritesTheImage)
 	RHI_ASSERT(brightest > 128);
 	RHI_ASSERT(std::abs(column - 62) <= 1);
 	RHI_ASSERT(std::abs(row - 37) <= 1);
+#endif
+	return true;
+}
+
+// Every frame of a capture waits for the order of its own camera, so that the image does not depend on how far
+// the sort thread got.
+RHI_TEST(RojoRendererCaptureWaitsForTheCpuSort)
+{
+	const PpmDirectory directory;
+	Options            options;
+	options.size   = {96, 64};
+	options.frames = 40;
+	options.orbit  = true;
+
+	// Enough splats that a sort takes longer than a frame
+	constexpr uint32_t       kCount = 200000;
+	msplat::engine::SplatSoA splats;
+	splats.Resize(kCount, 0);
+	std::mt19937                          random(3);
+	std::uniform_real_distribution<float> coordinate(-1.0f, 1.0f);
+	for (uint32_t i = 0; i < kCount; ++i)
+	{
+		splats.posX[i]   = coordinate(random);
+		splats.posY[i]   = coordinate(random);
+		splats.posZ[i]   = coordinate(random);
+		splats.scaleX[i] = splats.scaleY[i] = splats.scaleZ[i] = std::log(0.02f);
+		splats.rotX[i]                                         = 1.0f;
+		splats.fDc0[i]                                         = coordinate(random);
+		splats.fDc1[i]                                         = coordinate(random);
+		splats.fDc2[i]                                         = coordinate(random);
+	}
+
+	msplat::rojo::test::TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	auto scene    = msplat::rojo::SplatScene::Create(test.device, splats);
+	auto renderer = msplat::rojo::SplatRenderer::Create(test.device, kCount, kColorFormat);
+	RHI_ASSERT(scene.has_value() && renderer.has_value());
+
+	options.capture = directory.path / "gpu.ppm";
+	RHI_ASSERT(RunCapture(test.device, *renderer, *scene, options, {}).has_value());
+	options.splats.sort = msplat::rojo::SortDevice::Cpu;
+	options.capture     = directory.path / "cpu.ppm";
+	RHI_ASSERT(RunCapture(test.device, *renderer, *scene, options, {}).has_value());
+	renderer->Destroy(test.device);
+	scene->Destroy(test.device);
+
+#ifndef MSPLAT_ROJO_NULL
+	// Splats of nearly equal depth may be drawn the other way round
+	const std::string expected = ReadFile(directory.path / "gpu.ppm");
+	const std::string actual   = ReadFile(directory.path / "cpu.ppm");
+	RHI_ASSERT_EQ(expected.size(), actual.size());
+	size_t differing = 0;
+	for (size_t i = 0; i < expected.size(); ++i)
+	{
+		differing += std::abs(int(uint8_t(expected[i])) - int(uint8_t(actual[i]))) > 2;
+	}
+	if (differing > 20)
+	{
+		std::cerr << differing << " bytes differ" << std::endl;
+		return false;
+	}
 #endif
 	return true;
 }

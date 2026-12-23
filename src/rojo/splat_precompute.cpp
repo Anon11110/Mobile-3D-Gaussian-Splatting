@@ -44,7 +44,7 @@ struct alignas(16) PrecomputeRoot
 	float    maxSplatRadius;
 	float    inverseFocalAdj;
 	uint32_t enableSplatFilter;
-	uint32_t pad = 0;
+	uint32_t keepSplatOrder = 0;
 };
 static_assert(sizeof(PrecomputeRoot) == 288);
 static_assert(offsetof(PrecomputeRoot, splatCount) == 72);
@@ -54,6 +54,7 @@ static_assert(offsetof(PrecomputeRoot, cameraPos) == 208);
 static_assert(offsetof(PrecomputeRoot, viewport) == 240);
 static_assert(offsetof(PrecomputeRoot, splatScale) == 264);
 static_assert(offsetof(PrecomputeRoot, enableSplatFilter) == 280);
+static_assert(offsetof(PrecomputeRoot, keepSplatOrder) == 284);
 
 // Matches DrawArgsRoot in shaders/slang/SplatPrecompute.slang.
 struct alignas(16) DrawArgsRoot
@@ -162,7 +163,7 @@ void SplatPrecompute::Destroy(Device &device)
 	destroy(m_drawArgs);
 }
 
-void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, Buffer pairs, Buffer count)
+void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, Buffer pairs, Buffer count, bool keepOrder)
 {
 	assert(inputs.count <= m_maxSplats);
 	assert(inputs.count <= MaxSplats(device, inputs.shDegree));
@@ -182,6 +183,7 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 	root.pairs          = device.address(pairs);
 	root.count          = device.address(count);
 	root.splatCount     = inputs.count;
+	root.keepSplatOrder = keepOrder ? 1 : 0;
 
 	// At least one group, so `count` is last written by a compute shader even without splats
 	list.setPipeline(m_precompute[std::min(inputs.shDegree, 3u)]);
@@ -190,9 +192,10 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 	// accesses lets it check the barriers here and around the pass.
 	const std::array precomputeAccesses{
 	    ResourceAccess{.buffer = count, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
-	    ResourceAccess{.buffer = pairs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
-	    ResourceAccess{.buffer = m_rasterSplats, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
-	list.declareAccess(precomputeAccesses);
+	    ResourceAccess{.buffer = m_rasterSplats, .stage = Stage::ComputeShader, .access = Access::ShaderWrite},
+	    ResourceAccess{.buffer = pairs, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}};
+	// In splat order nothing writes the pairs
+	list.declareAccess(std::span(precomputeAccesses).first(keepOrder ? 2 : 3));
 	list.dispatch((std::max(inputs.count, 1u) - 1) / kGroupSize + 1, 1, 1);
 
 	const std::array afterCount{GlobalBarrier{.srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead}};

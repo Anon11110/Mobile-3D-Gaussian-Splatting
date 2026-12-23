@@ -30,6 +30,8 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 	const uint32_t    frames = options.frames > 0 ? options.frames : 1;
 	std::optional<Ui> ui;
 	SplatSettings     settings = options.splats;
+	// The image must not depend on how far the sort thread got
+	settings.waitForSort = true;
 	if (options.ui)
 	{
 		ui.emplace(device, nullptr, info, true);
@@ -47,7 +49,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 		{
 			ui->NewFrame(camera, extent, !options.orbit, settings);
 		}
-		resized = renderer.Resize(device, extent, settings);
+		resized = renderer.Resize(device, extent, settings, &scene.Positions());
 		if (!resized)
 		{
 			break;

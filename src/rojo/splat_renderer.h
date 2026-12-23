@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute_raster.h"
+#include "cpu_sort.h"
 #include "radix_sorter.h"
 #include "splat_precompute.h"
 #include "splat_raster.h"
@@ -25,10 +26,23 @@ enum class SplatTechnique
 	ComputeRaster,               // Tile by tile in compute shaders, nearest first
 };
 
+// Where the splats of Hardware and TransmittanceCulling are sorted. ComputeRaster sorts by itself.
+enum class SortDevice
+{
+	Gpu,        // Radix sort in compute shaders, over the visible splats
+	Cpu         // On a worker thread, over all splats
+};
+
 struct SplatSettings
 {
-	SplatTechnique        technique = SplatTechnique::Hardware;
-	TransmittanceSettings transmittance;        // Read by TransmittanceCulling
+	SplatTechnique             technique = SplatTechnique::Hardware;
+	TransmittanceSettings      transmittance;        // Read by TransmittanceCulling
+	SortDevice                 sort        = SortDevice::Gpu;
+	RadixSorter::SortMethod    sortMethod  = RadixSorter::SortMethod::Prescan;            // Of the GPU sort
+	RadixSorter::ShaderVariant sortVariant = RadixSorter::ShaderVariant::Portable;        // Of the GPU sort
+	// The CPU sort is asynchronous, and a frame may draw the order of an earlier camera. With this, every frame
+	// waits for the order of its own.
+	bool waitForSort = false;
 };
 
 // Records the splats of a frame: precompute, sort and draw, with the barriers between them. ComputeRaster has
@@ -39,14 +53,19 @@ class SplatRenderer
 	static rojoRHI::Result<SplatRenderer> Create(rojoRHI::Device &device, uint32_t maxSplats, rojoRHI::Format colorFormat);
 	void                                  Destroy(rojoRHI::Device &device);
 
-	// Makes what the technique of `settings` draws with for a target of `extent` pixels, neither side 0. Nothing
-	// for Hardware. Call once before each device frame, with no frame open, and then give Prepare the same
-	// settings. This is the step that can fail: textures, views or buffers could not be created. Nothing is left
-	// half made then, a later call may succeed, and Rasterize and Draw must wait for one that does.
-	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent, const SplatSettings &settings = {});
+	// Makes what the technique and the sort of `settings` need for a target of `extent` pixels, neither side 0.
+	// Call once before each device frame, with no frame open, and then give Prepare the same settings. This is
+	// the step that can fail: textures, views, buffers or pipelines could not be created. Nothing is left half
+	// made then, a later call may succeed, and Prepare, Rasterize and Draw must wait for one that does. A GPU
+	// sorter that could not be replaced stays as it was.
+	// The CPU sort needs `positions`, those of the splats Prepare will be given, in their order. They are kept
+	// from the first call that chooses the CPU, and stay alive and unchanged until Destroy.
+	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent, const SplatSettings &settings = {},
+	                             const SplatPositions *positions = nullptr);
 
 	// Culls, projects and sorts. `settings` holds for this frame's Rasterize and Draw too. For ComputeRaster it
 	// only keeps the arguments, and Rasterize records everything.
+	// With the CPU sort, the sort is only asked for and its order copied, at most once per device frame.
 	// Call on a graphics list, outside a render pass. inputs.count is at most
 	// maxSplats and SplatPrecompute::MaxSplats(device, inputs.shDegree). The caller makes the inputs visible
 	// to compute shader reads. The call orders itself after earlier frames on the queue, including their draws
@@ -70,16 +89,18 @@ class SplatRenderer
 		return m_compute;
 	}
 
-	// What Prepare wrote for Hardware and TransmittanceCulling, for reading back: the number of visible splats,
-	// their RasterSplat indices farthest first, and the RasterSplat records. All are last written by compute
-	// shaders, and the caller adds the barrier to its own reads.
+	// What Prepare wrote for Hardware and TransmittanceCulling, for reading back: the number of splats to draw,
+	// their RasterSplat indices farthest first, and the RasterSplat records. With the GPU sort these are the
+	// visible splats. With the CPU sort they are all splats, record i is that of splat i, and a culled splat's
+	// record draws nothing. All are last written by compute shaders, except the CPU sort's indices, which are
+	// already visible to copy reads; the caller adds the barrier to its own reads.
 	rojoRHI::Buffer VisibleCount() const
 	{
 		return m_sorter.Count();
 	}
 	rojoRHI::Buffer SortedValues() const
 	{
-		return m_sorter.SortedValues();
+		return m_settings.sort == SortDevice::Cpu ? m_cpu.Order() : m_sorter.SortedValues();
 	}
 	rojoRHI::Buffer RasterSplats() const
 	{
@@ -87,14 +108,18 @@ class SplatRenderer
 	}
 
   private:
-	SplatPrecompute     m_precompute;
-	RadixSorter         m_sorter;
-	SplatRaster         m_raster;
-	TransmittanceRaster m_transmittance;
-	rojo::ComputeRaster m_compute;
-	SplatSettings       m_settings;        // Of the last Prepare
-	SplatInputs         m_inputs{};        // Of the last Prepare for ComputeRaster
-	SplatFrame          m_frame{};
+	SplatPrecompute            m_precompute;
+	RadixSorter                m_sorter;
+	CpuSort                    m_cpu;        // Not made before the CPU sort is first chosen
+	SplatRaster                m_raster;
+	TransmittanceRaster        m_transmittance;
+	rojo::ComputeRaster        m_compute;
+	uint32_t                   m_maxSplats   = 0;
+	RadixSorter::SortMethod    m_sortMethod  = RadixSorter::SortMethod::Prescan;            // Of m_sorter
+	RadixSorter::ShaderVariant m_sortVariant = RadixSorter::ShaderVariant::Portable;        // Of m_sorter
+	SplatSettings              m_settings;                                                  // Of the last Prepare
+	SplatInputs                m_inputs{};                                                  // Of the last Prepare for ComputeRaster
+	SplatFrame                 m_frame{};
 };
 
 }        // namespace msplat::rojo

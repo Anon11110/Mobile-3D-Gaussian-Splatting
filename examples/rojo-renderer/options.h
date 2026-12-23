@@ -28,6 +28,11 @@ inline constexpr std::string_view kUsage =
     "                              compute: tile by tile in compute shaders\n"
     "  --chunks N                  chunks of --technique transmittance, 1 to 8 (default 4)\n"
     "  --saturation-threshold X    transmittance below which a pixel is saturated, 0.001 to 1.001 (default 0.01)\n"
+    "  --sort NAME                 where the splats of hardware and transmittance are sorted\n"
+    "                              gpu: radix sort in compute shaders (default)\n"
+    "                              cpu: on a worker thread; a window may draw an order a few frames old\n"
+    "  --sort-method NAME          of --sort gpu: prescan (default) or integrated, for the scan\n"
+    "  --sort-variant NAME         shaders of --sort gpu: portable (default) or subgroup\n"
     "  --help                      print this and exit\n";
 
 struct Options

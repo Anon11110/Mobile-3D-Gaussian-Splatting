@@ -18,6 +18,32 @@ namespace
 // The shortest display side the panel is built for
 constexpr float kMinDisplay = 64.0f;
 
+void BuildSortChoice(SplatSettings &settings)
+{
+	ImGui::TextUnformatted("Sort backend:");
+	ImGui::SameLine();
+	int sort = static_cast<int>(settings.sort);
+	ImGui::RadioButton("GPU", &sort, static_cast<int>(SortDevice::Gpu));
+	ImGui::SameLine();
+	ImGui::RadioButton("CPU", &sort, static_cast<int>(SortDevice::Cpu));
+	settings.sort = static_cast<SortDevice>(sort);
+	if (settings.sort != SortDevice::Gpu)
+	{
+		return;
+	}
+
+	int method = static_cast<int>(settings.sortMethod);
+	ImGui::RadioButton("Prescan Radix Sort", &method, static_cast<int>(RadixSorter::SortMethod::Prescan));
+	ImGui::RadioButton("Integrated Scan Radix Sort", &method, static_cast<int>(RadixSorter::SortMethod::IntegratedScan));
+	settings.sortMethod = static_cast<RadixSorter::SortMethod>(method);
+
+	int variant = static_cast<int>(settings.sortVariant);
+	ImGui::RadioButton("Portable", &variant, static_cast<int>(RadixSorter::ShaderVariant::Portable));
+	ImGui::SameLine();
+	ImGui::RadioButton("SubgroupOptimized", &variant, static_cast<int>(RadixSorter::ShaderVariant::SubgroupOptimized));
+	settings.sortVariant = static_cast<RadixSorter::ShaderVariant>(variant);
+}
+
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
 bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuffer, bool measured, bool canResetCamera, SplatSettings &settings,
                 bool &visible)
@@ -25,7 +51,7 @@ bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuf
 	bool reset = false;
 	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
 	// A size on both axes, so that ImGui draws the window in its first frame
-	ImGui::SetNextWindowSize(ImVec2(400, 380), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(400, 480), ImGuiCond_FirstUseEver);
 	if (ImGui::Begin("3DGS Renderer Controls", &visible))
 	{
 		ImGui::SeparatorText("Performance");
@@ -77,6 +103,11 @@ bool BuildPanel(const UiInfo &info, const app::Camera &camera, Extent2D framebuf
 			ImGui::SliderFloat("Saturation threshold", &settings.transmittance.saturationThreshold, kMinSaturationThreshold, kMaxSaturationThreshold, "%.3f",
 			                   ImGuiSliderFlags_AlwaysClamp);
 			ImGui::Unindent();
+		}
+		// The compute rasterizer sorts by itself
+		if (settings.technique != SplatTechnique::ComputeRaster)
+		{
+			BuildSortChoice(settings);
 		}
 	}
 	ImGui::End();

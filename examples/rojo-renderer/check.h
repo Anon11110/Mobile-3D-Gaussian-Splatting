@@ -15,7 +15,7 @@ T Check(rojoRHI::Result<T> result, const char *what)
 	{
 		throw std::runtime_error(std::string(what) + " failed: " + result.error().message);
 	}
-	return *result;
+	return *std::move(result);
 }
 
 }        // namespace msplat::rojo::renderer

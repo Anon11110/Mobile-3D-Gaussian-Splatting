@@ -1,4 +1,5 @@
 #include "splat_scene.h"
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <format>
@@ -164,6 +165,13 @@ Result<SplatScene> SplatScene::Create(Device &device, const engine::SplatSoA &sp
 	const PackedSplats packed = PackSplats(splats, model);
 
 	SplatScene scene;
+	scene.m_positions.reserve(splats.numSplats);
+	for (uint32_t i = 0; i < splats.numSplats; ++i)
+	{
+		const math::vec3 world(model * math::vec4(splats.posX[i], splats.posY[i], splats.posZ[i], 1.0f));
+		const bool       finite = std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z);
+		scene.m_positions.push_back(finite ? world : math::vec3(0.0f));
+	}
 	scene.m_inputs.count    = splats.numSplats;
 	scene.m_inputs.shDegree = splats.shDegree;
 

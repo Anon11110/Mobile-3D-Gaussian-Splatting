@@ -7,6 +7,8 @@
 
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
+using msplat::rojo::RadixSorter;
+using msplat::rojo::SortDevice;
 using msplat::rojo::SplatSettings;
 using msplat::rojo::SplatTechnique;
 using msplat::rojo::renderer::Ui;
@@ -15,8 +17,20 @@ namespace
 {
 
 constexpr uint32_t kWidth    = 640;
-constexpr uint32_t kHeight   = 384;
+constexpr uint32_t kHeight   = 500;
 constexpr uint32_t kRowPitch = kWidth * 4;        // 2560 bytes, a multiple of the copy pitch alignment
+
+// Where the sort's radio buttons are with the hardware technique
+constexpr float kRow         = 23.0f;
+constexpr float kBackendY    = 337.0f;
+constexpr float kPrescanY    = kBackendY + kRow;
+constexpr float kIntegratedY = kPrescanY + kRow;
+constexpr float kVariantY    = kIntegratedY + kRow;
+constexpr float kGpuX        = 126.0f;
+constexpr float kCpuX        = 176.0f;
+constexpr float kPrescanX    = 27.0f;
+constexpr float kPortableX   = 27.0f;
+constexpr float kSubgroupX   = 110.0f;
 
 // A target that is cleared to one colour, then drawn over by the panel.
 struct PanelTarget
@@ -241,5 +255,56 @@ RHI_TEST(RojoRendererUiChoosesTheTechnique)
 
 	Click(panel, ui, 27.0f, 314.0f);        // "Hardware"
 	RHI_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
+	return true;
+}
+
+// The sort's radio buttons, below the technique and its sliders. The GPU sort's method and shaders are offered
+// with the GPU sort only, and none of it with the compute rasterizer. Every click starts from a setting that
+// it would change.
+RHI_TEST(RojoRendererUiChoosesTheSort)
+{
+	using Method  = RadixSorter::SortMethod;
+	using Variant = RadixSorter::ShaderVariant;
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui ui(test.device, nullptr, {}, true);
+
+	Click(panel, ui, kCpuX, kBackendY);
+	RHI_ASSERT(panel.settings.sort == SortDevice::Cpu);
+	// No method or shaders to choose now
+	panel.settings.sortMethod = Method::IntegratedScan;
+	Click(panel, ui, kPrescanX, kPrescanY);
+	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	Click(panel, ui, kSubgroupX, kVariantY);
+	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+
+	Click(panel, ui, kGpuX, kBackendY);
+	RHI_ASSERT(panel.settings.sort == SortDevice::Gpu);
+	Click(panel, ui, kPrescanX, kPrescanY);
+	RHI_ASSERT(panel.settings.sortMethod == Method::Prescan);
+	Click(panel, ui, kPrescanX, kIntegratedY);
+	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	Click(panel, ui, kSubgroupX, kVariantY);
+	RHI_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
+	Click(panel, ui, kPortableX, kVariantY);
+	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+
+	// Below the sliders of the culling technique, two rows further down
+	panel.settings.technique = SplatTechnique::TransmittanceCulling;
+	Click(panel, ui, kCpuX, kBackendY + 2 * kRow);
+	RHI_ASSERT(panel.settings.sort == SortDevice::Cpu);
+
+	panel.settings.technique = SplatTechnique::ComputeRaster;
+	panel.settings.sort      = SortDevice::Gpu;
+	Click(panel, ui, kCpuX, kBackendY);
+	RHI_ASSERT(panel.settings.sort == SortDevice::Gpu);
+	panel.settings.sortMethod = Method::IntegratedScan;
+	Click(panel, ui, kPrescanX, kPrescanY);
+	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	Click(panel, ui, kSubgroupX, kVariantY);
+	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
 	return true;
 }

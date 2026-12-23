@@ -361,6 +361,7 @@ struct Schedule
 	uint32_t drawn           = UINT32_MAX;        // Splats passed to Record, from the front of the scene
 	uint32_t frames          = 1;
 	uint32_t recordsPerFrame = 1;
+	bool     keepOrder       = false;
 };
 
 // Records a pass sized for the whole scene as scheduled, and returns what each recording left behind.
@@ -426,7 +427,7 @@ std::vector<Output> RunOnGpu(Device &device, const Scene &scene, const SplatFram
 				const std::array beforePass{GlobalBarrier{.srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::Copy | Stage::ComputeShader, .dstAccess = Access::CopyWrite | Access::ShaderRead | Access::ShaderWrite}};
 				list.barrier(beforePass);
 
-				pass.Record(device, list, inputs, frame, pairs, count);
+				pass.Record(device, list, inputs, frame, pairs, count, schedule.keepOrder);
 
 				const std::array afterPass{kComputeToCopy};
 				list.barrier(afterPass);
@@ -894,6 +895,75 @@ RHI_TEST(SplatPrecomputeKeepsEverySplatAcrossGroupsAndFrames)
 			}
 		}
 #endif
+	}
+	return true;
+}
+
+// The record of a culled splat without compaction: behind the far plane, with no area and no alpha.
+constexpr RasterSplat kCulled{.centerClip = {0.0f, 0.0f, 2.0f, 1.0f}};
+
+// Without compaction record i is that of splat i, the same bytes as compaction writes somewhere. Half the
+// splats are culled, among them whole workgroups' worth.
+RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
+{
+	const SplatFrame frame = MakeFrame();
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	for (uint32_t drawn : {0u, 1u, 255u, 257u, 1000u})
+	{
+		Scene       scene;
+		SplatSource source(9);
+		for (float depth : source.Depths(drawn + 300))
+		{
+			Splat          splat = source.Visible(depth);
+			const uint32_t index = scene.Count();
+			if ((index >= 256 && index < 512) || (index + 1 != drawn && source.Uniform(0, 1) < 0.4f))
+			{
+				splat.viewPosition.z = depth;        // Behind the camera
+			}
+			scene.Add(splat);
+		}
+
+		for (uint32_t degree = 0; degree <= 3; ++degree)
+		{
+			const Output compacted = RunOnGpu(test.device, scene, frame, degree, {.drawn = drawn}).front();
+			// Twice a frame over several frames, over what the recording before left
+			const std::vector<Output> kept = RunOnGpu(test.device, scene, frame, degree, {.drawn = drawn, .frames = 2, .recordsPerFrame = 2, .keepOrder = true});
+#ifndef MSPLAT_ROJO_NULL
+			for (const Output &output : kept)
+			{
+				RHI_ASSERT_EQ(drawn, output.count);
+				RHI_ASSERT_EQ(drawn, output.drawArgs[2]);        // Instances
+				uint32_t visible = 0;
+				for (uint32_t i = 0; i < drawn; ++i)
+				{
+					const RasterSplat &record = output.splats[i];
+					const auto         is     = [&](const RasterSplat &other) { return std::memcmp(&record, &other, sizeof(RasterSplat)) == 0; };
+					if (Project(scene, frame, i, degree))
+					{
+						++visible;
+						const auto last = compacted.splats.begin() + compacted.count;
+						RHI_ASSERT(std::find_if(compacted.splats.begin(), last, is) != last);
+					}
+					else if (!is(kCulled))
+					{
+						std::cerr << drawn << " splats, degree " << degree << ": the culled splat " << i << " is drawn" << std::endl;
+						return false;
+					}
+				}
+				RHI_ASSERT_EQ(compacted.count, visible);
+				for (size_t i = drawn; i < output.splats.size(); ++i)
+				{
+					RHI_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
+				}
+				for (const glm::uvec2 &pair : output.pairs)
+				{
+					RHI_ASSERT_EQ(kUntouched, pair.x);
+				}
+			}
+#endif
+		}
 	}
 	return true;
 }

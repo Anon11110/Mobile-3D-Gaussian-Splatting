@@ -182,7 +182,7 @@ Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &rend
 			camera = MakeCamera(options);
 			SetAspect(camera, extent);
 		}
-		resized = renderer.Resize(device, extent, settings);
+		resized = renderer.Resize(device, extent, settings, &scene.Positions());
 		if (!resized)
 		{
 			break;

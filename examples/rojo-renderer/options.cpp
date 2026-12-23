@@ -58,6 +58,45 @@ std::optional<SplatTechnique> ParseTechnique(std::string_view text)
 	return std::nullopt;
 }
 
+std::optional<SortDevice> ParseSort(std::string_view text)
+{
+	if (text == "gpu")
+	{
+		return SortDevice::Gpu;
+	}
+	if (text == "cpu")
+	{
+		return SortDevice::Cpu;
+	}
+	return std::nullopt;
+}
+
+std::optional<RadixSorter::SortMethod> ParseSortMethod(std::string_view text)
+{
+	if (text == "prescan")
+	{
+		return RadixSorter::SortMethod::Prescan;
+	}
+	if (text == "integrated")
+	{
+		return RadixSorter::SortMethod::IntegratedScan;
+	}
+	return std::nullopt;
+}
+
+std::optional<RadixSorter::ShaderVariant> ParseSortVariant(std::string_view text)
+{
+	if (text == "portable")
+	{
+		return RadixSorter::ShaderVariant::Portable;
+	}
+	if (text == "subgroup")
+	{
+		return RadixSorter::ShaderVariant::SubgroupOptimized;
+	}
+	return std::nullopt;
+}
+
 bool ParseCamera(std::string_view text, Options &options)
 {
 	std::array<float, 6> values{};
@@ -128,7 +167,8 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			continue;
 		}
 		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture" &&
-		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold")
+		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold" && name != "--sort" && name != "--sort-method" &&
+		    name != "--sort-variant")
 		{
 			return std::unexpected(std::format("unknown option {}", name));
 		}
@@ -161,6 +201,24 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			const std::optional<SplatTechnique> technique = ParseTechnique(value);
 			valid                                         = technique.has_value();
 			options.splats.technique                      = technique.value_or(SplatTechnique::Hardware);
+		}
+		else if (name == "--sort")
+		{
+			const std::optional<SortDevice> sort = ParseSort(value);
+			valid                                = sort.has_value();
+			options.splats.sort                  = sort.value_or(SortDevice::Gpu);
+		}
+		else if (name == "--sort-method")
+		{
+			const std::optional<RadixSorter::SortMethod> method = ParseSortMethod(value);
+			valid                                               = method.has_value();
+			options.splats.sortMethod                           = method.value_or(RadixSorter::SortMethod::Prescan);
+		}
+		else if (name == "--sort-variant")
+		{
+			const std::optional<RadixSorter::ShaderVariant> variant = ParseSortVariant(value);
+			valid                                                   = variant.has_value();
+			options.splats.sortVariant                              = variant.value_or(RadixSorter::ShaderVariant::Portable);
 		}
 		else if (name == "--chunks")
 		{

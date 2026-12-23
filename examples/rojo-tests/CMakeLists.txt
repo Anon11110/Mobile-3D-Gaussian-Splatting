@@ -3,6 +3,7 @@
 add_executable(rojo-tests
     ${CMAKE_SOURCE_DIR}/rhi/tests/main.cpp
     test_compute_raster.cpp
+    test_cpu_sort.cpp
     test_device.cpp
     test_imgui.cpp
     test_radix_sorter.cpp
@@ -13,8 +14,6 @@ add_executable(rojo-tests
     test_splat_raster.cpp
     test_splat_scene.cpp
     test_transmittance_raster.cpp
-    # The GPU order is compared with the CPU sorter's; linking engine would bring in Vulkan
-    ${CMAKE_SOURCE_DIR}/src/engine/sorting/cpu_splat_sorter.cpp
     # The parts of rojo-renderer that need no window
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/capture.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/frame.cpp

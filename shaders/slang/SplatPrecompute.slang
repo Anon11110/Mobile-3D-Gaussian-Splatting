@@ -1,4 +1,5 @@
 // Culls and projects splats, compacts the visible ones and writes their sort pairs, then the draw arguments.
+// With keepSplatOrder, record i is that of splat i and there are no pairs: for an order sorted on the CPU.
 // The C++ side is src/rojo/splat_precompute.cpp.
 
 import RojoRHI;
@@ -189,15 +190,17 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
 
     Projected projected = {};
     bool visible = false;
-    if (splatIndex < root.splatCount)
+    bool inRange = splatIndex < root.splatCount;
+    if (inRange)
     {
         visible = projectSplat<shDegree>(root, splatIndex, projected);
     }
 
     // Stream compaction: each visible thread takes a slot in the group, and the group takes one range
-    // of the output with a single device atomic.
+    // of the output with a single device atomic. In splat order every splat counts.
+    bool counted = root.keepSplatOrder != 0 ? inRange : visible;
     uint slot = 0;
-    if (visible)
+    if (counted)
     {
         InterlockedAdd(sVisibleCount, 1, slot);
     }
@@ -208,6 +211,21 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
         sBaseIndex = rojoRHI::atomicAdd(root.count, 0, sVisibleCount);
     }
     GroupMemoryBarrierWithGroupSync();
+
+    if (root.keepSplatOrder != 0)
+    {
+        if (inRange)
+        {
+            // A culled splat's quad has no area and lies behind the far plane
+            if (!visible)
+            {
+                projected.splat = {};
+                projected.splat.centerClip = float4(0.0, 0.0, 2.0, 1.0);
+            }
+            rojoRHI::store<RasterSplat>(root.rasterSplats, splatIndex, projected.splat);
+        }
+        return;
+    }
 
     if (visible)
     {

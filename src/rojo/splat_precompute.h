@@ -67,13 +67,16 @@ class SplatPrecompute
 	// and MaxSplats(device, inputs.shDegree).
 	// `pairs` receives uint2(depth key, RasterSplat index) per visible splat and `count` receives their number.
 	// Both need BufferUsage::ShaderWrite, and `pairs` holds maxSplats elements.
+	// With `keepOrder` nothing is compacted: record i is that of splat i, a culled splat's draws nothing, `pairs`
+	// is left alone and `count` receives inputs.count. The draw arguments then draw all splats.
 	//
 	// Before the call, the caller makes the inputs visible to compute shader reads, and orders earlier uses
 	// of `count`, `pairs` and the outputs before this list's copy and compute work. After it, the caller makes
 	// all four visible to the stages that read them; all are last written by compute shaders. The pass declares its
 	// accesses to these four to the validation tracker, but not to the inputs, which it knows only by address.
 	// A caller that writes the inputs on the GPU can declare them with declareAccess just before Record.
-	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, rojoRHI::Buffer pairs, rojoRHI::Buffer count);
+	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, rojoRHI::Buffer pairs, rojoRHI::Buffer count,
+	            bool keepOrder = false);
 
   private:
 	uint32_t                         m_maxSplats = 0;

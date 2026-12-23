@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu_sort.h"
 #include "splat_precompute.h"
 #include <array>
 #include <cstdint>
@@ -53,10 +54,17 @@ class SplatScene
 	{
 		return m_inputs.shDegree;
 	}
+	// The world-space centres, for CpuSort. A splat whose centre is not finite, which is never visible, has
+	// the origin instead.
+	const SplatPositions &Positions() const
+	{
+		return m_positions;
+	}
 
   private:
 	std::array<rojoRHI::Buffer, 6> m_buffers;
 	SplatInputs                    m_inputs{};
+	SplatPositions                 m_positions;
 };
 
 }        // namespace msplat::rojo
