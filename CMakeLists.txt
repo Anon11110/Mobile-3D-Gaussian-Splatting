@@ -23,6 +23,7 @@ endif()
 # Core library options
 option(MSPLAT_USE_STD_CONTAINERS "Use system STL containers instead of custom implementations" OFF)
 option(ENABLE_SORT_VERIFICATION "Enable sort verification features" OFF)
+option(MSPLAT_ENABLE_ROJORHI "Also build the RojoRHI port (desktop only)" OFF)
 
 # Windows-specific: Function to apply Windows macro fixes to a target
 function(apply_windows_macro_fix target)
@@ -51,7 +52,14 @@ include(cmake/imgui.cmake)
 include(cmake/app.cmake)
 
 # Add subdirectories
+if(MSPLAT_ENABLE_ROJORHI AND APPLE)
+    enable_language(OBJCXX)  # Must precede every add_subdirectory
+endif()
 add_subdirectory(rhi)
+if(MSPLAT_ENABLE_ROJORHI)
+    enable_testing()
+    include(cmake/rojorhi.cmake)
+endif()
 add_subdirectory(examples)
 
 # Set startup project for Visual Studio

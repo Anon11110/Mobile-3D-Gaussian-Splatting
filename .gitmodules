@@ -29,3 +29,6 @@
 	path = rhi/third-party/metal-cpp
 	url = https://github.com/bkaradzic/metal-cpp.git
 	branch = metal-cpp_26
+[submodule "third-party/rojo-rhi"]
+	path = third-party/rojo-rhi
+	url = https://github.com/AmanThuL/rojo-rhi.git
