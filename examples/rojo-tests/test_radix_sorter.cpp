@@ -6,6 +6,8 @@
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
 using msplat::rojo::RadixSorter;
+using SortMethod    = RadixSorter::SortMethod;
+using ShaderVariant = RadixSorter::ShaderVariant;
 
 namespace
 {
@@ -17,6 +19,29 @@ struct Pair
 };
 
 constexpr uint32_t kUntouched = 0xDEADBEEF;
+
+struct Combination
+{
+	SortMethod    method;
+	ShaderVariant variant;
+	const char   *name;
+};
+
+constexpr std::array kCombinations{
+    Combination{SortMethod::Prescan, ShaderVariant::Portable, "prescan, portable"},
+    Combination{SortMethod::Prescan, ShaderVariant::SubgroupOptimized, "prescan, subgroup optimised"},
+    Combination{SortMethod::IntegratedScan, ShaderVariant::Portable, "integrated scan, portable"},
+    Combination{SortMethod::IntegratedScan, ShaderVariant::SubgroupOptimized, "integrated scan, subgroup optimised"},
+};
+
+// The copies before a sort follow the sort and the copies of the one before it.
+constexpr GlobalBarrier kAfterPreviousSort{
+    .srcStage = Stage::ComputeShader | Stage::Copy, .srcAccess = Access::ShaderWrite | Access::CopyWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite};
+
+RadixSorter CreateSorter(Device &device, const Combination &combination, uint32_t capacity)
+{
+	return RadixSorter::Create(device, capacity, combination.method, combination.variant).value();
+}
 
 std::vector<Pair> RandomPairs(uint32_t size, uint32_t seed, uint32_t keyMask)
 {
@@ -45,9 +70,9 @@ Buffer RecordSort(Device &device, CommandList &list, Transfer &transfer, RadixSo
 }
 
 // Sorts on the GPU with a sorter of the given capacity and returns all `capacity` output values.
-std::vector<uint32_t> SortOnGpu(Device &device, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
+std::vector<uint32_t> SortOnGpu(Device &device, const Combination &combination, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
 {
-	RadixSorter sorter = RadixSorter::Create(device, capacity).value();
+	RadixSorter sorter = CreateSorter(device, combination, capacity);
 	Fence       fence  = device.createFence(0, "sorted").value();
 
 	std::vector<uint32_t> sorted;
@@ -82,14 +107,39 @@ bool MatchesStableSort(std::vector<Pair> pairs, const std::vector<uint32_t> &sor
 	return true;
 }
 
+// Sorts `pairs` with every combination of method and shader variant, and names each one that fails.
+bool SortsLikeStableSort(const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
+{
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	bool matches = true;
+	for (const Combination &combination : kCombinations)
+	{
+		if (!MatchesStableSort(pairs, SortOnGpu(test.device, combination, pairs, count, capacity)))
+		{
+			std::cerr << "with " << combination.name << std::endl;
+			matches = false;
+		}
+	}
+	return matches;
+}
+
 bool SortsLikeStableSort(uint32_t count, uint32_t capacity, uint32_t keyMask)
 {
 	// A count above the capacity sorts only the pairs that fit.
-	const std::vector<Pair> pairs = RandomPairs(std::min(count, capacity), count + keyMask, keyMask);
+	return SortsLikeStableSort(RandomPairs(std::min(count, capacity), count + keyMask, keyMask), count, capacity);
+}
 
-	TestDevice test;
-	RHI_ASSERT(test.valid);
-	return MatchesStableSort(pairs, SortOnGpu(test.device, pairs, count, capacity));
+// Pairs whose key is `key` of their index.
+template <class Key>
+std::vector<Pair> KeyedPairs(uint32_t size, Key key)
+{
+	std::vector<Pair> pairs(size);
+	for (uint32_t i = 0; i < size; ++i)
+	{
+		pairs[i] = {key(i), i};
+	}
+	return pairs;
 }
 
 }        // namespace
@@ -97,7 +147,7 @@ bool SortsLikeStableSort(uint32_t count, uint32_t capacity, uint32_t keyMask)
 // Sizes around one workgroup (256), one scan block (1,024) and the 256-workgroup limit (65,536).
 RHI_TEST(RadixSortHandlesWorkgroupBoundaries)
 {
-	for (uint32_t count : {1u, 255u, 256u, 257u, 1024u, 1025u, 65536u, 65537u})
+	for (uint32_t count : {1u, 255u, 256u, 257u, 1023u, 1024u, 1025u, 65535u, 65536u, 65537u})
 	{
 		RHI_ASSERT(SortsLikeStableSort(count, count, 0xFFFFFFFF));
 	}
@@ -112,6 +162,33 @@ RHI_TEST(RadixSortHandlesManyElements)
 RHI_TEST(RadixSortKeepsOrderOfEqualKeys)
 {
 	return SortsLikeStableSort(100'000, 100'000, 0x07000007);
+}
+
+// 3,000 pairs fit in 12 workgroups; 100,000 give each of the 256 workgroups two blocks.
+RHI_TEST(RadixSortKeepsOrderWhenAllKeysAreEqual)
+{
+	for (uint32_t count : {3000u, 100'000u})
+	{
+		RHI_ASSERT(SortsLikeStableSort(KeyedPairs(count, [](uint32_t) { return 0xA5A5A5A5u; }), count, count));
+	}
+	return true;
+}
+
+RHI_TEST(RadixSortOrdersKeysThatDifferInOneByte)
+{
+	for (uint32_t mask : {0xFF000000u, 0x000000FFu})
+	{
+		RHI_ASSERT(SortsLikeStableSort(100'000, 100'000, mask));
+	}
+	return true;
+}
+
+RHI_TEST(RadixSortOrdersReversedInput)
+{
+	constexpr uint32_t kCount = 100'000;
+	// Distinct descending keys that reach the top byte.
+	const std::vector<Pair> pairs = KeyedPairs(kCount, [](uint32_t i) { return (kCount - 1 - i) * 42'949u; });
+	return SortsLikeStableSort(pairs, kCount, kCount);
 }
 
 RHI_TEST(RadixSortStopsAtCount)
@@ -141,37 +218,82 @@ RHI_TEST(RadixSortRunsAgainWhileAnEarlierSortIsInFlight)
 
 	TestDevice test(2);
 	RHI_ASSERT(test.valid);
-	Device     &device = test.device;
-	RadixSorter sorter = RadixSorter::Create(device, kCapacity).value();
-	Fence       fence  = device.createFence(0, "sorted").value();
+	Device &device  = test.device;
+	bool    matches = true;
 
+	for (const Combination &combination : kCombinations)
 	{
-		Transfer                                     transfer(device);
-		std::array<std::vector<Pair>, counts.size()> pairs;
-		std::array<Buffer, counts.size()>            readbacks;
-		// The copies of this frame follow the sort and the copies of the one before.
-		const std::array afterPreviousFrame{GlobalBarrier{
-		    .srcStage = Stage::ComputeShader | Stage::Copy, .srcAccess = Access::ShaderWrite | Access::CopyWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite}};
+		RadixSorter sorter = CreateSorter(device, combination, kCapacity);
+		Fence       fence  = device.createFence(0, "sorted").value();
 
-		for (uint32_t frame = 0; frame < counts.size(); ++frame)
 		{
-			pairs[frame] = RandomPairs(counts[frame], frame, 0xFFFFFFFF);
-			device.beginFrame();
-			CommandList list = device.acquireCommandList(QueueType::Graphics, "sort");
-			list.barrier(afterPreviousFrame);
-			readbacks[frame] = RecordSort(device, list, transfer, sorter, pairs[frame], counts[frame], kCapacity);
-			Submit(device, list, fence, frame + 1);
-		}
-		device.wait({fence, counts.size()}, UINT64_MAX);
+			Transfer                                     transfer(device);
+			std::array<std::vector<Pair>, counts.size()> pairs;
+			std::array<Buffer, counts.size()>            readbacks;
 
-		for (uint32_t frame = 0; frame < counts.size(); ++frame)
-		{
-			RHI_ASSERT(MatchesStableSort(pairs[frame], transfer.Read<uint32_t>(readbacks[frame], kCapacity)));
+			for (uint32_t frame = 0; frame < counts.size(); ++frame)
+			{
+				pairs[frame] = RandomPairs(counts[frame], frame, 0xFFFFFFFF);
+				device.beginFrame();
+				CommandList list = device.acquireCommandList(QueueType::Graphics, "sort");
+				list.barrier(std::array{kAfterPreviousSort});
+				readbacks[frame] = RecordSort(device, list, transfer, sorter, pairs[frame], counts[frame], kCapacity);
+				Submit(device, list, fence, frame + 1);
+			}
+			device.wait({fence, counts.size()}, UINT64_MAX);
+
+			for (uint32_t frame = 0; frame < counts.size(); ++frame)
+			{
+				if (!MatchesStableSort(pairs[frame], transfer.Read<uint32_t>(readbacks[frame], kCapacity)))
+				{
+					std::cerr << "with " << combination.name << std::endl;
+					matches = false;
+				}
+			}
 		}
+		device.destroy(fence);
+		sorter.Destroy(device);
 	}
-	device.destroy(fence);
-	sorter.Destroy(device);
-	return true;
+	return matches;
+}
+
+// The second sort has fewer pairs than the first, so every buffer still holds the first one's data.
+RHI_TEST(RadixSortRunsTwiceInOneList)
+{
+	constexpr uint32_t      kCapacity = 70'000;
+	const std::vector<Pair> first     = RandomPairs(kCapacity, 1, 0xFFFFFFFF);
+	const std::vector<Pair> second    = RandomPairs(3000, 2, 0x00FF00FF);
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device &device  = test.device;
+	bool    matches = true;
+
+	for (const Combination &combination : kCombinations)
+	{
+		RadixSorter sorter = CreateSorter(device, combination, kCapacity);
+		Fence       fence  = device.createFence(0, "sorted").value();
+
+		{
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList  list        = device.acquireCommandList(QueueType::Graphics, "sort");
+			const Buffer firstSorted = RecordSort(device, list, transfer, sorter, first, kCapacity, kCapacity);
+			list.barrier(std::array{kAfterPreviousSort});
+			const Buffer secondSorted = RecordSort(device, list, transfer, sorter, second, 3000, kCapacity);
+			SubmitAndWait(device, list, fence);
+
+			if (!MatchesStableSort(first, transfer.Read<uint32_t>(firstSorted, kCapacity)) ||
+			    !MatchesStableSort(second, transfer.Read<uint32_t>(secondSorted, kCapacity)))
+			{
+				std::cerr << "with " << combination.name << std::endl;
+				matches = false;
+			}
+		}
+		device.destroy(fence);
+		sorter.Destroy(device);
+	}
+	return matches;
 }
 
 #ifdef MSPLAT_ROJO_NULL
@@ -183,13 +305,16 @@ RHI_TEST(RadixSortRefusesPairsPastTheReachOfAnAddr)
 
 	TestDevice test;
 	RHI_ASSERT(test.valid);
-	Result<RadixSorter> largest = RadixSorter::Create(test.device, kLargest);
-	RHI_ASSERT(largest.has_value());
-	largest->Destroy(test.device);
+	for (const Combination &combination : kCombinations)
+	{
+		Result<RadixSorter> largest = RadixSorter::Create(test.device, kLargest, combination.method, combination.variant);
+		RHI_ASSERT(largest.has_value());
+		largest->Destroy(test.device);
 
-	Result<RadixSorter> tooLarge = RadixSorter::Create(test.device, kLargest + 1);
-	RHI_ASSERT(!tooLarge.has_value());
-	RHI_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
+		Result<RadixSorter> tooLarge = RadixSorter::Create(test.device, kLargest + 1, combination.method, combination.variant);
+		RHI_ASSERT(!tooLarge.has_value());
+		RHI_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
+	}
 	return true;
 }
 #endif

@@ -23,6 +23,7 @@ target_include_directories(msplat-rojo PRIVATE ${MSPLAT_ROOT}/third-party/minipl
 target_link_libraries(msplat-rojo PUBLIC RojoRHI::RojoRHI core)
 msplat_add_rojo_shaders(msplat-rojo
     ${MSPLAT_ROOT}/shaders/slang/RadixSort.slang
+    ${MSPLAT_ROOT}/shaders/slang/RadixSortWaves.slang
     ${MSPLAT_ROOT}/shaders/slang/SplatPrecompute.slang
     ${MSPLAT_ROOT}/shaders/slang/SplatRaster.slang
     ${MSPLAT_ROOT}/shaders/slang/TransmittanceRaster.slang

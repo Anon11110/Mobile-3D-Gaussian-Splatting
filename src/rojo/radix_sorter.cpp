@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <format>
+#include <vector>
 
 namespace msplat::rojo
 {
@@ -12,7 +13,7 @@ using namespace rojoRHI;
 namespace
 {
 
-// The same constants as shaders/slang/RadixSort.slang.
+// The same constants as shaders/slang/RadixSortCommon.slang.
 constexpr uint32_t kWorkgroupSize     = 256;
 constexpr uint32_t kRadixSortBins     = 256;
 constexpr uint32_t kMaxSortWorkgroups = 256;
@@ -72,10 +73,12 @@ ResourceAccess Declared(Buffer buffer, Access access)
 
 }        // namespace
 
-Result<RadixSorter> RadixSorter::Create(Device &device, uint32_t maxElements)
+Result<RadixSorter> RadixSorter::Create(Device &device, uint32_t maxElements, SortMethod method, ShaderVariant variant)
 {
 	RadixSorter sorter;
 	sorter.m_maxElements = maxElements;
+	sorter.m_method      = method;
+	sorter.m_variant     = variant;
 	if (Result<void> created = sorter.CreateResources(device); !created)
 	{
 		sorter.Destroy(device);
@@ -124,36 +127,65 @@ Result<void> RadixSorter::CreateResources(Device &device)
 		toCreate.buffer = *buffer;
 	}
 
+	const bool prescan = m_method == SortMethod::Prescan;
+	const bool waves   = m_variant == ShaderVariant::SubgroupOptimized;
+
 	Result<ShaderLibrary> library = device.loadShaderLibrary(embedded::kRadixSortLibrary, "radix-sort");
 	if (!library)
 	{
 		return std::unexpected(library.error());
 	}
+	// Loaded only for the sorters that take entries from it.
+	ShaderLibrary waveLibrary;
+	if (waves || !prescan)
+	{
+		Result<ShaderLibrary> loaded = device.loadShaderLibrary(embedded::kRadixSortWavesLibrary, "radix-sort waves");
+		if (!loaded)
+		{
+			device.destroy(*library);
+			return std::unexpected(loaded.error());
+		}
+		waveLibrary = *loaded;
+	}
 
 	struct PipelineToCreate
 	{
-		Pipeline   &pipeline;
-		const char *entry;
+		Pipeline     &pipeline;
+		ShaderLibrary library;
+		const char   *entry;
 	};
-	const std::array pipelines{
-	    PipelineToCreate{m_writeSortArgs, "writeSortArgs"},
-	    PipelineToCreate{m_histogram, "histogram"},
-	    PipelineToCreate{m_scanBlocks, "scanBlocks"},
-	    PipelineToCreate{m_scanBlockSums, "scanBlockSums"},
-	    PipelineToCreate{m_addBlockOffsets, "addBlockOffsets"},
-	    PipelineToCreate{m_scatterPairs, "scatterPairs"},
-	    PipelineToCreate{m_scatterValues, "scatterValues"},
+	std::vector<PipelineToCreate> pipelines{
+	    {m_writeSortArgs, *library, "writeSortArgs"},
+	    waves ? PipelineToCreate{m_histogram, waveLibrary, "histogramWaves"} : PipelineToCreate{m_histogram, *library, "histogram"},
 	};
+	if (prescan)
+	{
+		pipelines.push_back(waves ? PipelineToCreate{m_scanBlocks, waveLibrary, "scanBlocksWaves"} : PipelineToCreate{m_scanBlocks, *library, "scanBlocks"});
+		pipelines.push_back(waves ? PipelineToCreate{m_scanBlockSums, waveLibrary, "scanBlockSumsWaves"} : PipelineToCreate{m_scanBlockSums, *library, "scanBlockSums"});
+		pipelines.push_back({m_addBlockOffsets, *library, "addBlockOffsets"});
+		pipelines.push_back({m_scatterPairs, *library, "scatterPairs"});
+		pipelines.push_back({m_scatterValues, *library, "scatterValues"});
+	}
+	else
+	{
+		pipelines.push_back({m_scatterPairs, waveLibrary, "scatterPairsIntegrated"});
+		pipelines.push_back({m_scatterValues, waveLibrary, "scatterValuesIntegrated"});
+	}
+
 	Result<void> result;
 	for (const PipelineToCreate &toCreate : pipelines)
 	{
-		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {*library, toCreate.entry}, .label = toCreate.entry});
+		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {toCreate.library, toCreate.entry}, .label = toCreate.entry});
 		if (!pipeline)
 		{
 			result = std::unexpected(pipeline.error());
 			break;
 		}
 		toCreate.pipeline = *pipeline;
+	}
+	if (waveLibrary.bits != 0)
+	{
+		device.destroy(waveLibrary);
 	}
 	device.destroy(*library);
 	return result;
@@ -223,20 +255,23 @@ void RadixSorter::Record(Device &device, CommandList &list)
 		list.dispatchIndirect(sortGroups);
 		barrier(kDispatchToDispatch);
 
-		bind(m_scanBlocks);
-		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_histograms, kReadWrite), Declared(m_blockSums, kWrite)});
-		list.dispatchIndirect(scanGroups);
-		barrier(kDispatchToDispatch);
+		if (m_method == SortMethod::Prescan)
+		{
+			bind(m_scanBlocks);
+			list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_histograms, kReadWrite), Declared(m_blockSums, kWrite)});
+			list.dispatchIndirect(scanGroups);
+			barrier(kDispatchToDispatch);
 
-		bind(m_scanBlockSums);
-		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kReadWrite)});
-		list.dispatch(1, 1, 1);
-		barrier(kDispatchToDispatch);
+			bind(m_scanBlockSums);
+			list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kReadWrite)});
+			list.dispatch(1, 1, 1);
+			barrier(kDispatchToDispatch);
 
-		bind(m_addBlockOffsets);
-		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kRead), Declared(m_histograms, kReadWrite)});
-		list.dispatchIndirect(scanGroups);
-		barrier(kDispatchToDispatch);
+			bind(m_addBlockOffsets);
+			list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_blockSums, kRead), Declared(m_histograms, kReadWrite)});
+			list.dispatchIndirect(scanGroups);
+			barrier(kDispatchToDispatch);
+		}
 
 		bind(isLastPass ? m_scatterValues : m_scatterPairs);
 		list.declareAccess(std::array{Declared(m_args, kRead), Declared(m_histograms, kRead), Declared(input, kRead), Declared(output, kWrite)});
