@@ -254,24 +254,35 @@ class SplatLoader::Impl
 			throw SplatLoaderException("PLY file contains no vertices");
 		}
 
-		// Detect SH coefficients
-		uint32_t shCoeffsPerSplat = 0;
-		if (vertexElement->find_property("f_rest_44") != miniply::kInvalidIndex)
+		// Detect SH coefficients: f_rest is stored channel by channel, so its count gives the channel stride
+		container::vector<uint32_t> restIndices;
+		for (uint32_t i = 0;; ++i)
 		{
-			shCoeffsPerSplat = 45;
+			container::string propName = container::string("f_rest_") + std::to_string(i).c_str();
+			uint32_t          index    = vertexElement->find_property(propName.c_str());
+			if (index == miniply::kInvalidIndex)
+			{
+				break;
+			}
+			restIndices.push_back(index);
 		}
-		else if (vertexElement->find_property("f_rest_14") != miniply::kInvalidIndex)
+
+		// Load the highest degree the file holds completely
+		const uint32_t restCount      = static_cast<uint32_t>(restIndices.size());
+		const uint32_t filePerChannel = restCount / 3;
+		uint32_t       perChannel     = 0;
+		for (uint32_t degreeCount : {3u, 8u, 15u})
 		{
-			shCoeffsPerSplat = 15;
+			if (restCount % 3 == 0 && filePerChannel >= degreeCount)
+			{
+				perChannel = degreeCount;
+			}
 		}
-		else if (vertexElement->find_property("f_rest_2") != miniply::kInvalidIndex)
+		if (perChannel == 0 && restCount > 0)
 		{
-			shCoeffsPerSplat = 3;
+			LOG_WARNING("Ignoring {} f_rest properties that do not form an SH degree", restCount);
 		}
-		else
-		{
-			shCoeffsPerSplat = 0;
-		}
+		const uint32_t shCoeffsPerSplat = perChannel * 3;
 
 #ifdef MSPLAT_USE_STD_CONTAINERS
 		auto data = std::make_shared<SplatSoA>();
@@ -353,28 +364,15 @@ class SplatLoader::Impl
 		loadSuccess &= reader.extract_properties(&dcIndices[1], 1, miniply::PLYPropertyType::Float, data->fDc1.data());
 		loadSuccess &= reader.extract_properties(&dcIndices[2], 1, miniply::PLYPropertyType::Float, data->fDc2.data());
 
-		// Extract SH rest coefficients if present
-		if (shCoeffsPerSplat > 0)
+		// Extract SH rest coefficients, skipping those above the loaded degree
+		for (uint32_t c = 0; c < 3; ++c)
 		{
-			container::vector<uint32_t> restIndices;
-			restIndices.resize(shCoeffsPerSplat);
-			for (uint32_t i = 0; i < shCoeffsPerSplat; ++i)
-			{
-				container::string propName = container::string("f_rest_") + std::to_string(i).c_str();
-				restIndices[i]             = reader.find_property(propName.c_str());
-				if (restIndices[i] == miniply::kInvalidIndex)
-				{
-					throw SplatLoaderException(container::string("Failed to find property: ") + propName);
-				}
-			}
-
-			// Extract all rest coefficients at once with stride
-			for (uint32_t i = 0; i < shCoeffsPerSplat; ++i)
+			for (uint32_t i = 0; i < perChannel; ++i)
 			{
 				loadSuccess &= reader.extract_properties_with_stride(
-				    &restIndices[i], 1,
+				    &restIndices[c * filePerChannel + i], 1,
 				    miniply::PLYPropertyType::Float,
-				    data->fRest.data() + i,
+				    data->fRest.data() + c * perChannel + i,
 				    shCoeffsPerSplat * sizeof(float));
 			}
 		}
