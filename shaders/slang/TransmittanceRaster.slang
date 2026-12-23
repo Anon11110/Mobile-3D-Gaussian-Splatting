@@ -55,7 +55,8 @@ void writeChunkArgs()
 {
     ChunkArgsRoot root = rojoRHI::root<ChunkArgsRoot>();
     uint total = rojoRHI::load<uint>(root.count, 0);
-    uint perChunk = (total + root.chunkCount - 1) / root.chunkCount;
+    // Rounded up, without a sum that wraps for totals near the largest uint
+    uint perChunk = total / root.chunkCount + uint(total % root.chunkCount != 0);
     for (uint chunk = 0; chunk < root.chunkCount; ++chunk)
     {
         uint first = min(chunk * perChunk, total);

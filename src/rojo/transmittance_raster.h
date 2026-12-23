@@ -29,7 +29,8 @@ class TransmittanceRaster
 	void                                        Destroy(rojoRHI::Device &device);
 
 	// Makes the textures for targets of `extent` pixels, neither side 0. Nothing happens when they already
-	// have that size. Frames in flight keep the old ones.
+	// have that size. Frames in flight keep the old ones. On failure there are none, and Rasterize must wait for
+	// a call that succeeds.
 	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent);
 
 	// Records the compute pass that splits the visible splats into one draw per chunk, outside a render pass.

@@ -1,5 +1,4 @@
 #include "frame.h"
-#include "check.h"
 #include <array>
 
 namespace msplat::rojo::renderer
@@ -11,7 +10,7 @@ void RecordSplats(Device &device, CommandList &list, SplatRenderer &renderer, co
                   Texture target, Extent2D extent, const SplatSettings &settings)
 {
 	renderer.Prepare(device, list, scene.Inputs(), MakeSplatFrame(camera.GetViewMatrix(), camera.GetProjectionMatrix(), camera.GetPosition(), extent), settings);
-	Check(renderer.Rasterize(device, list, extent), "Rasterizing the splats");
+	renderer.Rasterize(device, list);
 
 	const std::array toTarget{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
 	list.barrier({}, {}, toTarget);

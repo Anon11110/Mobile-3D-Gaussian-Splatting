@@ -115,6 +115,37 @@ class Transfer
 	std::vector<rojoRHI::Buffer> m_buffers;
 };
 
+// Releases the ranges and runs frames until their slots, and those of destroyed views, are free again. Call
+// with no frame open, which beginFrame checks.
+inline void GiveBackViews(rojoRHI::Device &device, std::span<const rojoRHI::IndexRange> taken = {})
+{
+	for (rojoRHI::IndexRange range : taken)
+	{
+		device.release(range);
+	}
+	for (int frame = 0; frame < 4; ++frame)
+	{
+		device.beginFrame();
+		device.endFrame();
+	}
+}
+
+// Reserves every free slot of the view heap, so that the next Device::createView fails: an allocation failure
+// that uses up no memory.
+inline std::vector<rojoRHI::IndexRange> TakeViews(rojoRHI::Device &device)
+{
+	GiveBackViews(device);
+	std::vector<rojoRHI::IndexRange> taken;
+	for (uint32_t count = device.capabilities().maxViews; count > 0; count /= 2)
+	{
+		for (auto range = device.reserveViews(count); range; range = device.reserveViews(count))
+		{
+			taken.push_back(*range);
+		}
+	}
+	return taken;
+}
+
 inline constexpr rojoRHI::GlobalBarrier kCopyToCompute{
     .srcStage = rojoRHI::Stage::Copy, .srcAccess = rojoRHI::Access::CopyWrite, .dstStage = rojoRHI::Stage::ComputeShader, .dstAccess = rojoRHI::Access::ShaderRead | rojoRHI::Access::ShaderWrite};
 inline constexpr rojoRHI::GlobalBarrier kComputeToCopy{

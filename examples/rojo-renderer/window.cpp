@@ -125,7 +125,7 @@ void Window::Show(const std::string &title)
 	glfwShowWindow(m_handle);
 }
 
-void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
+Result<void> RunWindow(Device &device, const Window &window, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
 {
 	GLFWwindow *handle    = window.Handle();
 	Swapchain   swapchain = Check(device.createSwapchain({.nativeSurface = GetNativeSurface(handle), .format = kColorFormat, .label = "main"}), "createSwapchain");
@@ -146,6 +146,7 @@ void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, co
 	SplatSettings settings  = options.splats;        // As the panel has them
 	uint32_t      presented = 0;
 	double        lastTime  = glfwGetTime();
+	Result<void>  resized;
 	while (!glfwWindowShouldClose(handle) && (options.frames == 0 || presented < options.frames))
 	{
 		glfwPollEvents();
@@ -181,6 +182,11 @@ void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, co
 			camera = MakeCamera(options);
 			SetAspect(camera, extent);
 		}
+		resized = renderer.Resize(device, extent, settings);
+		if (!resized)
+		{
+			break;
+		}
 		presented += PresentFrame(device, swapchain, renderer, scene, camera, *ui, extent, settings) ? 1 : 0;
 	}
 	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
@@ -191,6 +197,7 @@ void RunWindow(Device &device, const Window &window, SplatRenderer &renderer, co
 	glfwSetMouseButtonCallback(handle, nullptr);
 	glfwSetCursorPosCallback(handle, nullptr);
 	device.destroy(swapchain);
+	return resized;
 }
 
 }        // namespace msplat::rojo::renderer

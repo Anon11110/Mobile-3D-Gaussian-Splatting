@@ -94,6 +94,18 @@ void SplatRenderer::Destroy(Device &device)
 	m_precompute.Destroy(device);
 }
 
+Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatSettings &settings)
+{
+	switch (settings.technique)
+	{
+		case SplatTechnique::TransmittanceCulling:
+			return m_transmittance.Resize(device, extent);
+		case SplatTechnique::Hardware:
+			break;
+	}
+	return {};
+}
+
 void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, const SplatSettings &settings)
 {
 	m_settings = settings;
@@ -108,19 +120,12 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	list.barrier(std::array{kSortToDraw});
 }
 
-Result<void> SplatRenderer::Rasterize(Device &device, CommandList &list, Extent2D extent)
+void SplatRenderer::Rasterize(Device &device, CommandList &list)
 {
-	if (m_settings.technique != SplatTechnique::TransmittanceCulling)
+	if (m_settings.technique == SplatTechnique::TransmittanceCulling)
 	{
-		return {};
+		m_transmittance.Rasterize(device, list, m_sorter.SortedValues(), m_precompute.RasterSplats(), m_sorter.Count(), m_settings.transmittance.saturationThreshold);
 	}
-	Result<void> resized = m_transmittance.Resize(device, extent);
-	if (!resized)
-	{
-		return resized;
-	}
-	m_transmittance.Rasterize(device, list, m_sorter.SortedValues(), m_precompute.RasterSplats(), m_sorter.Count(), m_settings.transmittance.saturationThreshold);
-	return {};
 }
 
 void SplatRenderer::Draw(Device &device, CommandList &list)

@@ -441,7 +441,7 @@ RHI_TEST(RojoRendererCaptureWritesTheImage)
 	auto scene    = msplat::rojo::SplatScene::Create(test.device, splats);
 	auto renderer = msplat::rojo::SplatRenderer::Create(test.device, 1, kColorFormat);
 	RHI_ASSERT(scene.has_value() && renderer.has_value());
-	RunCapture(test.device, *renderer, *scene, options, {});
+	RHI_ASSERT(RunCapture(test.device, *renderer, *scene, options, {}).has_value());
 	renderer->Destroy(test.device);
 	scene->Destroy(test.device);
 
@@ -471,6 +471,39 @@ RHI_TEST(RojoRendererCaptureWritesTheImage)
 	RHI_ASSERT(std::abs(column - 62) <= 1);
 	RHI_ASSERT(std::abs(row - 37) <= 1);
 #endif
+	return true;
+}
+
+// A capture whose textures cannot be made stops between frames: it reports why and writes nothing, and the
+// renderer can be used and destroyed as before.
+RHI_TEST(RojoRendererCaptureReportsAFailedResize)
+{
+	const PpmDirectory directory;
+	Options            options;
+	options.size             = {96, 64};
+	options.capture          = directory.path / "capture.ppm";
+	options.splats.technique = msplat::rojo::SplatTechnique::TransmittanceCulling;
+
+	msplat::engine::SplatSoA splats;
+	splats.Resize(1, 0);
+	splats.rotX[0] = 1.0f;
+
+	msplat::rojo::test::TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	auto scene    = msplat::rojo::SplatScene::Create(test.device, splats);
+	auto renderer = msplat::rojo::SplatRenderer::Create(test.device, 1, kColorFormat);
+	RHI_ASSERT(scene.has_value() && renderer.has_value());
+
+	const std::vector<rojoRHI::IndexRange> taken  = msplat::rojo::test::TakeViews(test.device);
+	const rojoRHI::Result<void>            failed = RunCapture(test.device, *renderer, *scene, options, {});
+	RHI_ASSERT(!failed.has_value());
+	RHI_ASSERT(!std::filesystem::exists(options.capture));
+	msplat::rojo::test::GiveBackViews(test.device, taken);
+
+	RHI_ASSERT(RunCapture(test.device, *renderer, *scene, options, {}).has_value());
+	RHI_ASSERT(std::filesystem::exists(options.capture));
+	renderer->Destroy(test.device);
+	scene->Destroy(test.device);
 	return true;
 }
 

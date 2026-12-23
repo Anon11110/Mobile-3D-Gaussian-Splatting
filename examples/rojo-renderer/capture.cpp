@@ -15,7 +15,7 @@ namespace msplat::rojo::renderer
 
 using namespace rojoRHI;
 
-void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
+Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene, const Options &options, const UiInfo &info)
 {
 	const Extent2D extent = options.size;
 	// Buffer rows of a texture copy are a multiple of 256 bytes apart
@@ -34,6 +34,7 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 	{
 		ui.emplace(device, nullptr, info, true);
 	}
+	Result<void> resized;
 	// As in the window, a frame waits only for the one that had its frame slot, so frames overlap
 	for (uint32_t frame = 0; frame < frames; ++frame)
 	{
@@ -45,6 +46,11 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 		if (ui)
 		{
 			ui->NewFrame(camera, extent, !options.orbit, settings);
+		}
+		resized = renderer.Resize(device, extent, settings);
+		if (!resized)
+		{
+			break;
 		}
 		device.beginFrame();
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "capture");
@@ -65,6 +71,13 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 		device.queue(QueueType::Graphics).submit(std::array{list}, {}, std::span(signal).first(last ? 1 : 0));
 		device.endFrame();
 	}
+	if (!resized)
+	{
+		device.destroy(fence);
+		device.destroy(readback);
+		device.destroy(target);
+		return resized;
+	}
 	if (!device.wait({fence, 1}, UINT64_MAX))
 	{
 		throw std::runtime_error("the GPU did not finish the captured frames");
@@ -84,6 +97,7 @@ void RunCapture(Device &device, SplatRenderer &renderer, const SplatScene &scene
 	// The position is printed so that --camera reads back the same floats
 	const math::vec3 position = camera.GetPosition();
 	std::cout << std::format("Wrote {}: {}x{}, frame {} of {}, camera position {},{},{}", options.capture.string(), extent.width, extent.height, frames, frames, position.x, position.y, position.z) << std::endl;
+	return {};
 }
 
 }        // namespace msplat::rojo::renderer

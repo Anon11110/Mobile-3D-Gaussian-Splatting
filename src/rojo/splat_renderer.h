@@ -36,6 +36,12 @@ class SplatRenderer
 	static rojoRHI::Result<SplatRenderer> Create(rojoRHI::Device &device, uint32_t maxSplats, rojoRHI::Format colorFormat);
 	void                                  Destroy(rojoRHI::Device &device);
 
+	// Makes what the technique of `settings` draws with for a target of `extent` pixels, neither side 0. Nothing
+	// for Hardware. Call once before each device frame, with no frame open, and then give Prepare the same
+	// settings. This is the step that can fail: textures or views could not be created. Nothing is left half
+	// made then, a later call may succeed, and Rasterize and Draw must wait for one that does.
+	rojoRHI::Result<void> Resize(rojoRHI::Device &device, rojoRHI::Extent2D extent, const SplatSettings &settings = {});
+
 	// Culls, projects and sorts. `settings` holds for this frame's Rasterize and Draw too.
 	// Call on a graphics list, outside a render pass. inputs.count is at most
 	// maxSplats and SplatPrecompute::MaxSplats(device, inputs.shDegree). The caller makes the inputs visible
@@ -44,10 +50,9 @@ class SplatRenderer
 	void Prepare(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame,
 	             const SplatSettings &settings = {});
 
-	// Records what the technique draws outside the caller's pass, for a target of `extent` pixels, neither side 0.
-	// Nothing for Hardware. Call between Prepare and Draw, outside a render pass. Fails when the technique's
-	// textures cannot be created, and then nothing of this frame may be drawn.
-	rojoRHI::Result<void> Rasterize(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Extent2D extent);
+	// Records what the technique draws outside the caller's pass, at the size given to Resize. Nothing for
+	// Hardware. Call between Prepare and Draw, outside a render pass.
+	void Rasterize(rojoRHI::Device &device, rojoRHI::CommandList &list);
 
 	// Draws what the last Prepare found, over the attachment's contents. Call once Prepare is recorded, and
 	// Rasterize for another technique than Hardware, inside a render pass, after setting its viewport and

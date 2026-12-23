@@ -57,19 +57,22 @@ void Run(const Options &options, const msplat::engine::SplatSoA &splats)
 
 	const UiInfo info{.backend = std::string(backend), .adapter = std::string(adapter), .splatCount = scene.Count(), .shDegree = scene.ShDegree()};
 
+	Result<void> drawn;
 	if (window)
 	{
 		window->Show(std::format("3DGS Renderer (RojoRHI, {}, {})", backend, adapter));
-		RunWindow(device, *window, renderer, scene, options, info);
+		drawn = RunWindow(device, *window, renderer, scene, options, info);
 	}
 	else
 	{
-		RunCapture(device, renderer, scene, options, info);
+		drawn = RunCapture(device, renderer, scene, options, info);
 	}
 
 	renderer.Destroy(device);
 	scene.Destroy(device);
 	destroyDevice(device);
+	// Thrown only now, so that the device is gone before the window
+	Check(drawn, "Resizing the splat passes");
 }
 
 }        // namespace

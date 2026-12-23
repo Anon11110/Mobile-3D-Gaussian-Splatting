@@ -199,8 +199,9 @@ std::optional<Color> ExpectedPixel(const Color &clear, const Scene &scene, uint3
 		}
 		if (chunk + 1 < chunks)
 		{
-			// Above 1, every pixel counts, and an exact 1 is not near the threshold
-			if (threshold <= 1.0f && std::abs(transmittance - threshold) < kThresholdBand)
+			// Above 1, every pixel counts, and the exact 1 of a pixel that nothing covers is exact in the
+			// texture too
+			if (threshold <= 1.0f && transmittance != 1.0f && std::abs(transmittance - threshold) < kThresholdBand)
 			{
 				return std::nullopt;
 			}
@@ -355,6 +356,7 @@ std::vector<Image> RunFrames(Device &device, SplatRenderer &renderer, const Spla
 		options.size                     = frames[f].extent;
 		const msplat::app::Camera camera = MakeCamera(options);
 
+		renderer.Resize(device, frames[f].extent, frames[f].settings).value();
 		device.beginFrame();
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "frame");
 		RecordSplats(device, list, renderer, scene, camera, outputs[f].target, frames[f].extent, frames[f].settings);
@@ -412,7 +414,8 @@ RHI_TEST(TransmittanceChunksCoverEverySplatOnce)
 	Buffer count = device.createBuffer({.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "count"}).value();
 	Fence  fence = device.createFence(0, "done").value();
 
-	// The most splats the precompute pass takes
+	// The most splats the precompute pass takes. The pass is also right for counts beyond that, up to the
+	// largest a uint holds.
 	const uint32_t maximum = SplatPrecompute::MaxSplats(device, 0);
 	uint64_t       frame   = 0;
 	bool           passed  = true;
@@ -420,7 +423,7 @@ RHI_TEST(TransmittanceChunksCoverEverySplatOnce)
 		Transfer transfer(device);
 		for (uint32_t chunks : {1u, 3u, 4u, 8u})
 		{
-			for (uint32_t splats : {0u, 1u, chunks - 1, chunks, 2 * chunks + 1, 1000003u, maximum})
+			for (uint32_t splats : {0u, 1u, chunks - 1, chunks, 2 * chunks + 1, 1000003u, maximum, UINT32_MAX})
 			{
 				device.beginFrame();
 				CommandList list = device.acquireCommandList(QueueType::Graphics, "chunks");
@@ -523,6 +526,49 @@ RHI_TEST(TransmittanceSkipsSaturatedPixels)
 	return true;
 }
 
+// Saturation in one corner only. A stencil pass that reads the accumulation texture mirrored in x or in y
+// marks pixels on another side.
+RHI_TEST(TransmittanceMarksThePixelsThatSaturated)
+{
+	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
+	// Red over everything, and nearer, green up and to the right
+	const Scene scene = Ordered({Disc(0.0f, 0.0f, 1.3f, {1.0f, 0.0f, 0.0f, 0.9f}),
+	                             Disc(0.45f, 0.4f, 0.55f, {0.0f, 1.0f, 0.0f, 0.75f})});
+
+	const std::optional<Image> image = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
+	RHI_ASSERT(image.has_value());
+	RHI_ASSERT(Matches(*image, clear, scene, 2, 0.5f));
+#ifndef MSPLAT_ROJO_NULL
+	// The middle of the green disc, and where its mirror images are
+	RHI_ASSERT_EQ(0, Channel(*image, 46, 19, 0));
+	RHI_ASSERT(Channel(*image, 17, 19, 0) > 40);
+	RHI_ASSERT(Channel(*image, 46, 44, 0) > 40);
+#endif
+	return true;
+}
+
+// A splat whose second axis points the other way winds the other way round. It is drawn like any other, and
+// the stencil keeps it off saturated pixels like any other.
+RHI_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
+{
+	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
+	RasterSplat red   = Disc(0.0f, 0.0f, 0.7f, {1.0f, 0.0f, 0.0f, 0.9f});
+	red.ndcBasis2[1]  = -red.ndcBasis2[1];
+	const Scene scene = Ordered({red, Disc(0.0f, 0.0f, 0.7f, {0.0f, 1.0f, 0.0f, 0.75f})});
+
+	const std::optional<Image> one = Render(clear, scene, {{.chunkCount = 1, .saturationThreshold = 0.5f}});
+	const std::optional<Image> two = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
+	RHI_ASSERT(one.has_value() && two.has_value());
+	RHI_ASSERT(Matches(*one, clear, scene, 1, 0.5f));
+	RHI_ASSERT(Matches(*two, clear, scene, 2, 0.5f));
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(Channel(*one, 32, 32, 0) > 45);
+	RHI_ASSERT_EQ(0, Channel(*two, 32, 32, 0));
+	RHI_ASSERT(Channel(*two, 32 + 16, 32, 0) > 20);
+#endif
+	return true;
+}
+
 // The mark stays for every later chunk, and a pixel can saturate after a later chunk than the first.
 RHI_TEST(TransmittanceKeepsTheStencilThroughLaterChunks)
 {
@@ -550,14 +596,15 @@ RHI_TEST(TransmittanceKeepsTheStencilThroughLaterChunks)
 	return true;
 }
 
-// Above 1 every pixel counts as saturated, covered or not, so nothing after the first chunk is drawn.
+// Above 1 every pixel counts as saturated, covered or not, so nothing after the first chunk is drawn. At
+// exactly 1, a pixel that nothing covers is not saturated.
 RHI_TEST(TransmittanceThresholdReachesTheStencilPass)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const Scene scene = Ordered({Disc(-0.5f, 0.0f, 0.4f, {1.0f, 0.0f, 0.0f, 0.9f}),
 	                             Disc(0.5f, 0.0f, 0.4f, {0.0f, 1.0f, 0.0f, 0.9f})});
 
-	for (float threshold : {0.001f, 1.001f})
+	for (float threshold : {0.001f, 1.0f, 1.001f})
 	{
 		const std::optional<Image> image = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = threshold}});
 		RHI_ASSERT(image.has_value());
@@ -570,7 +617,7 @@ RHI_TEST(TransmittanceThresholdReachesTheStencilPass)
 	return true;
 }
 
-// Chunk counts outside 1 to 8 are clamped.
+// Chunk counts outside 1 to 8 are clamped: 0 writes the arguments of one chunk, 100 those of eight.
 RHI_TEST(TransmittanceClampsTheChunkCount)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
@@ -581,6 +628,55 @@ RHI_TEST(TransmittanceClampsTheChunkCount)
 		RHI_ASSERT(image.has_value());
 		RHI_ASSERT(Matches(*image, clear, scene, 1, 0.001f));
 	}
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device &device = test.device;
+
+	Result<TransmittanceRaster> raster = TransmittanceRaster::Create(device, Format::RGBA8Unorm);
+	RHI_ASSERT(raster.has_value());
+	constexpr uint32_t kSplats   = 17;
+	constexpr uint32_t kUnset    = 0xDEADBEEF;
+	constexpr uint64_t kArgsSize = TransmittanceRaster::kMaxChunks * sizeof(DrawIndexedIndirectArgs);
+	Buffer             count     = device.createBuffer({.size = sizeof(uint32_t), .memory = Memory::Upload, .label = "count"}, std::as_bytes(std::span(&kSplats, 1))).value();
+	Fence              fence     = device.createFence(0, "done").value();
+	uint64_t           frame     = 0;
+	{
+		Transfer transfer(device);
+		for (uint32_t chunks : {0u, 100u})
+		{
+			device.beginFrame();
+			CommandList list = device.acquireCommandList(QueueType::Graphics, "chunks");
+			list.barrier(std::array{GlobalBarrier{.srcStage = Stage::Copy | Stage::ComputeShader, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite}});
+			list.fillBuffer(raster->DrawArgs(), 0, kArgsSize, kUnset);
+			list.barrier(std::array{kCopyToCompute});
+			raster->WriteDrawArgs(device, list, count, chunks);
+			list.barrier(std::array{kComputeToCopy});
+			const Buffer back = transfer.Readback(list, raster->DrawArgs(), kArgsSize);
+			Submit(device, list, fence, ++frame);
+			device.wait({fence, frame}, UINT64_MAX);
+#ifndef MSPLAT_ROJO_NULL
+			const auto args = transfer.Read<DrawIndexedIndirectArgs>(back, TransmittanceRaster::kMaxChunks);
+			if (chunks == 0)
+			{
+				RHI_ASSERT_EQ(kSplats, args[0].instanceCount);
+				RHI_ASSERT_EQ(kUnset, args[1].instanceCount);
+			}
+			else
+			{
+				// Three splats a chunk until none is left
+				const std::array<uint32_t, TransmittanceRaster::kMaxChunks> expected{3, 3, 3, 3, 3, 2, 0, 0};
+				for (uint32_t i = 0; i < expected.size(); ++i)
+				{
+					RHI_ASSERT_EQ(expected[i], args[i].instanceCount);
+				}
+			}
+#endif
+		}
+	}
+	device.destroy(fence);
+	device.destroy(count);
+	raster->Destroy(device);
 	return true;
 }
 
@@ -643,6 +739,31 @@ RHI_TEST(TransmittanceRendererRunsOverlappingFramesThroughResize)
 	return true;
 }
 
+// Textures that cannot be made are reported before the frame starts. Nothing is left half made: the next
+// size that can be made draws as before.
+RHI_TEST(TransmittanceReportsAFailedResizeBetweenFrames)
+{
+	TestDevice test(2);
+	RHI_ASSERT(test.valid);
+	Device                        &device = test.device;
+	const msplat::engine::SplatSoA splats = ToSoA(Cloud(6, 0.5f));
+	const Frame                    frame{{0.0f, 0.0f, 3.0f}, {96, 64}, Culling(2, 0.05f)};
+	SplatScene                     scene    = SplatScene::Create(device, splats).value();
+	SplatRenderer                  renderer = SplatRenderer::Create(device, scene.Count(), kColorFormat).value();
+	const Image                    before   = RunFrames(device, renderer, scene, std::span(&frame, 1)).front();
+
+	const std::vector<IndexRange> taken   = TakeViews(device);
+	const Result<void>            resized = renderer.Resize(device, {64, 64}, frame.settings);
+	RHI_ASSERT(!resized.has_value());
+	GiveBackViews(device, taken);
+
+	const Image after = RunFrames(device, renderer, scene, std::span(&frame, 1)).front();
+	RHI_ASSERT(before == after);
+	renderer.Destroy(device);
+	scene.Destroy(device);
+	return true;
+}
+
 // A capture draws with the technique of its options. A threshold above 1 leaves only the nearer half.
 RHI_TEST(TransmittanceCaptureUsesTheOptions)
 {
@@ -659,7 +780,7 @@ RHI_TEST(TransmittanceCaptureUsesTheOptions)
 	options.size    = {96, 64};
 	options.capture = path;
 	options.splats  = Culling(2, 1.001f);
-	RunCapture(test.device, renderer, scene, options, {});
+	RHI_ASSERT(RunCapture(test.device, renderer, scene, options, {}).has_value());
 	renderer.Destroy(test.device);
 	scene.Destroy(test.device);
 

@@ -2,6 +2,8 @@
 #include "test_support.h"
 #include <algorithm>
 #include <random>
+#include <string>
+#include <string_view>
 
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
@@ -67,6 +69,32 @@ Buffer RecordSort(Device &device, CommandList &list, Transfer &transfer, RadixSo
 	sorter.Record(device, list);
 	list.barrier(toCopy);
 	return transfer.Readback(list, sorter.SortedValues(), capacity * sizeof(uint32_t));
+}
+
+// As RecordSort, after or before another sort in the same list, ordering nothing but the sorter's public
+// buffers, each by itself.
+Buffer RecordSortWithBufferBarriers(Device &device, CommandList &list, Transfer &transfer, RadixSorter &sorter, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
+{
+	const Buffer     values = sorter.SortedValues();
+	const std::array afterEarlierSort{
+	    BufferBarrier{.buffer = sorter.Pairs(), .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite},
+	    BufferBarrier{.buffer = sorter.Count(), .srcStage = Stage::ComputeShader, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite},
+	    BufferBarrier{.buffer = values, .srcStage = Stage::ComputeShader | Stage::Copy, .srcAccess = Access::ShaderWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite}};
+	const std::array toSort{
+	    BufferBarrier{.buffer = sorter.Pairs(), .srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead | Access::ShaderWrite},
+	    BufferBarrier{.buffer = sorter.Count(), .srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderRead},
+	    BufferBarrier{.buffer = values, .srcStage = Stage::Copy, .srcAccess = Access::CopyWrite, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderWrite}};
+	const std::array toReadback{
+	    BufferBarrier{.buffer = values, .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead}};
+
+	list.barrier({}, afterEarlierSort, {});
+	transfer.Upload(list, std::span(pairs), sorter.Pairs());
+	transfer.Upload(list, std::span<const uint32_t>(&count, 1), sorter.Count());
+	list.fillBuffer(values, 0, capacity * sizeof(uint32_t), kUntouched);
+	list.barrier({}, toSort, {});
+	sorter.Record(device, list);
+	list.barrier({}, toReadback, {});
+	return transfer.Readback(list, values, capacity * sizeof(uint32_t));
 }
 
 // Sorts on the GPU with a sorter of the given capacity and returns all `capacity` output values.
@@ -285,6 +313,162 @@ RHI_TEST(RadixSortRunsTwiceInOneList)
 
 			if (!MatchesStableSort(first, transfer.Read<uint32_t>(firstSorted, kCapacity)) ||
 			    !MatchesStableSort(second, transfer.Read<uint32_t>(secondSorted, kCapacity)))
+			{
+				std::cerr << "with " << combination.name << std::endl;
+				matches = false;
+			}
+		}
+		device.destroy(fence);
+		sorter.Destroy(device);
+	}
+	return matches;
+}
+
+// radix_sorter.h asks a caller to order only the buffers it can name. The sorter's own, which the first sort
+// wrote too, are its to order.
+RHI_TEST(RadixSortRunsTwiceWithOnlyBufferBarriers)
+{
+	constexpr uint32_t      kCapacity = 70'000;
+	const std::vector<Pair> first     = RandomPairs(kCapacity, 1, 0xFFFFFFFF);
+	const std::vector<Pair> second    = RandomPairs(3000, 2, 0x00FF00FF);
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device &device  = test.device;
+	bool    matches = true;
+
+	for (const Combination &combination : kCombinations)
+	{
+		RadixSorter sorter = CreateSorter(device, combination, kCapacity);
+		Fence       fence  = device.createFence(0, "sorted").value();
+
+		{
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList  list         = device.acquireCommandList(QueueType::Graphics, "sort");
+			const Buffer firstSorted  = RecordSortWithBufferBarriers(device, list, transfer, sorter, first, kCapacity, kCapacity);
+			const Buffer secondSorted = RecordSortWithBufferBarriers(device, list, transfer, sorter, second, 3000, kCapacity);
+			SubmitAndWait(device, list, fence);
+
+			if (!MatchesStableSort(first, transfer.Read<uint32_t>(firstSorted, kCapacity)) ||
+			    !MatchesStableSort(second, transfer.Read<uint32_t>(secondSorted, kCapacity)))
+			{
+				std::cerr << "with " << combination.name << std::endl;
+				matches = false;
+			}
+		}
+		device.destroy(fence);
+		sorter.Destroy(device);
+	}
+	return matches;
+}
+
+// All combinations sort alike, so what was selected shows only in the pipelines: how many there are, and their
+// labels, which are their entry points. With validation, destroyDevice names each one that is still live.
+RHI_TEST(RadixSortUsesTheRequestedMethodAndVariant)
+{
+	constexpr std::array<std::string_view, 11> kEntries{"writeSortArgs", "histogram", "histogramWaves", "scanBlocks", "scanBlocksWaves", "scanBlockSums",
+	                                                    "scanBlockSumsWaves", "addBlockOffsets", "scatterPairs", "scatterValues", "scatterPairsIntegrated"};
+	// In the order of kCombinations
+	const std::array<std::vector<std::string_view>, 4> selected{{
+	    {"writeSortArgs", "histogram", "scanBlocks", "scanBlockSums", "addBlockOffsets", "scatterPairs", "scatterValues"},
+	    {"writeSortArgs", "histogramWaves", "scanBlocksWaves", "scanBlockSumsWaves", "addBlockOffsets", "scatterPairs", "scatterValues"},
+	    {"writeSortArgs", "histogram", "scatterPairsIntegrated", "scatterValuesIntegrated"},
+	    {"writeSortArgs", "histogramWaves", "scatterPairsIntegrated", "scatterValuesIntegrated"},
+	}};
+
+	for (size_t i = 0; i < kCombinations.size(); ++i)
+	{
+		TestDevice test;
+		RHI_ASSERT(test.valid);
+		const uint64_t before = test.device.counters().pipelinesCreated;
+		// Left for destroyDevice
+		CreateSorter(test.device, kCombinations[i], 1000);
+		RHI_ASSERT_EQ(uint64_t(selected[i].size()), test.device.counters().pipelinesCreated - before);
+
+		std::string messages;
+		setMessageCallback([](MessageSeverity, std::string_view message, void *user) { static_cast<std::string *>(user)->append(message); }, &messages);
+		destroyDevice(test.device);
+		setMessageCallback(nullptr, nullptr);
+		test.valid = false;
+
+		if (TestDevice::kValidation)
+		{
+			for (std::string_view entry : kEntries)
+			{
+				const bool expected = std::ranges::find(selected[i], entry) != selected[i].end();
+				const bool live     = messages.find("\"" + std::string(entry) + "\"") != std::string::npos;
+				if (expected != live)
+				{
+					std::cerr << kCombinations[i].name << ": " << entry << (live ? " was created" : " was not created") << std::endl;
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+// The buffers of a sorter without room for anything are still valid, and its sort writes no value.
+RHI_TEST(RadixSortWithACapacityOfZeroSortsNothing)
+{
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device &device = test.device;
+
+	for (const Combination &combination : kCombinations)
+	{
+		Result<RadixSorter> sorter = RadixSorter::Create(device, 0, combination.method, combination.variant);
+		RHI_ASSERT(sorter.has_value());
+		Fence fence = device.createFence(0, "sorted").value();
+
+		{
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList list = device.acquireCommandList(QueueType::Graphics, "sort");
+			// The values buffer still holds one element
+			const Buffer readback = RecordSort(device, list, transfer, *sorter, {}, 0, 1);
+			SubmitAndWait(device, list, fence);
+#ifndef MSPLAT_ROJO_NULL
+			RHI_ASSERT_EQ(kUntouched, transfer.Read<uint32_t>(readback, 1)[0]);
+#endif
+		}
+		device.destroy(fence);
+		sorter->Destroy(device);
+	}
+	return true;
+}
+
+// Record also works on a compute list, which takes no barrier with a graphics stage.
+RHI_TEST(RadixSortRunsOnTheComputeQueue)
+{
+	constexpr uint32_t      kCount = 3000;
+	const std::vector<Pair> pairs  = RandomPairs(kCount, 7, 0xFFFFFFFF);
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device &device  = test.device;
+	bool    matches = true;
+
+	for (const Combination &combination : kCombinations)
+	{
+		RadixSorter sorter = CreateSorter(device, combination, kCount);
+		Fence       fence  = device.createFence(0, "sorted").value();
+
+		{
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList  list     = device.acquireCommandList(QueueType::Compute, "sort");
+			const Buffer readback = RecordSort(device, list, transfer, sorter, pairs, kCount, kCount);
+			list.end();
+			const std::array done{FenceValue{fence, 1}};
+			device.queue(QueueType::Compute).submit(std::array{list}, {}, done);
+			// A frame's work on other queues is joined into its graphics work
+			device.queue(QueueType::Graphics).submit({}, done);
+			device.endFrame();
+			device.wait({fence, 1}, UINT64_MAX);
+
+			if (!MatchesStableSort(pairs, transfer.Read<uint32_t>(readback, kCount)))
 			{
 				std::cerr << "with " << combination.name << std::endl;
 				matches = false;

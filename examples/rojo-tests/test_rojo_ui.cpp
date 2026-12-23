@@ -227,9 +227,9 @@ RHI_TEST(RojoRendererUiChoosesTransmittanceCulling)
 	RHI_ASSERT(panel.settings.technique == SplatTechnique::TransmittanceCulling);
 	Click(panel, ui, 42.0f, 337.0f);        // The left end of the chunk slider
 	RHI_ASSERT_EQ(uint32_t(1), panel.settings.transmittance.chunkCount);
-	Click(panel, ui, 42.0f, 360.0f);        // The left end of the threshold slider
-	RHI_ASSERT(panel.settings.transmittance.saturationThreshold < 0.05f);
-	RHI_ASSERT(panel.settings.transmittance.saturationThreshold >= 0.001f);
+	panel.settings.transmittance.saturationThreshold = 0.5f;
+	Click(panel, ui, 42.0f, 360.0f);        // The left end of the threshold slider, which is its smallest value
+	RHI_ASSERT(std::abs(panel.settings.transmittance.saturationThreshold - 0.001f) < 0.002f);
 	Click(panel, ui, 27.0f, 314.0f);
 	RHI_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
 	return true;
