@@ -1145,6 +1145,14 @@ class VulkanDevice final : public RefCounter<IRHIDevice>
 			fprintf(stdout, "Pipeline statistics queries unavailable; fragment invocation profiling disabled\n");
 		}
 
+		// Indirect draws may only use a nonzero firstInstance when this feature is enabled.
+		// Transmittance culling relies on it: each chunk's draw command starts at its first splat.
+		deviceFeatures.drawIndirectFirstInstance = supportedFeatures.drawIndirectFirstInstance;
+		if (!supportedFeatures.drawIndirectFirstInstance)
+		{
+			fprintf(stderr, "Warning: drawIndirectFirstInstance not supported; GPU-driven transmittance culling will not render correctly\n");
+		}
+
 		// Check if Vulkan 1.3 is supported (dynamic rendering is core in 1.3)
 		VkPhysicalDeviceProperties deviceProperties;
 		vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
