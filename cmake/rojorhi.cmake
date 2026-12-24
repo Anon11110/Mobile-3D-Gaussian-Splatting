@@ -7,9 +7,9 @@ if(ANDROID)
     message(FATAL_ERROR "MSPLAT_ENABLE_ROJORHI: RojoRHI v1.3.3 does not create a device on Android")
 endif()
 
-set(ROJORHI_DIR "${MSPLAT_ROOT}/third-party/rojo-rhi")
+set(ROJORHI_DIR "${MSPLAT_ROOT}/rojo-rhi")
 if(NOT EXISTS "${ROJORHI_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR "RojoRHI not found. Run: git submodule update --init third-party/rojo-rhi")
+    message(FATAL_ERROR "RojoRHI not found. Run: git submodule update --init rojo-rhi")
 endif()
 
 if(WIN32 AND NOT DEFINED ROJORHI_BACKEND)
