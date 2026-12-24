@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -283,6 +284,10 @@ class SplatLoader::Impl
 			LOG_WARNING("Ignoring {} f_rest properties that do not form an SH degree", restCount);
 		}
 		const uint32_t shCoeffsPerSplat = perChannel * 3;
+		if (shCoeffsPerSplat > 0 && numSplats > UINT32_MAX / shCoeffsPerSplat)
+		{
+			throw SplatLoaderException(container::string("PLY file has too many splats for its SH degree: ") + std::to_string(numSplats).c_str());
+		}
 
 #ifdef MSPLAT_USE_STD_CONTAINERS
 		auto data = std::make_shared<SplatSoA>();

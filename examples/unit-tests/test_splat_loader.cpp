@@ -33,8 +33,9 @@ struct TempFile
 	}
 };
 
-// Writes a binary PLY with restCount f_rest properties; all other properties are zero
-bool WriteShTestPly(const std::filesystem::path &path, uint32_t restCount)
+// Writes a binary PLY with restCount f_rest properties; all other properties are zero. The header can claim
+// more vertices than the SH_TEST_SPLATS in the file.
+bool WriteShTestPly(const std::filesystem::path &path, uint32_t restCount, uint32_t vertexCount = SH_TEST_SPLATS)
 {
 	std::vector<std::string> properties = {"x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"};
 	const size_t             restBegin  = properties.size();
@@ -49,7 +50,7 @@ bool WriteShTestPly(const std::filesystem::path &path, uint32_t restCount)
 	}
 
 	std::ofstream file(path, std::ios::binary);
-	file << "ply\nformat binary_little_endian 1.0\nelement vertex " << SH_TEST_SPLATS << "\n";
+	file << "ply\nformat binary_little_endian 1.0\nelement vertex " << vertexCount << "\n";
 	for (const auto &name : properties)
 	{
 		file << "property float " << name << "\n";
@@ -76,7 +77,7 @@ bool CheckShLoad(uint32_t fileCount, uint32_t degree)
 	const uint32_t restCount = ((degree + 1) * (degree + 1) - 1) * 3;
 	const auto     stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
 	const auto     plyPath   = std::filesystem::temp_directory_path() /
-	                     ("msplat_sh_rest_" + std::to_string(fileCount) + "_" + std::to_string(stamp) + ".ply");
+	                           ("msplat_sh_rest_" + std::to_string(fileCount) + "_" + std::to_string(stamp) + ".ply");
 	const TempFile tempFile{plyPath};
 
 	if (!WriteShTestPly(plyPath, fileCount))
@@ -242,6 +243,31 @@ TEST(splat_loader_sh_degree_3)
 TEST(splat_loader_sh_72_values)
 {
 	return CheckShLoad(72, 3);
+}
+
+// 45 coefficients for each of 100 million splats do not fit the 32-bit indices of fRest
+TEST(splat_loader_rejects_more_sh_than_fits)
+{
+	const auto     stamp   = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto     plyPath = std::filesystem::temp_directory_path() / ("msplat_sh_overflow_" + std::to_string(stamp) + ".ply");
+	const TempFile tempFile{plyPath};
+	if (!WriteShTestPly(plyPath, 45, 100'000'000))
+	{
+		LOG_WARNING("Failed to write {}", plyPath.string());
+		return false;
+	}
+
+	msplat::engine::SplatLoader loader;
+	try
+	{
+		loader.Load(plyPath).get();
+	}
+	catch (const std::exception &e)
+	{
+		// Before anything is allocated, so not the error about the missing data
+		return std::string(e.what()).find("too many splats") != std::string::npos;
+	}
+	return false;
 }
 
 // Destroys loaders at varying moments while their worker goes back to sleep after a load,
