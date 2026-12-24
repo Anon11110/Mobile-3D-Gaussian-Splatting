@@ -10,7 +10,7 @@ add_subdirectory(perf-tests)
 add_subdirectory(3dgs-renderer)
 
 # Add the RojoRHI port
-if(MSPLAT_ENABLE_ROJORHI)
-    add_subdirectory(rojo-tests)
+add_subdirectory(rojo-tests)
+if(APPLE OR WIN32)  # RojoRHI v1.3.3 presents on these only
     add_subdirectory(rojo-renderer)
 endif()

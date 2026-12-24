@@ -1,11 +1,5 @@
-# RojoRHI integration (optional, desktop only).
-#
-# The current RHI stays the default and is always built. MSPLAT_ENABLE_ROJORHI adds RojoRHI and the
-# targets that use it. ROJORHI_BACKEND selects metal4 (macOS default), d3d12 (Windows) or null.
-
-if(ANDROID)
-    message(FATAL_ERROR "MSPLAT_ENABLE_ROJORHI: RojoRHI v1.3.3 does not create a device on Android")
-endif()
+# RojoRHI and the targets that use it. ROJORHI_BACKEND selects metal4 (default on macOS), d3d12 (default
+# on Windows) or null, which runs the tests without a GPU.
 
 set(ROJORHI_DIR "${MSPLAT_ROOT}/rojo-rhi")
 if(NOT EXISTS "${ROJORHI_DIR}/CMakeLists.txt")
