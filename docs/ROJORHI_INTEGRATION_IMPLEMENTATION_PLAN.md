@@ -44,7 +44,8 @@ Requirements:
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC and a GPU with
   D3D12 feature level 12_2. D3D12 has been run on one GPU; see stage 5.
-- CMake 3.22.4 or newer, Python 3, the submodules, and Ninja for the commands above.
+- CMake 3.22.4 or newer (4.2 or newer for the Visual Studio 2026 generator), Python 3, the submodules, and
+  Ninja for the commands above.
 - Network access on the first configure, which downloads the Slang compiler and backend dependencies that
   the release pins (on Windows DXC too).
 
@@ -256,13 +257,19 @@ Remaining: the unchecked items above and Vulkan. Nothing has run with RojoRHI on
 - **Success Criteria**: The project builds on macOS and Windows without the Vulkan SDK or a DXC install, and
   its tests pass.
 - **Tests**: `rojo-tests` and `unit-tests`.
-- **Status**: In Progress
+- **Status**: Complete
 
 Done on macOS. 178 of 178 `rojo-tests` pass on Metal with validation and in Release, 185 of 185 on the null
 backend, and 72 of 72 unit tests pass. These ran before the last small fixes of commit `502c37c`, which touch
 the scripts and unit test files.
 
-Remaining: it has not yet been built on Windows.
+On Windows 11 (NVIDIA RTX 3080 Ti), a clean clone of commit `94b28b6` with no Vulkan SDK or DXC on the path:
+
+- 177 of 177 `rojo-tests` pass in Debug with validation and in Release, and 72 of 72 unit tests in both.
+- Visual Studio 2026 builds in Debug and Release and Ninja in Debug, with no compiler warnings from the
+  project's code.
+- Pictures of all three techniques differ from the stage 4 ones by at most 1 level of 255.
+- A window presented 300 frames in Debug and in Release without messages; what it showed was not looked at.
 
 ## Known differences from the current renderer
 - The port corrects a transposed projection Jacobian that the current renderer had; `archive/in-house-rhi`

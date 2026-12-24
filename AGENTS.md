@@ -24,7 +24,8 @@ are kept on the branch `archive/in-house-rhi`. Status, test results and limits a
 ## Building
 
 Needs CMake 3.22.4+, Python 3, the submodules (`git submodule update --init --recursive`) and, on the first
-configure, network access. macOS needs Xcode 26 and its Metal toolchain; Windows needs MSVC.
+configure, network access. macOS needs Xcode 26 and its Metal toolchain; Windows needs MSVC. The Visual
+Studio 2026 generator needs CMake 4.2+, and Ninja on Windows needs a Visual Studio developer prompt.
 
 ```sh
 python3 scripts/configure.py                  # Release; see --help for --build-type, --generator, --backend
