@@ -21,14 +21,24 @@ ctest --test-dir build-rojo --output-on-failure
 build-rojo/bin/rojo-renderer
 ```
 
-Run `rojo-renderer` from the repository root, or pass `--scene <file>`. Options: `--scene <file>`,
-`--camera px,py,pz,tx,ty,tz`, `--size`, `--frames`, `--capture file.ppm` (renders to a file without
-opening a window), `--orbit`, `--ui` / `--no-ui` (`--ui` needs `--capture`) and `--help`.
+Run `rojo-renderer` from the repository root, or pass `--scene <file>`; repeat it for several models.
+Options:
+
+- View and output: `--camera px,py,pz,tx,ty,tz`, `--size WxH`, `--frames N`, `--orbit`,
+  `--capture file.ppm` (renders to a file without opening a window), `--ui` / `--no-ui` (`--ui` needs
+  `--capture`), `--timings` (prints median GPU times at the end) and `--help`.
+- Technique: `--technique hardware|transmittance|compute`, and for transmittance culling `--chunks N`
+  and `--saturation-threshold X`.
+- Sort: `--sort gpu|cpu`, `--sort-method prescan|integrated`, `--sort-variant portable|subgroup` and
+  `--async`.
+
+The panel also switches technique and sort, and loads, places and removes models; it loads from a fixed
+list of files under `assets/splats/`.
 
 Requirements:
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (D3D12).
-  On Windows, D3D12 has been run on one GPU; see stage 5.
+  On Windows, D3D12 has been run on one GPU, and not yet with every technique; see stage 5.
 - The dependencies of the normal build, including the Vulkan SDK and the other submodules. The
   current renderer is configured in the same build tree.
 - Network access on the first configure, which downloads the Slang compiler, backend dependencies
@@ -43,8 +53,10 @@ selected backend. To package them for Vulkan, run this from the repository root:
 ```sh
 python3 third-party/rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
     --module-dir third-party/rojo-rhi/Shaders/RojoRHI -I shaders/slang --target vulkan --out <dir> \
-    shaders/slang/RadixSort.slang shaders/slang/SplatPrecompute.slang \
-    shaders/slang/SplatRaster.slang shaders/slang/TestSquares.slang
+    shaders/slang/ComputeRaster.slang shaders/slang/ComputeRasterComposite.slang \
+    shaders/slang/RadixSort.slang shaders/slang/RadixSortWaves.slang \
+    shaders/slang/SplatPrecompute.slang shaders/slang/SplatRaster.slang \
+    shaders/slang/TransmittanceRaster.slang shaders/slang/TestSquares.slang
 ```
 
 `<slangc>` is the compiler CMake downloads, under `<build>/_deps/starter_slang-*/bin/`. On Windows it
@@ -118,26 +130,50 @@ CMake build has one. The current renderer keeps its own ImGui; the two never lin
 - **Success Criteria**: Each path matches the in-house RHI's output for the same technique.
 - **Tests**: Image comparison of each technique with its own reference image; sort tests on every
   variant.
-- **Status**: Not Started
+- **Status**: Complete on Metal. D3D12 is covered in stage 5.
 
-The current renderer's techniques were checked on Vulkan on an NVIDIA RTX 3080 Ti. Each needs its own
-reference image because, in the current renderer too, transmittance culling and compute raster differ
-from the hardware path by about 41 dB PSNR.
+Every technique that works in the current renderer is ported. Results on an Apple M3 Max; comparisons
+with the current renderer apply the projection correction to it (see Known differences).
 
-What some techniques need:
+- Tests at commit `af08f82`: 178 `rojo-tests` pass on Metal with API and shader validation and 178 in
+  Release; 185 pass on the null backend.
+- Transmittance culling splits the render pass: a stencil-only pass between chunks samples the colour
+  texture. It is faster than the hardware path: 3.9 instead of 5.1 ms a frame on view A of `flowers_1`
+  (A to E name five still views of it) and 4.7 instead of 6.0 ms on train. It differs from the hardware
+  path by 35.6 to 43.5 dB PSNR, as it does in the current renderer.
+- Integrated-scan and subgroup sorts: written to be correct for any wave size. They bring no gain on
+  this GPU, so the wave-free prescan sort stays the default.
+- Compute raster matches the current renderer's to 65 to 73 dB; one close-up view reaches only 52.5 dB,
+  because both pack the inverse covariance to 16 bits, which distorts needle-thin splats. Its buffers,
+  about 290 MB for `flowers_1`, are made when it is first used.
+- CPU sort: the image equals the port's GPU sort to 89 dB or better, and the current renderer's CPU
+  sort to 64 to 70 dB. A sort takes about 30 ms on a worker thread, so in a moving window the order is
+  about 7 frames old; frame times stay about 5.1 ms.
+- GPU timings: `--timings` prints the median GPU time of each pass, and the panel shows the times
+  smoothed. At 1280x720, for `flowers_1` / train:
 
-- **Multiple models per scene**: the port handles one model per scene, while the current renderer can
-  load, remove and transform several; that must be ported too.
-- **Wave (subgroup) operations**, which RojoRHI v1.3.3 does not promise. The scatter shaders of both
-  integrated-scan sort variants, including the one called portable, use them, sized for 32 lanes. So do
-  the subgroup histogram and prefix scan of the wave-optimised sort, and compute raster's preprocess
-  shader, which also uses `half`. Only the prescan portable sort is wave-free, and it is the one ported.
-- **Transmittance culling** needs to read the colour attachment in the pass that writes it. RojoRHI
-  v1.3.3 offers no such read. The plan is to split the render pass instead, at the cost of extra pass
-  boundaries. It is not done yet.
-- **The CPU sort backend** needs `splat_raster.vert.hlsl` ported and a per-frame upload of sorted
-  indices. For transmittance culling it also needs ascending order, which the current CPU backend does
-  not provide.
+  | Technique             | GPU time (ms) | Share of precompute and sort |
+  |-----------------------|---------------|------------------------------|
+  | Hardware              | 5.0 / 6.1     | 7% / 11%                     |
+  | Transmittance culling | 3.7 / 4.6     | 7% / 13%                     |
+  | Compute raster        | 5.7 / 11.9    | 35% / 48%                    |
+
+  These were measured before a faster tile sort, which saves compute raster 0.4 ms on `flowers_1` and
+  1.3 ms on train.
+- Several models: repeat `--scene`, or load, remove, move, rotate and scale them in the panel.
+  `flowers_1` plus a moved, turned and scaled train matches the current renderer to 71 to 73 dB with
+  hardware drawing. The other techniques were not compared with it for two models.
+- Async compute is off by default, as in the current renderer. Frame times without and with it, in
+  Release at 1280x720, offscreen, median of 3:
+
+  | Technique             | `flowers_1` (ms) | train (ms) |
+  |-----------------------|------------------|------------|
+  | Hardware              | 5.0 to 3.2       | 5.9 to 3.9 |
+  | Transmittance culling | 3.9 to 3.2       | 4.7 to 3.9 |
+
+  The picture is then one frame behind the camera and about 30 to 90 MB more memory is used. It has no
+  effect with compute raster or the CPU sort. In a window most cases sit at the display's 120 Hz limit
+  either way.
 
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.
@@ -174,13 +210,43 @@ Results for stage 3 at commit `89af52b`, same machine, with no source changes:
 - Not checked: the ImGui panel, `--orbit`, and resize, minimise and manual close with a scene
   loaded; other GPUs.
 
-Remaining: the unchecked items above, stage 4 on D3D12, and Vulkan. Nothing has
-run with RojoRHI on Vulkan or Android.
+Results for stage 4, same GPU. At commit `d815437`, which has transmittance culling and the sort
+variants:
+
+- 88 of 88 `rojo-tests` pass in Debug with validation, in Release, with GPU-based validation and on
+  WARP, with no build warnings.
+- The wave sorts also pass on WARP at fixed lane counts of 4, 8, 16, 32, 64 and 128, set with a
+  temporary shader attribute that is not committed.
+
+At commit `847c185`, with the current renderer on Vulkan and the projection correction applied to it:
+
+- Hardware path: views A, B and C 70.3, 70.0 and 70.8 dB; D and E 65.1 and 68.8 dB; train (iteration
+  30000) 63.0 dB.
+- Transmittance culling in both renderers: views A and D 63.5 and 60.3 dB, largest difference 8 of 255.
+- Culling against no culling: 41.4 dB (A) and 35.5 dB (D) in the port, 41.5 and 35.5 dB in the current
+  renderer.
+- WARP against the GPU, view A: 55.7 dB, and 49.7 dB with culling (largest difference 17).
+- Median frame time without a window, without and with culling: `flowers_1` view A 1.03 and 1.01 ms
+  (no measurable change), view D 1.95 and 1.65 ms, train 2.39 and 2.00 ms.
+
+Nothing after `d815437` has run on Windows yet: compute raster, CPU sort, GPU timings, several models
+and async compute.
+
+Remaining: those, the unchecked items above, and Vulkan. Nothing has run with RojoRHI on Vulkan.
 
 ## Known differences from the current renderer
-- Pipeline statistics and heap usage are not available.
-- Wave operations compile, but RojoRHI v1.3.3 does not promise them. Precompute therefore compacts
-  each workgroup with groupshared atomics.
+- The port corrects a transposed projection Jacobian that the published current renderer still has;
+  the correction to the current renderer is not merged. Against the uncorrected renderer the port
+  differs: views A to E 38.9, 37.2, 38.3, 27.3 and 35.5 dB, train 26.4 dB. With the same correction in
+  both, they match at 63.7 to 69.8 dB (M3 Max).
+- Pipeline statistics, heap usage and compute raster's transmittance statistics are not available.
+- Compute raster always sorts with the portable prescan sort, whatever `--sort-method` and
+  `--sort-variant` say.
+- With the CPU sort, transmittance culling draws nearest first. The current renderer's CPU sort gives
+  it the wrong order, farthest first.
+- The integrated-scan and subgroup sorts use wave operations, which RojoRHI v1.3.3 does not promise in
+  its docs; the API levels it requires provide what they use (Metal Apple7, D3D12 feature level 12_2,
+  Vulkan 1.4). Precompute and compute raster use atomics instead.
 - In precompute, the last workgroup no longer writes the indirect arguments. A separate one-group
   dispatch does.
 - An empty sort stays empty. The current renderer's compute raster path forces at least one element.
@@ -191,11 +257,12 @@ run with RojoRHI on Vulkan or Android.
   (RojoRHI's buffer address type) reaches 512 MiB. A larger scene with SH needs the SH buffer (96 bytes
   per splat, read only by the SH evaluation) to be split.
 
-## Notes for later stages
+## Porting notes
 - The renderer passes `Camera`'s projection matrix unchanged (`[1][1]` negative) with a negative
   `focal[1]`. RojoRHI's clip space has +y up, and the image is meant to have world +y at the bottom,
   as in the current renderer.
-- Chunked draws (used only by transmittance culling) must pass their first instance through the root
-  block (per-draw shader parameters) or `drawId`, or every chunk draws the first chunk's splats.
-- The compute raster path needs a fullscreen pass to reach the swapchain: there is no scaled blit, and
+- Since `instanceIndex` excludes `firstInstance`, the chunked draws of transmittance culling pass the
+  chunk number in the root block (per-draw shader parameters), and the vertex shader reads the chunk's
+  first instance from the draw arguments.
+- Compute raster reaches the swapchain through a fullscreen pass: there is no scaled blit, and
   swapchain images can only be colour attachments.
