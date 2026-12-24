@@ -37,6 +37,7 @@ class VulkanBuffer final : public RefCounter<IRHIBuffer>
 	size_t        size;
 	void         *mappedData;
 	bool          isPersistentlyMapped;
+	bool          isReadback;
 	IndexType     indexType;        // Store index type for index buffers
 
   public:

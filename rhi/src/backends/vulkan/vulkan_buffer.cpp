@@ -7,7 +7,7 @@ namespace rhi::vulkan
 {
 
 VulkanBuffer::VulkanBuffer(VmaAllocator allocator, const BufferDesc &desc) :
-    allocator(allocator), buffer(VK_NULL_HANDLE), allocation(VK_NULL_HANDLE), size(desc.size), mappedData(nullptr), isPersistentlyMapped(false), indexType(desc.indexType)
+    allocator(allocator), buffer(VK_NULL_HANDLE), allocation(VK_NULL_HANDLE), size(desc.size), mappedData(nullptr), isPersistentlyMapped(false), isReadback(desc.resourceUsage == ResourceUsage::Readback), indexType(desc.indexType)
 {
 	// Create buffer info
 	VkBufferCreateInfo bufferInfo{};
@@ -111,6 +111,7 @@ VulkanBuffer::VulkanBuffer(VulkanBuffer &&other) noexcept :
     size(other.size),
     mappedData(other.mappedData),
     isPersistentlyMapped(other.isPersistentlyMapped),
+    isReadback(other.isReadback),
     indexType(other.indexType)
 {
 	other.allocator            = VK_NULL_HANDLE;
@@ -136,6 +137,7 @@ VulkanBuffer &VulkanBuffer::operator=(VulkanBuffer &&other) noexcept
 		size                 = other.size;
 		mappedData           = other.mappedData;
 		isPersistentlyMapped = other.isPersistentlyMapped;
+		isReadback           = other.isReadback;
 		indexType            = other.indexType;
 
 		other.allocator            = VK_NULL_HANDLE;
@@ -150,14 +152,15 @@ VulkanBuffer &VulkanBuffer::operator=(VulkanBuffer &&other) noexcept
 
 void *VulkanBuffer::Map()
 {
-	if (mappedData != nullptr)
-	{
-		return mappedData;
-	}
-
-	if (vmaMapMemory(allocator, allocation, &mappedData) != VK_SUCCESS)
+	if (mappedData == nullptr && vmaMapMemory(allocator, allocation, &mappedData) != VK_SUCCESS)
 	{
 		throw std::runtime_error("Failed to map buffer memory");
+	}
+
+	// Non-coherent memory can hold stale data on the CPU side after a GPU write
+	if (isReadback)
+	{
+		vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
 	}
 
 	return mappedData;
