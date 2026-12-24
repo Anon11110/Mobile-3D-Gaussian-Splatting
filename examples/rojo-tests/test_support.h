@@ -10,6 +10,14 @@
 namespace msplat::rojo::test
 {
 
+// While pipelines are recorded, Metal does not cache the compiled shaders, and the tests, which create the same passes
+// many times, compile them each time. Direct3D 12 reuses the recorded ones.
+#ifdef __APPLE__
+inline constexpr bool kRecordPipelines = false;
+#else
+inline constexpr bool kRecordPipelines = true;
+#endif
+
 // Owns a validating device for one test; the tests create few enough objects to destroy by hand.
 struct TestDevice
 {
@@ -18,7 +26,7 @@ struct TestDevice
 
 	explicit TestDevice(uint32_t framesInFlight = 3, bool scopeTimings = false, bool validation = kValidation)
 	{
-		rojoRHI::Result<rojoRHI::Device> created = rojoRHI::createDevice({.validation = validation, .scopeTimings = scopeTimings, .framesInFlight = framesInFlight, .label = "rojo-tests"});
+		rojoRHI::Result<rojoRHI::Device> created = rojoRHI::createDevice({.validation = validation, .scopeTimings = scopeTimings, .framesInFlight = framesInFlight, .label = "rojo-tests", .pipelineCacheData = kRecordPipelines});
 		if (!created)
 		{
 			std::cerr << "createDevice: " << created.error().message << std::endl;
