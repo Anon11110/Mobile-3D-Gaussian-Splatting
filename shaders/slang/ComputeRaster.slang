@@ -7,11 +7,17 @@ import SplatProjection;
 
 static const uint GROUP_SIZE = 256;
 static const uint TILE_SIZE = 16;
-// Splats add no instances once the counter is this far, so that it does not wrap. Threads that read it at the same
-// moment still add RESERVE_SIZE each at most, for which 3 * 2^30 is left: that of 786,432 threads. The same number
-// as ComputeRaster::kMaxTileInstances.
+// No instances are reserved once the counter is this far, so that it does not wrap. A reservation is for a piece of a
+// large splat or for all small splats of a thread group, RESERVE_SIZE instances at most. Threads that read the counter
+// at the same moment still add that much each at most, for which 3 * 2^30 is left: that of 786,432 threads. The same
+// number as ComputeRaster::kMaxTileInstances.
 static const uint INSTANCE_LIMIT = 1u << 30;
 static const uint RESERVE_SIZE = 4096;
+// A splat with at most this many tiles is small, and its group reserves for it. A whole group of them takes no more
+// than RESERVE_SIZE.
+static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / GROUP_SIZE;
+// What a refused reservation gives. No reserved instance is as high.
+static const uint NOT_RESERVED = 0xffffffffu;
 
 // Matches Gaussian2D in src/rojo/compute_raster.h: one splat in pixels, y down.
 struct Gaussian2D
@@ -174,28 +180,55 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     return true;
 }
 
-// One instance for every tile the splat's box touches, row by row. Up to RESERVE_SIZE of them are next to each other.
-void emitInstances(PreprocessRoot root, uint splatIndex, Gaussian2D gaussian)
+// The tiles a splat's box touches, from `first` to `last`. A count of 0 when it misses the target.
+struct TileBox
 {
-    int2 first = max(int2(floor((gaussian.screenPos - gaussian.radius) / float(TILE_SIZE))), int2(0, 0));
-    int2 last = min(int2(floor((gaussian.screenPos + gaussian.radius) / float(TILE_SIZE))), int2(root.tileCount) - 1);
-    if (first.x > last.x || first.y > last.y)
-    {
-        return;
-    }
+    int2 first;
+    int2 last;
+    uint count;
+};
 
-    uint count = uint(last.x - first.x + 1) * uint(last.y - first.y + 1);
-    uint depthKey = floatToSortableUint(gaussian.depth, 1); // Nearest first
-    int2 tile = first;
-    for (uint begin = 0; begin < count; begin += RESERVE_SIZE)
+TileBox touchedTiles(PreprocessRoot root, Gaussian2D gaussian)
+{
+    TileBox box = {};
+    box.first = max(int2(floor((gaussian.screenPos - gaussian.radius) / float(TILE_SIZE))), int2(0, 0));
+    box.last = min(int2(floor((gaussian.screenPos + gaussian.radius) / float(TILE_SIZE))), int2(root.tileCount) - 1);
+    if (box.first.x <= box.last.x && box.first.y <= box.last.y)
     {
-        // An addition of 0 reads the counter: an ordinary load would race with the additions of other threads
-        if (rojoRHI::atomicAdd(root.counter, 0, 0) >= INSTANCE_LIMIT)
+        box.count = uint(box.last.x - box.first.x + 1) * uint(box.last.y - box.first.y + 1);
+    }
+    return box;
+}
+
+// Adds `count` instances, RESERVE_SIZE at most, to the counter and returns the first, or NOT_RESERVED at the limit.
+uint reserveInstances(PreprocessRoot root, uint count)
+{
+    // An addition of 0 reads the counter: an ordinary load would race with the additions of other threads
+    if (rojoRHI::atomicAdd(root.counter, 0, 0) >= INSTANCE_LIMIT)
+    {
+        return NOT_RESERVED;
+    }
+    return rojoRHI::atomicAdd(root.counter, 0, count);
+}
+
+// One instance for every tile of the box, row by row. A small splat's are all next to each other, from `smallFirst`
+// on. A large one reserves its own here, up to RESERVE_SIZE next to each other.
+void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBox box, uint smallFirst)
+{
+    uint depthKey = floatToSortableUint(depth, 1); // Nearest first
+    int2 tile = box.first;
+    for (uint begin = 0; begin < box.count; begin += RESERVE_SIZE)
+    {
+        uint reserved = min(box.count - begin, RESERVE_SIZE);
+        uint instance = smallFirst;
+        if (box.count > SMALL_SPLAT_TILES)
+        {
+            instance = reserveInstances(root, reserved);
+        }
+        if (instance == NOT_RESERVED)
         {
             return;
         }
-        uint reserved = min(count - begin, RESERVE_SIZE);
-        uint instance = rojoRHI::atomicAdd(root.counter, 0, reserved);
         // Those that do not fit are counted all the same, which is how the CPU learns of the room to make. After
         // one of them no other fits, as the counter only grows.
         uint end = min(instance + reserved, root.capacity);
@@ -204,58 +237,96 @@ void emitInstances(PreprocessRoot root, uint splatIndex, Gaussian2D gaussian)
             rojoRHI::store<uint2>(root.pairs, instance, uint2(depthKey, instance));
             rojoRHI::store<uint>(root.tiles, instance, uint(tile.y) * root.tileCount.x + uint(tile.x));
             rojoRHI::store<uint>(root.splats, instance, splatIndex);
-            if (++tile.x > last.x)
+            if (++tile.x > box.last.x)
             {
-                tile = int2(first.x, tile.y + 1);
+                tile = int2(box.first.x, tile.y + 1);
             }
         }
     }
 }
 
-void preprocess<let shDegree : int>(uint splatIndex)
+groupshared uint sSmallCount; // Instances of the group's small splats
+groupshared uint sSmallFirst; // The first of them, or NOT_RESERVED
+
+// So that fewer atomics meet on the counter, small splats reserve once per thread group: each takes its place among
+// them with a groupshared atomic, and the first thread reserves their sum.
+void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
 {
     PreprocessRoot root = rojoRHI::root<PreprocessRoot>();
-    if (splatIndex >= root.splatCount)
+
+    // Cleared before any thread adds to it
+    if (threadIndex == 0)
     {
-        return;
+        sSmallCount = 0;
     }
+    GroupMemoryBarrierWithGroupSync();
 
     Gaussian2D gaussian = {};
     gaussian.screenPos = float2(-10000.0, -10000.0); // What a culled splat keeps
-    bool visible = projectSplat<shDegree>(root, splatIndex, gaussian);
-    rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
-    if (visible)
+    TileBox box = {};                                // No tiles, unless the splat is visible
+    if (splatIndex < root.splatCount)
     {
-        emitInstances(root, splatIndex, gaussian);
+        bool visible = projectSplat<shDegree>(root, splatIndex, gaussian);
+        rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
+        if (visible)
+        {
+            box = touchedTiles(root, gaussian);
+        }
     }
+
+    uint offset = 0;
+    if (box.count > 0 && box.count <= SMALL_SPLAT_TILES)
+    {
+        InterlockedAdd(sSmallCount, box.count, offset);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (threadIndex == 0)
+    {
+        sSmallFirst = NOT_RESERVED;
+        // A group without small splats leaves the counter alone
+        if (sSmallCount > 0)
+        {
+            sSmallFirst = reserveInstances(root, sSmallCount);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // NOT_RESERVED stays as it is: with an offset added, it would wrap to the first instances
+    uint smallFirst = sSmallFirst;
+    if (smallFirst != NOT_RESERVED)
+    {
+        smallFirst += offset;
+    }
+    emitInstances(root, splatIndex, gaussian.depth, box, smallFirst);
 }
 
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
-void preprocessSh0(uint3 thread : SV_DispatchThreadID)
+void preprocessSh0(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex)
 {
-    preprocess<0>(thread.x);
+    preprocess<0>(thread.x, threadIndex);
 }
 
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
-void preprocessSh1(uint3 thread : SV_DispatchThreadID)
+void preprocessSh1(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex)
 {
-    preprocess<1>(thread.x);
+    preprocess<1>(thread.x, threadIndex);
 }
 
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
-void preprocessSh2(uint3 thread : SV_DispatchThreadID)
+void preprocessSh2(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex)
 {
-    preprocess<2>(thread.x);
+    preprocess<2>(thread.x, threadIndex);
 }
 
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
-void preprocessSh3(uint3 thread : SV_DispatchThreadID)
+void preprocessSh3(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex)
 {
-    preprocess<3>(thread.x);
+    preprocess<3>(thread.x, threadIndex);
 }
 
 // ---- The instances ----

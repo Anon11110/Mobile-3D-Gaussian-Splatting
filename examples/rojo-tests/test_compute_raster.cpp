@@ -837,6 +837,130 @@ std::vector<Image> RunFrames(Device &device, SplatRenderer &renderer, const Spla
 	return images;
 }
 
+// ---- Splats of many sizes ----
+
+using Instances = std::set<std::pair<uint32_t, uint32_t>>;        // (splat, tile)
+
+// A round splat whose box has this radius in pixels, found with the reference.
+Splat Boxed(const SplatFrame &frame, glm::vec2 pixel, float depth, float radius, glm::vec4 color)
+{
+	float sigma = radius / 3.0f;
+	for (int i = 0; i < 32; ++i)
+	{
+		Scene probe;
+		probe.Add(Round(frame, pixel, depth, sigma, color));
+		sigma *= radius / static_cast<float>(Project(probe, frame, 0, 0)->radius);
+	}
+	return Round(frame, pixel, depth, sigma, color);
+}
+
+// How a splat lies over the target, and the number of tiles its box then touches.
+struct BoxKind
+{
+	float    offset;        // Of the centre from a tile's corner
+	float    radius;
+	uint32_t tiles;
+	bool     above = false;        // Centred above the target, so that only the top row of tiles is touched
+};
+
+struct MixedScene
+{
+	Scene     scene;
+	Instances instances;
+};
+
+// For a target of 640 by 512 pixels, in thread groups of 256: the first has only splats of 16 tiles, the most a group
+// can reserve for; the third only splats that touch none or more than 16; the second and the last, which is partly
+// filled, every kind. Nothing when a box is not what it is meant to be.
+std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
+{
+	constexpr std::array kinds{BoxKind{8.0f, 4.0f, 1}, BoxKind{0.0f, 8.0f, 4}, BoxKind{8.0f, 16.0f, 9}, BoxKind{0.0f, 24.0f, 16},
+	                           BoxKind{0.0f, 120.0f, 16, true}, BoxKind{8.0f, 128.0f, 17, true}, BoxKind{8.0f, 32.0f, 25}, BoxKind{0.0f, 56.0f, 64}};
+	// Two more kinds: culled, and visible with a box that misses the target
+	constexpr uint32_t   kCulled = kinds.size(), kOffTarget = kinds.size() + 1;
+	constexpr std::array noneSmall{kCulled, kOffTarget, 6u, 7u};
+	const glm::vec4      color(1.0f, 1.0f, 1.0f, 0.5f);
+
+	MixedScene mixed;
+	for (uint32_t i = 0; i < 3 * 256 + 100; ++i)
+	{
+		const uint32_t group = i / 256;
+		const uint32_t kind  = group == 0 ? 3u : group == 2 ? noneSmall[i % noneSmall.size()] :
+		                                                      i % (kOffTarget + 1);
+		const bool     above = kind < kinds.size() && kinds[kind].above;
+		// Columns and rows that keep the boxes on the target. A splat centred above it takes only a column: its box is
+		// within the sides, and reaches past the top into the first row of tiles.
+		const uint32_t column = above ? 8 + i % 24 : 4 + i % 32, row = 4 + i * 7 % 24;
+		const float    depth = 3.0f + 0.001f * i;
+		if (kind == kCulled)
+		{
+			mixed.scene.Add(Round(frame, {320.0f, 256.0f}, -2.0f, 4.0f, color));
+		}
+		else if (kind == kOffTarget)
+		{
+			mixed.scene.Add(Boxed(frame, {-40.0f, kTile * row + 8.0f}, depth, 4.0f, color));
+		}
+		else
+		{
+			const BoxKind  &box = kinds[kind];
+			const glm::vec2 pixel(kTile * column + box.offset, box.above ? 8.0f - box.radius : kTile * row + box.offset);
+			mixed.scene.Add(Boxed(frame, pixel, depth, box.radius, color));
+		}
+
+		const std::optional<Expected> projected = Project(mixed.scene, frame, i, 0);
+		std::set<uint32_t>            tiles;
+		bool                          clear = true;        // Of the tiles' edges, so that the shader finds the same tiles
+		if (projected)
+		{
+			tiles = TouchedTiles(projected->screen, projected->radius, extent);
+			clear = TouchedTiles(projected->screen, projected->radius - 0.5, extent) == TouchedTiles(projected->screen, projected->radius + 0.5, extent);
+		}
+		if (!clear || projected.has_value() == (kind == kCulled) || tiles.size() != (kind < kinds.size() ? kinds[kind].tiles : 0u))
+		{
+			std::cerr << "splat " << i << " of kind " << kind << " touches " << tiles.size() << " tiles" << std::endl;
+			return std::nullopt;
+		}
+		for (uint32_t tile : tiles)
+		{
+			mixed.instances.emplace(i, tile);
+		}
+	}
+	return mixed;
+}
+
+// The first `count` instances are expected ones, each once and with its own index as the sort's value, and nothing
+// past them is written.
+bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]] const Instances &expected,
+                    [[maybe_unused]] uint32_t count)
+{
+#ifdef MSPLAT_ROJO_NULL
+	// The null backend writes nothing to check.
+	return true;
+#else
+	if (count > output.splats.size())
+	{
+		std::cerr << count << " instances cannot be in buffers that hold " << output.splats.size() << std::endl;
+		return false;
+	}
+	Instances seen;
+	for (uint32_t i = 0; i < output.splats.size(); ++i)
+	{
+		const std::pair instance{output.splats[i], output.tiles[i]};
+		const bool      right = i < count ?
+		                            expected.contains(instance) && seen.insert(instance).second &&
+		                                output.pairs[i] == glm::uvec2(std::bit_cast<uint32_t>(output.gaussians[instance.first].depth) | 0x80000000u, i) :
+		                            instance.first == kUntouched && instance.second == kUntouched && output.pairs[i] == glm::uvec2(kUntouched);
+		if (!right)
+		{
+			std::cerr << "instance " << i << " of " << count << " is splat " << instance.first << " in tile " << instance.second
+			          << ", with the depth key " << output.pairs[i].x << " and the value " << output.pairs[i].y << std::endl;
+			return false;
+		}
+	}
+	return true;
+#endif
+}
+
 SplatSettings Technique(SplatTechnique technique)
 {
 	return {.technique = technique};
@@ -1240,6 +1364,72 @@ ROJO_TEST(ComputePreprocessStaysWithinItsRoom)
 	return true;
 }
 
+// Splats of up to 16 tiles share their thread group's reservation, larger ones reserve for themselves. Two splats on
+// the same instances would leave some of the expected ones out.
+ROJO_TEST(ComputePreprocessListsSmallAndLargeSplatsOfAGroup)
+{
+	const Extent2D   extent{640, 512};
+	const SplatFrame frame = MakeFrame(extent);
+	const auto       mixed = MixedSizes(frame, extent);
+	ROJO_ASSERT(mixed.has_value());
+	const uint32_t wanted = static_cast<uint32_t>(mixed->instances.size());
+
+	const auto output = RunPreprocess(mixed->scene, frame, 0, extent, wanted + 100, wanted + 100);
+	ROJO_ASSERT(output.has_value());
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT_EQ(wanted, output->counter);
+#endif
+	ROJO_ASSERT(HoldsInstances(*output, mixed->instances, wanted));
+	return true;
+}
+
+// The same splats with room for fewer: all are counted, and the instances that are there are whole.
+ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
+{
+	const Extent2D   extent{640, 512};
+	const SplatFrame frame = MakeFrame(extent);
+	const auto       mixed = MixedSizes(frame, extent);
+	ROJO_ASSERT(mixed.has_value());
+	const uint32_t wanted = static_cast<uint32_t>(mixed->instances.size());
+
+	for (uint32_t room : {100u, wanted / 2})
+	{
+		const auto output = RunPreprocess(mixed->scene, frame, 0, extent, room, wanted + 100);
+		ROJO_ASSERT(output.has_value());
+#ifndef MSPLAT_ROJO_NULL
+		ROJO_ASSERT_EQ(wanted, output->counter);
+#endif
+		ROJO_ASSERT(HoldsInstances(*output, mixed->instances, room));
+	}
+
+	// One group of splats of 16 tiles: the room ends inside one of them, in whatever order they take their places
+	const Splat square = Boxed(frame, {320.0f, 256.0f}, 3.0f, 24.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	Scene       small;
+	for (uint32_t i = 0; i < 256; ++i)
+	{
+		small.Add(square);
+	}
+	const std::optional<Expected> projected = Project(small, frame, 0, 0);
+	ROJO_ASSERT(projected.has_value());
+	const std::set<uint32_t> tiles = TouchedTiles(projected->screen, projected->radius, extent);
+	ROJO_ASSERT_EQ(size_t(16), tiles.size());
+	Instances instances;
+	for (uint32_t i = 0; i < small.Count(); ++i)
+	{
+		for (uint32_t tile : tiles)
+		{
+			instances.emplace(i, tile);
+		}
+	}
+	const auto output = RunPreprocess(small, frame, 0, extent, 100, 4096 + 100);
+	ROJO_ASSERT(output.has_value());
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT_EQ(uint32_t(4096), output->counter);
+#endif
+	ROJO_ASSERT(HoldsInstances(*output, instances, 100));
+	return true;
+}
+
 // A frame that runs out draws what fits. The count of the first frame comes back for the fifth, which makes
 // room for twice as many and draws all of them.
 ROJO_TEST(ComputeMakesRoomAfterRunningOut)
@@ -1409,16 +1599,25 @@ ROJO_TEST(ComputeRendererReportsAFailedResizeBetweenFrames)
 	return true;
 }
 
-// More instances than the counter holds: 270,000 splats that each touch the 16,384 tiles of the target.
+// More instances than the counter holds: 270,080 splats that each touch the 16,384 tiles of the target. After them
+// come splats of one tile, in groups of their own, which must write nothing when they are refused. That they are
+// relies on the GPU starting the groups of a dispatch roughly in order, which no API promises: the limit is reached
+// after about a quarter of the covers.
 ROJO_TEST(ComputeInstanceCounterDoesNotWrap)
 {
 	const Extent2D   extent{2048, 2048};
-	const SplatFrame frame = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
-	const Splat      cover = Round(frame, {1024.0f, 1024.0f}, 4.0f, 1000.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	const SplatFrame frame  = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
+	const Splat      cover  = Round(frame, {1024.0f, 1024.0f}, 4.0f, 1000.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	const Splat      dot    = Round(frame, {1032.0f, 1032.0f}, 4.0f, 1.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	const uint32_t   covers = 270'080;        // Whole thread groups
 	Scene            scene;
-	for (uint32_t i = 0; i < 270'000; ++i)
+	for (uint32_t i = 0; i < covers; ++i)
 	{
 		scene.Add(cover);
+	}
+	for (uint32_t i = 0; i < 1024; ++i)
+	{
+		scene.Add(dot);
 	}
 	const uint32_t room   = 1000;
 	const auto     output = RunPreprocess(scene, frame, 0, extent, room, room + 10);
@@ -1429,7 +1628,7 @@ ROJO_TEST(ComputeInstanceCounterDoesNotWrap)
 	ROJO_ASSERT(output->counter < 3 * ComputeRaster::kMaxTileInstances);
 	for (uint32_t i = 0; i < room; ++i)
 	{
-		ROJO_ASSERT(output->splats[i] < scene.Count() && output->tiles[i] < 128 * 128);
+		ROJO_ASSERT(output->splats[i] < covers && output->tiles[i] < 128 * 128);
 		ROJO_ASSERT_EQ(i, output->pairs[i].y);
 	}
 	ROJO_ASSERT_EQ(kUntouched, output->splats[room]);
