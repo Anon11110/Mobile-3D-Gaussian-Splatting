@@ -292,9 +292,17 @@ On Windows 11 (NVIDIA RTX 3080 Ti), a clean clone of commit `94b28b6` with no Vu
 - `SplatPrecompute::MaxSplats` reports the scene size limit for a device and SH degree, and the caller
   must check it. On D3D12 it is 5,592,405 splats with SH and 11,184,810 without, because one `Addr`
   (RojoRHI's buffer address type) reaches 512 MiB. A larger scene with SH needs the SH buffer (96 bytes
-  per splat, read only by the SH evaluation) to be split.
+  per splat, read only by the SH evaluation) to be split. The limit and the sorter's also respect the
+  device's largest buffer size; a scene that does not fit is refused with a message.
 
 ## Porting notes
+- Pipeline recording is off on Metal (`pipelineCacheData = false`). While RojoRHI records pipelines, Metal
+  does not keep the compiled shaders in the system's cache, so every start compiles them again. On an M3 Max,
+  creating the passes takes about 60 ms from the second start on instead of about 275 ms. D3D12 keeps the
+  default, which reuses recorded pipelines when passes are rebuilt.
+- With that setting, the first frame shows earlier than the current renderer's on an M3 Max (median of 6
+  starts, shaders cached): `flowers_1` 577 against 743 ms, kitchen 181 against 387 ms, train 1062 against
+  1213 ms. The first start after a shader change takes about 0.2 s longer.
 - The renderer passes `Camera`'s projection matrix unchanged (`[1][1]` negative) with a negative
   `focal[1]`. RojoRHI's clip space has +y up, and the image is meant to have world +y at the bottom,
   as in the current renderer.
