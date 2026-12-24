@@ -161,7 +161,7 @@ These figures are for the in-house renderer, not for RojoRHI, which has not run 
 | `rojo-renderer` (RojoRHI, optional) | macOS on Metal, Windows on D3D12 |
 
 - On macOS it has every rendering technique that works in the in-house renderer.
-- On Windows, D3D12 has been run on one GPU. Compute rasterization, the CPU sort, GPU timings, multi-model scenes and async compute have not run there yet, and the ImGui panel and `--orbit` have not been checked.
+- On Windows, D3D12 has every technique too, and its tests pass; it has been run on one GPU only.
 - It has not run on Vulkan, Linux or Android. Only the in-house RHI covers those.
 
 ### Build, Test and Run

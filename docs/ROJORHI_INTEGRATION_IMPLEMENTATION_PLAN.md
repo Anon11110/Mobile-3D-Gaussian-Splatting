@@ -38,7 +38,7 @@ list of files under `assets/splats/`.
 Requirements:
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (D3D12).
-  On Windows, D3D12 has been run on one GPU, and not yet with every technique; see stage 5.
+  On Windows, D3D12 has been run on one GPU; see stage 5.
 - The dependencies of the normal build, including the Vulkan SDK and the other submodules. The
   current renderer is configured in the same build tree.
 - Network access on the first configure, which downloads the Slang compiler, backend dependencies
@@ -207,8 +207,8 @@ Results for stage 3 at commit `89af52b`, same machine, with no source changes:
 - GPU-based validation and WARP are CMake options, set when configuring:
   `-DROJORHI_D3D12_DEBUG=gbv` and `-DROJORHI_D3D12_ADAPTER=warp`. As environment variables they have
   no effect.
-- Not checked: the ImGui panel, `--orbit`, and resize, minimise and manual close with a scene
-  loaded; other GPUs.
+- A later run found the ImGui panel, `--orbit`, and resize, minimise and close with a scene loaded
+  working; what the window shows after a resize was not seen. Other GPUs are not checked.
 
 Results for stage 4, same GPU. At commit `d815437`, which has transmittance culling and the sort
 variants:
@@ -229,10 +229,20 @@ At commit `847c185`, with the current renderer on Vulkan and the projection corr
 - Median frame time without a window, without and with culling: `flowers_1` view A 1.03 and 1.01 ms
   (no measurable change), view D 1.95 and 1.65 ms, train 2.39 and 2.00 ms.
 
-Nothing after `d815437` has run on Windows yet: compute raster, CPU sort, GPU timings, several models
-and async compute.
+At commit `ec3bd7b`, which has all of stage 4:
 
-Remaining: those, the unchecked items above, and Vulkan. Nothing has run with RojoRHI on Vulkan.
+- 177 of 177 `rojo-tests` pass in Debug with validation, in Release and on WARP. With GPU-based
+  validation nothing failed either; the full run passed the time limit, so the rest ran one by one.
+- All four configurations build with no warnings.
+- Against the current renderer on Vulkan with the projection correction applied to it: hardware path
+  63.0 to 71.1 dB, transmittance culling 60.3 to 63.5 dB (61.9 dB with two models), compute raster
+  61.7 to 67.2 dB in most views. In the close-up view D compute raster reaches 48.9 dB, with
+  differences in a few thin streaks.
+- CPU sort, async compute, every sort method and variant, and two models in either order match the
+  GPU sort: identical, or at most 5 levels of 255 apart.
+- Not checked: the window with these techniques, and timings.
+
+Remaining: the unchecked items above and Vulkan. Nothing has run with RojoRHI on Vulkan.
 
 ## Known differences from the current renderer
 - The port corrects a transposed projection Jacobian that the published current renderer still has;
