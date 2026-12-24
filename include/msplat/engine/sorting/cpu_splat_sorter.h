@@ -22,7 +22,8 @@ class CpuSplatSorter
 
 	// Triggers a new sort on the background thread. This is a non-blocking call.
 	// It takes the consolidated positions of all splats and the camera's view matrix.
-	void RequestSort(const container::vector<math::vec3> &splat_positions, const math::mat4 &view_matrix);
+	// Sorts far-to-near unless near_to_far is set.
+	void RequestSort(const container::vector<math::vec3> &splat_positions, const math::mat4 &view_matrix, bool near_to_far = false);
 
 	// Checks if a new sorted index buffer is ready.
 	bool IsSortComplete() const;
@@ -30,6 +31,9 @@ class CpuSplatSorter
 	// Swaps the internal double buffer and returns the latest sorted indices.
 	// Returns an empty span if no new data is ready.
 	container::span<const uint32_t> GetSortedIndices();
+
+	// Direction of the indices last returned by GetSortedIndices().
+	bool IsSortedNearToFar() const;
 
 	// Returns the CPU memory used by internal buffers
 	size_t GetMemoryUsage() const;
