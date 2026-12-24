@@ -8,6 +8,8 @@
 
 Real-time high performance [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer targeting mobile platforms (Android, iOS) with a Vulkan/MoltenVK RHI backend. Can also build and run on desktop (Windows, Linux, macOS).
 
+> **Moving to RojoRHI.** The renderer is moving from its in-house RHI (rendering hardware interface, in `rhi/`) to [RojoRHI](https://github.com/AmanThuL/rojo-rhi), pinned at [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3). The plan is to remove the in-house RHI completely; its code is kept on the branch `archive/in-house-rhi`. The removal has not happened yet on this branch, where the in-house renderer is still the default. The [RojoRHI renderer](#rojorhi-renderer) is optional and runs only on macOS (Metal) and Windows (D3D12). Unless it says otherwise, this README describes the in-house renderer.
+
 ## Overview
 
 3D Gaussian Splatting represents scenes as collections of 3D Gaussians, each with a position, covariance, opacity, and view-dependent color encoded via spherical harmonics. This project implements both **compute rasterization** pipeline and **hardware rasterization** pipeline, with a focus on making 3DGS performant on mobile GPUs through the hardware rasterization path.
@@ -127,7 +129,7 @@ Heatmap visualizing the savings from transmittance culling:
 
 ### Performance
 
-On last-generation flagship mobile GPUs (Snapdragon 8 Elite / Exynos 2500) at 3200x1440 resolution, the hardware rasterization pipeline achieves 60 FPS on small scenes like Flower (562K splats) and 30 FPS on large-scale scenes like Garden (4.38M splats).
+These figures are for the in-house renderer, not for RojoRHI, which has not run on Android. On last-generation flagship mobile GPUs (Snapdragon 8 Elite / Exynos 2500) at 3200x1440 resolution, the hardware rasterization pipeline achieves 60 FPS on small scenes like Flower (562K splats) and 30 FPS on large-scale scenes like Garden (4.38M splats).
 
 ### Key Features
 
@@ -149,9 +151,52 @@ On last-generation flagship mobile GPUs (Snapdragon 8 Elite / Exynos 2500) at 32
 - **`engine`** - Static library with 3D Gaussian Splatting data structures and PLY loading functionality
 - **`RHI`** - Rendering Hardware Interface static library with Vulkan backend implementation
 
-## Experimental RojoRHI Backend
+## RojoRHI Renderer
 
-An experimental [RojoRHI](https://github.com/AmanThuL/rojo-rhi) backend is being integrated behind the CMake option `MSPLAT_ENABLE_ROJORHI` (off by default). The existing RHI remains the default. On Metal, the RojoRHI backend has every rendering technique that works in the existing renderer; on Windows (D3D12), the newest of them have not run yet. See the [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) for its status, known differences and build instructions.
+`rojo-renderer` is the port of `3dgs-renderer` to RojoRHI, with its shaders in [Slang](https://shader-slang.org). It is experimental and built only with the CMake option `MSPLAT_ENABLE_ROJORHI` (off by default).
+
+| Renderer | Platforms and graphics APIs |
+|----------|-----------------------------|
+| `3dgs-renderer` (in-house RHI, default) | Windows, Linux, macOS and Android, on Vulkan (MoltenVK on macOS) |
+| `rojo-renderer` (RojoRHI, optional) | macOS on Metal, Windows on D3D12 |
+
+- On macOS it has every rendering technique that works in the in-house renderer.
+- On Windows, D3D12 has been run on one GPU. Compute rasterization, the CPU sort, GPU timings, multi-model scenes and async compute have not run there yet, and the ImGui panel and `--orbit` have not been checked.
+- It has not run on Vulkan, Linux or Android. Only the in-house RHI covers those.
+
+### Build, Test and Run
+
+Requirements:
+
+- macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (x64)
+- The dependencies listed below for [Windows](#windows) or [macOS](#macos), including the Vulkan SDK (the in-house RHI is configured in the same build tree), with CMake 3.22.4 or later
+- Ninja, for the commands below
+- Network access on the first configure, which downloads the Slang compiler, Dear ImGui and backend dependencies
+
+From the repository root (on Windows, use a Visual Studio developer prompt and `python` instead of `python3`):
+
+```bash
+git submodule update --init --recursive        # includes third-party/rojo-rhi
+python3 scripts/download_assets.py flowers_1   # the default scene
+cmake -S . -B build-rojo -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMSPLAT_ENABLE_ROJORHI=ON
+cmake --build build-rojo --target rojo-tests rojo-renderer
+ctest --test-dir build-rojo --output-on-failure
+build-rojo/bin/rojo-renderer
+```
+
+Run the tests in Debug, where RojoRHI's validation catches missing barriers. To judge speed, configure with `-DCMAKE_BUILD_TYPE=Release`.
+
+Main options of `rojo-renderer` (`--help` lists all):
+
+- `--scene <file>` - Splat file to load; repeat it for several models
+- `--technique hardware|transmittance|compute` - Rendering technique (default: hardware)
+- `--sort gpu|cpu` - Where to sort, for hardware and transmittance (default: gpu)
+- `--async` - Precompute and sort on the compute queue, with the GPU sort
+- `--size WxH`, `--camera px,py,pz,tx,ty,tz` - Window or image size, camera position and target
+- `--capture file.ppm` - Render to a file without opening a window
+- `--timings` - Print median GPU times at the end
+
+In the window, `H` shows or hides the panel and `Esc` quits. The [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) has the test results, the known differences from the in-house renderer and further build notes.
 
 ## Windows
 
