@@ -975,8 +975,8 @@ ROJO_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 	return true;
 }
 
-// An address reaches less than maxAddrOffset bytes past the start of its buffer. A RasterSplat takes 48 bytes,
-// and the SH data of a splat 96.
+// A buffer holds at most maxBufferSize bytes, and an address reaches less than maxAddrOffset bytes past its
+// start. A RasterSplat takes 48 bytes, and the SH data of a splat 96.
 ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 {
 	TestDevice test;
@@ -989,8 +989,9 @@ ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 	const uint64_t plain  = 11'184'810;
 	const uint64_t withSh = 5'592'405;
 #else
-	const uint64_t plain  = std::min(dispatched, limits.maxAddrOffset / 48);
-	const uint64_t withSh = std::min(dispatched, limits.maxAddrOffset / 96);
+	const uint64_t bytes  = std::min(limits.maxAddrOffset, limits.maxBufferSize);
+	const uint64_t plain  = std::min(dispatched, bytes / 48);
+	const uint64_t withSh = std::min(dispatched, bytes / 96);
 #endif
 	ROJO_ASSERT(plain <= dispatched);
 	ROJO_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 0)));
@@ -1002,6 +1003,25 @@ ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 	const Result<SplatPrecompute> tooLarge = SplatPrecompute::Create(test.device, static_cast<uint32_t>(plain + 1));
 	ROJO_ASSERT(!tooLarge.has_value());
 	ROJO_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
+	return true;
+}
+
+// A device may have a largest buffer below the reach of an address, or above it.
+ROJO_TEST(SplatPrecomputeSplatCountFitsOneBufferAndOneAddr)
+{
+	Limits smallBuffers{};
+	smallBuffers.maxDispatchGroups = UINT32_MAX;
+	smallBuffers.maxBufferSize     = 536'870'912;        // 512 MiB
+	smallBuffers.maxAddrOffset     = uint64_t(1) << 40;
+	ROJO_ASSERT_EQ(uint32_t(11'184'810), SplatPrecompute::MaxSplats(smallBuffers, 0));
+	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(smallBuffers, 3));
+
+	Limits shortReach{};
+	shortReach.maxDispatchGroups = UINT32_MAX;
+	shortReach.maxBufferSize     = uint64_t(1) << 40;
+	shortReach.maxAddrOffset     = 536'870'912;
+	ROJO_ASSERT_EQ(uint32_t(11'184'810), SplatPrecompute::MaxSplats(shortReach, 0));
+	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(shortReach, 3));
 	return true;
 }
 

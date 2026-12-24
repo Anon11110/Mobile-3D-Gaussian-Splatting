@@ -517,6 +517,24 @@ ROJO_TEST(RadixSortRunsOnTheComputeQueue)
 	return matches;
 }
 
+// A device may have a largest buffer below the reach of an address, or above it.
+ROJO_TEST(RadixSortElementCountFitsOneBufferAndOneAddr)
+{
+	Limits limits{};
+	limits.maxBufferSize = 536'870'912;        // 512 MiB
+	limits.maxAddrOffset = uint64_t(1) << 40;
+	ROJO_ASSERT_EQ(uint32_t(67'108'864), RadixSorter::MaxElements(limits));
+
+	limits.maxBufferSize = uint64_t(1) << 40;
+	limits.maxAddrOffset = 536'870'912;
+	ROJO_ASSERT_EQ(uint32_t(67'108'864), RadixSorter::MaxElements(limits));
+
+	limits.maxAddrOffset = uint64_t(1) << 40;
+	// Room to round up to whole workgroups of 256 without a wrap
+	ROJO_ASSERT_EQ(uint32_t(4'294'967'040), RadixSorter::MaxElements(limits));
+	return true;
+}
+
 #ifdef MSPLAT_ROJO_NULL
 // Only the null backend's limit is small enough to reach: it is D3D12's 536,870,911 bytes per Addr,
 // which holds 67,108,863 pairs of 8 bytes.

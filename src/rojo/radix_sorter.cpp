@@ -87,6 +87,14 @@ Result<RadixSorter> RadixSorter::Create(Device &device, uint32_t maxElements, So
 	return sorter;
 }
 
+uint32_t RadixSorter::MaxElements(const Limits &limits)
+{
+	// The pairs buffers are the largest, and the shaders reach every byte of them through one Addr.
+	const uint64_t addressed = std::min(limits.maxAddrOffset, limits.maxBufferSize) / (2 * sizeof(uint32_t));
+	// The shaders round the count up to whole workgroups in 32 bits
+	return static_cast<uint32_t>(std::min<uint64_t>(addressed, UINT32_MAX - (kWorkgroupSize - 1)));
+}
+
 Result<void> RadixSorter::CreateResources(Device &device)
 {
 	// Sizes are never zero, so a capacity of 0 still gets valid buffers.
@@ -96,11 +104,10 @@ Result<void> RadixSorter::CreateResources(Device &device)
 	const uint64_t scanGroups = (scanCount + kScanBlockSize - 1) / kScanBlockSize;
 	const uint64_t pairsSize  = elements * 2 * sizeof(uint32_t);
 
-	// The pairs buffers are the largest, and the shaders reach every byte of them through one Addr.
-	const uint64_t maxAddrOffset = device.capabilities().limits.maxAddrOffset;
-	if (pairsSize > maxAddrOffset)
+	const uint32_t limit = MaxElements(device.capabilities().limits);
+	if (m_maxElements > limit)
 	{
-		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("radix sort of {} elements needs {} bytes in one buffer, and an Addr reaches {}", m_maxElements, pairsSize, maxAddrOffset)});
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("radix sort: {} elements exceed the device's limit of {}", m_maxElements, limit)});
 	}
 
 	struct BufferToCreate

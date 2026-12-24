@@ -87,11 +87,15 @@ PrecomputeRoot FrameRoot(const SplatFrame &frame)
 
 uint32_t SplatPrecompute::MaxSplats(const Device &device, uint32_t shDegree)
 {
-	const Limits  &limits     = device.capabilities().limits;
+	return MaxSplats(device.capabilities().limits, shDegree);
+}
+
+uint32_t SplatPrecompute::MaxSplats(const Limits &limits, uint32_t shDegree)
+{
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * kGroupSize;
-	// Every byte reached through an address lies less than maxAddrOffset from the buffer start. The SH data
-	// has the largest record of the per-splat buffers, then the raster splats.
-	const uint64_t addressed = limits.maxAddrOffset / (shDegree > 0 ? kShBytesPerSplat : sizeof(RasterSplat));
+	// Each per-splat buffer is one buffer that an address has to reach all of. The SH data has the largest
+	// record of them, then the raster splats.
+	const uint64_t addressed = std::min(limits.maxAddrOffset, limits.maxBufferSize) / (shDegree > 0 ? kShBytesPerSplat : sizeof(RasterSplat));
 	return static_cast<uint32_t>(std::min<uint64_t>({dispatched, addressed, UINT32_MAX}));
 }
 

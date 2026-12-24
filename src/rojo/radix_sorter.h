@@ -32,6 +32,10 @@ class RadixSorter
 	                                           ShaderVariant variant = ShaderVariant::Portable);
 	void                                Destroy(rojoRHI::Device &device);
 
+	// The most elements a sorter can have on a device with these limits: what one buffer holds and one address
+	// reaches of the pairs, and what the shaders can count.
+	static uint32_t MaxElements(const rojoRHI::Limits &limits);
+
 	// A second Count and SortedValues, so that one set can be read while the next is sorted. SetSlot picks the
 	// set that Count, SortedValues and Record use; it is 0 until then. AddSlot does nothing when there is one.
 	// When it fails, nothing is added.

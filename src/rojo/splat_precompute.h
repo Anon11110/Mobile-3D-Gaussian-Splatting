@@ -49,9 +49,10 @@ class SplatPrecompute
 	void                                    Destroy(rojoRHI::Device &device);
 
 	// The most splats the pass can take at this SH degree on this device: what one dispatch covers, and what
-	// one address reaches in the RasterSplat buffer and, above degree 0, in the SH data. Create checks the
-	// degree 0 limit only, so the caller checks the limit for its scene's degree.
+	// one buffer holds and one address reaches of the RasterSplats and, above degree 0, of the SH data. Create
+	// checks the degree 0 limit only, so the caller checks the limit for its scene's degree.
 	static uint32_t MaxSplats(const rojoRHI::Device &device, uint32_t shDegree);
+	static uint32_t MaxSplats(const rojoRHI::Limits &limits, uint32_t shDegree);
 
 	// A second set of the outputs, so that one can be read while the next is written. SetSlot picks the set
 	// that RasterSplats, DrawArgs and Record use; it is 0 until then. When AddSlot fails, nothing is added.
