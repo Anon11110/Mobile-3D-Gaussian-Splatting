@@ -141,15 +141,18 @@ class TargetSelectionRule(ValidationRule):
 
 
 class RunOptionRule(ValidationRule):
-    """Validate run option is used with exactly one target."""
+    """Validate run option is used with exactly one target, or with the tests."""
 
     def validate(self, context: ValidationContext) -> Result[None]:
         """Validate run option usage."""
         if not context.args or not getattr(context.args, "run", False):
             return Result.ok(None)  # No run option to validate
 
+        if getattr(context.args, "tests", False):
+            return Result.ok(None)  # Every test program is run
+
         targets = getattr(context.args, "targets", None)
-        if not targets or len(targets) != 1:
+        if not targets or len(targets) != 1 or targets == ["all"]:
             return Result.fail(ValidationError(Messages.RUN_SINGLE_TARGET_ONLY))
 
         return Result.ok(None)

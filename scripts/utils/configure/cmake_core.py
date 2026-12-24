@@ -9,7 +9,7 @@ This module provides CMake-specific functionality including:
 - Cross-platform build type detection
 - Executable running with proper working directories
 
-For complete module architecture and dependencies, see MODULE_ARCHITECTURE.md
+For complete module architecture and dependencies, see CONFIGURE_MODULE_ARCHITECTURE.md
 """
 
 import os
@@ -51,31 +51,13 @@ class OutputConfig:
     SHOW_STDERR = True
     MAX_OUTPUT_LINES = BuildConstants.MAX_OUTPUT_LINES
 
-    @classmethod
-    def get_active_patterns(cls) -> List[str]:
-        """Get active patterns - delegates to OutputStrategy."""
-        from .output_strategies import OutputStrategyFactory
 
-        strategy = OutputStrategyFactory.create_strategy(cls.OUTPUT_LEVEL)
-        if hasattr(strategy, "ERROR_PATTERNS"):
-            if cls.OUTPUT_LEVEL == "errors":
-                return strategy.ERROR_PATTERNS
-            elif cls.OUTPUT_LEVEL == "warnings":
-                return strategy.ERROR_PATTERNS + strategy.WARNING_PATTERNS
-
-        # Fallback to legacy patterns
-        return ["error", "failed", "fatal", "failure", "cannot", "abort"]
-
-
-def filter_build_output(
-    stdout: str, stderr: str, patterns: List[str] = None
-) -> tuple[str, str]:
+def filter_build_output(stdout: str, stderr: str) -> tuple[str, str]:
     """Filter build output using OutputStrategy pattern.
 
     Args:
         stdout: Standard output from build process
         stderr: Standard error from build process
-        patterns: Legacy parameter for backward compatibility (ignored)
 
     Returns:
         Tuple of (filtered_stdout, filtered_stderr)
@@ -201,9 +183,8 @@ def run_cmake(config, source_dir: Path, build_dir: Path, verbose: bool = True) -
                 term.error("CMake configuration failed!")
 
                 # Use new filtering system for non-verbose output
-                active_patterns = OutputConfig.get_active_patterns()
                 filtered_stdout, filtered_stderr = filter_build_output(
-                    result.stdout or "", result.stderr or "", active_patterns
+                    result.stdout or "", result.stderr or ""
                 )
 
                 if filtered_stderr:
@@ -272,105 +253,22 @@ def auto_configure(
     return True
 
 
-def discover_cmake_targets(source_dir: Path, build_dir: Path) -> List[str]:
-    """Discover available CMake targets by scanning CMakeLists.txt files and querying CMake."""
+def discover_cmake_targets(source_dir: Path) -> List[str]:
+    """The programs that can be built: the executables declared under examples/.
+
+    They are read from the CMake lists, so they are the same with every generator, before and after
+    configuring. The libraries are built as the programs need them.
+    """
     targets = []
-
-    # First try to get actual targets from the build system
-    if build_dir.exists():
-        # Check for Xcode project first (macOS)
-        xcode_project = build_dir / "Mobile-3D-Gaussian-Splatting.xcodeproj"
-        if xcode_project.exists():
-            try:
-                result = subprocess.run(
-                    ["xcodebuild", "-list", "-project", str(xcode_project)],
-                    capture_output=True,
-                    text=True,
-                    cwd=build_dir,
-                )
-                if result.returncode == 0:
-                    # Parse xcodebuild output for targets
-                    in_targets = False
-                    for line in result.stdout.splitlines():
-                        line = line.strip()
-                        if line == "Targets:":
-                            in_targets = True
-                            continue
-                        elif in_targets:
-                            if line and not line.startswith("Build Configurations:"):
-                                # Skip cmake internal targets and unwanted library/shader targets
-                                if line not in ["ALL_BUILD", "ZERO_CHECK", "install", "uninstall", "update_mappings"]:
-                                    # Filter out static libraries and shader compilation targets
-                                    if not line.endswith("-shaders") and line not in ["core", "app", "engine", "glfw"]:
-                                        targets.append(line)
-                            else:
-                                break
-                    if targets:
-                        return targets
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                pass
-        
-        # Try standard cmake --build approach for other generators
-        try:
-            result = subprocess.run(
-                [
-                    BuildConstants.CMAKE_EXECUTABLE,
-                    "--build",
-                    str(build_dir),
-                    "--target",
-                    "help",
-                ],
-                capture_output=True,
-                text=True,
-                cwd=build_dir,
+    for cmake_file in sorted(source_dir.glob(BuildConstants.CMAKE_FILES_PATTERN)):
+        targets.extend(
+            re.findall(
+                r"^\s*add_executable\s*\(\s*([^\s)]+)",
+                cmake_file.read_text(),
+                re.MULTILINE,
             )
-            if result.returncode == 0:
-                # Parse the output for actual targets
-                for line in result.stdout.splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("..."):
-                        # Filter out static libraries and shader compilation targets
-                        if not line.endswith("-shaders") and line not in ["core", "app", "engine", "glfw"]:
-                            targets.append(line)
-                if targets:
-                    return targets
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-
-    # Fallback: scan CMakeLists.txt files for add_executable and add_library
-    discovered_targets = []
-    try:
-        # Find all CMakeLists.txt files, excluding third-party directories
-        for cmake_file in source_dir.glob(BuildConstants.CMAKE_FILES_PATTERN):
-            if BuildConstants.THIRD_PARTY_EXCLUDE in str(cmake_file):
-                continue
-
-            try:
-                content = cmake_file.read_text()
-
-                # Find add_executable and add_library calls
-                for line in content.splitlines():
-                    line = line.strip()
-                    if line.startswith("add_executable("):
-                        # Extract target name (first argument after opening parenthesis)
-                        match = re.search(
-                            r"add_executable\s*\(\s*([^\s)]+)", line
-                        )
-                        if match:
-                            target_name = match.group(1)
-                            if target_name not in discovered_targets:
-                                discovered_targets.append(target_name)
-            except Exception:
-                # Skip files that can't be read or parsed
-                continue
-
-        if discovered_targets:
-            return discovered_targets
-    except Exception:
-        pass
-
-    # Final fallback to known project targets if all else fails
-    return BuildConstants.FALLBACK_TARGETS
+        )
+    return targets or BuildConstants.FALLBACK_TARGETS
 
 
 def discover_build_targets(build_dir: Path) -> List[str]:
@@ -384,7 +282,7 @@ def discover_build_targets(build_dir: Path) -> List[str]:
         source_dir = build_dir.parent
     else:
         source_dir = build_dir
-    return discover_cmake_targets(source_dir, build_dir)
+    return discover_cmake_targets(source_dir)
 
 
 def build_targets(
@@ -451,11 +349,10 @@ def run_executable(
     working_dir: Optional[Path] = None,
 ) -> bool:
     """Run an executable target, from its own directory unless another is given."""
+    generator_info = GeneratorInfo.detect(build_dir)
+
     # Auto-detect build type if not provided
     if build_type is None:
-        # Determine if this is a multi-config generator
-        generator_info = GeneratorInfo.detect(build_dir)
-
         # Read from cache first (works for both single and multi-config)
         build_type = get_build_type_from_cache(build_dir)
 
@@ -467,17 +364,18 @@ def run_executable(
             if (build_dir / BuildConstants.BIN_SUBDIR_DEBUG).exists():
                 build_type = "Debug"
 
-    # Determine executable path
-    if build_type == "Debug":
+    # Single-config generators put the programs in bin/, multi-config ones in bin/<build type>/
+    if not generator_info.is_multi_config:
+        exe_dir = build_dir / BuildConstants.BIN_SUBDIR
+    elif build_type == "Debug":
         exe_dir = build_dir / BuildConstants.BIN_SUBDIR_DEBUG
     elif build_type == "RelWithDebInfo":
         exe_dir = build_dir / BuildConstants.BIN_SUBDIR_RELWITHDEBINFO
     else:
         exe_dir = build_dir / BuildConstants.BIN_SUBDIR_RELEASE
 
-    exe_path = exe_dir / target
-    if platform.system().lower() == "windows":
-        exe_path = exe_path.with_suffix(".exe")
+    is_windows = platform.system().lower() == "windows"
+    exe_path = exe_dir / (f"{target}.exe" if is_windows else target)
 
     if not exe_path.exists():
         term.error(f"Executable not found: {exe_path}")
@@ -548,7 +446,7 @@ def print_success_instructions(args, source_dir: Path, build_dir: Path) -> None:
     abs_build_dir = str(build_dir.resolve())
 
     if generator_info.is_multi_config:
-        print(f"  cmake --build {abs_build_dir} --config {args.build_type} --parallel")
+        print(f'  cmake --build "{abs_build_dir}" --config {args.build_type} --parallel')
         generator_lower = (generator_info.name or "").lower()
         if "visual studio" in generator_lower or platform.system().lower() == "windows":
             # VS 2026+ uses .slnx format, earlier versions use .sln
@@ -556,14 +454,14 @@ def print_success_instructions(args, source_dir: Path, build_dir: Path) -> None:
             sln_path = build_dir / f"{project_name}.sln"
             if slnx_path.exists():
                 term.info("Or open the generated .slnx in Visual Studio:")
-                print(f'  start "{slnx_path}"')
+                print(f'  start "" "{slnx_path}"')
             elif sln_path.exists():
                 term.info("Or open the generated .sln in Visual Studio:")
-                print(f'  start "{sln_path}"')
+                print(f'  start "" "{sln_path}"')
         if "xcode" in generator_lower or platform.system().lower() == "darwin":
             xcodeproj_path = build_dir / f"{project_name}.xcodeproj"
             term.info(f"Or open the generated .xcodeproj in Xcode:")
             print(f'  open "{xcodeproj_path}"')
     else:
         # Single-config generators (e.g., Ninja, Unix Makefiles) use CMAKE_BUILD_TYPE set at configure time
-        print(f"  cmake --build {abs_build_dir} --parallel")
+        print(f'  cmake --build "{abs_build_dir}" --parallel')

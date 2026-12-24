@@ -56,7 +56,6 @@ class BuildConstants:
         "unit-tests",
         "perf-tests",
         "rojo-tests",
-        "core",
     ]
 
     # Timeouts and limits
@@ -64,8 +63,7 @@ class BuildConstants:
     MAX_OUTPUT_LINES: int = 200
 
     # File patterns
-    CMAKE_FILES_PATTERN: str = "**/CMakeLists.txt"
-    THIRD_PARTY_EXCLUDE: str = "third-party"
+    CMAKE_FILES_PATTERN: str = "examples/*/CMakeLists.txt"
 
     # Executables
     CMAKE_EXECUTABLE: str = _resolve_cmake_executable()
@@ -73,6 +71,7 @@ class BuildConstants:
     # Build directories
     BUILD_DIR_BASE: str = "build"
     DEFAULT_BUILD_DIR: str = "build"
+    BIN_SUBDIR: str = "bin"
     BIN_SUBDIR_DEBUG: str = "bin/Debug"
     BIN_SUBDIR_RELEASE: str = "bin/Release"
     BIN_SUBDIR_RELWITHDEBINFO: str = "bin/RelWithDebInfo"
@@ -104,7 +103,7 @@ class Messages:
     # Validation messages
     CONFLICTING_TARGET_OPTIONS = "Only one target selection option can be used at a time. Choose either --target, --tests, or --list-targets."
     NO_TARGETS_SPECIFIED = "No targets specified. Use --target, --tests, or --list-targets. Run with --list-targets to see available options."
-    RUN_SINGLE_TARGET_ONLY = "--run can only be used with a single target. Specify exactly one target with --target <name>."
+    RUN_SINGLE_TARGET_ONLY = "--run can only be used with a single target. Specify exactly one target with --target <name>, or use --tests."
 
     # Success messages
     CONFIGURATION_COMPLETE = "Configuration completed successfully"

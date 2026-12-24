@@ -76,6 +76,9 @@ def find_existing_build_dirs(root_dir: Path) -> List[Path]:
 class PlatformConfig(ABC):
     """Base class for platform-specific configurations."""
 
+    # The RojoRHI backend of this platform
+    default_backend: str
+
     def __init__(self):
         self.platform_name = platform.system().lower()
         self.build_dir = Path("build")
@@ -108,14 +111,15 @@ class PlatformConfig(ABC):
         build_type: Union[BuildType, str] = BuildType.RELEASE,
         backend: Optional[str] = None,
     ):
-        """Setup basic CMake arguments. Without a backend, CMake chooses one."""
+        """Setup basic CMake arguments. Without a backend, the platform's default is used."""
         build_type_str = (
             build_type.value if isinstance(build_type, BuildType) else build_type
         )
-        self.cmake_args = [f"-DCMAKE_BUILD_TYPE={build_type_str}"]
-
-        if backend:
-            self.cmake_args.append(f"-DROJORHI_BACKEND={backend}")
+        # The backend is always passed, so that an earlier choice does not stay in the CMake cache
+        self.cmake_args = [
+            f"-DCMAKE_BUILD_TYPE={build_type_str}",
+            f"-DROJORHI_BACKEND={backend or self.default_backend}",
+        ]
 
         # Enable compile_commands.json generation for Debug/RelWithDebInfo builds (IDE integration)
         if build_type_str in (BuildType.DEBUG.value, BuildType.RELWITHDEBINFO.value):

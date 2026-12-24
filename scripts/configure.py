@@ -178,14 +178,17 @@ class ConfigureCommand(Command):
                 f"Supported generators: {supported}"
             )
 
-        # Remove existing generator arguments
+        # Remove existing generator arguments; only Visual Studio takes a platform (-A)
+        removed = ["-G"]
+        if not self.args.generator.startswith("Visual Studio"):
+            removed.append("-A")
         new_args = []
         skip_next = False
         for arg in config.cmake_args:
             if skip_next:
                 skip_next = False
                 continue
-            if arg == "-G":
+            if arg in removed:
                 skip_next = True
                 continue
             new_args.append(arg)
@@ -209,12 +212,12 @@ class BuildCommand(Command):
 
     def execute(self) -> ExecutionResult:
         """Execute build command with error handling."""
+        if self.args.list_targets:
+            return self._list_targets()
+
         auto_config_result = self._handle_auto_configuration()
         if not auto_config_result.success:
             return auto_config_result
-
-        if self.args.list_targets:
-            return self._list_targets()
 
         targets_result = self._validate_and_determine_targets()
         if not targets_result.success:
@@ -226,7 +229,7 @@ class BuildCommand(Command):
         """Handle automatic project configuration if needed."""
         try:
             if not is_project_configured(self.build_dir):
-                auto_build_type = BuildType.DEBUG
+                auto_build_type = self.args.build_type or BuildType.DEBUG.value
                 verbose = getattr(self.args, "verbose", True)
                 if not auto_configure(
                     self.source_dir, self.build_dir, auto_build_type, verbose
@@ -271,13 +274,18 @@ class BuildCommand(Command):
 
             # Run executable if requested
             if self.args.run:
-                target = targets[0]
                 run_build_type = getattr(self.args, "build_type", None)
-                # From the project root, which rojo-renderer loads assets relative to
-                if not run_executable(
-                    self.build_dir, target, run_build_type, self.source_dir
-                ):
-                    return Result.fail(BuildError(f"Failed to run {target}"))
+                # Every test program even if one fails, otherwise the one target
+                failed = [
+                    target
+                    for target in (targets if self.args.tests else targets[:1])
+                    # From the project root, which rojo-renderer loads assets relative to
+                    if not run_executable(
+                        self.build_dir, target, run_build_type, self.source_dir
+                    )
+                ]
+                if failed:
+                    return Result.fail(BuildError(f"Failed to run {', '.join(failed)}"))
 
             return Result.ok(0)
         except Exception as e:
@@ -289,7 +297,7 @@ class BuildCommand(Command):
         """List available build targets."""
         try:
             term.section("Available Build Targets")
-            targets = discover_cmake_targets(self.source_dir, self.build_dir)
+            targets = discover_cmake_targets(self.source_dir)
             for target in targets:
                 print(f"  • {target}")
             return Result.ok(0)
@@ -299,7 +307,7 @@ class BuildCommand(Command):
     def _determine_targets(self) -> Result[TargetList]:
         """Determine which targets to build."""
         try:
-            available_targets = discover_cmake_targets(self.source_dir, self.build_dir)
+            available_targets = discover_cmake_targets(self.source_dir)
 
             if self.args.tests:
                 # Filter test targets to only include those that exist
@@ -315,7 +323,7 @@ class BuildCommand(Command):
                 if not test_targets:
                     return Result.fail(
                         ValidationError(
-                            "No test targets available. You may need to reconfigure with --tests flag."
+                            "No test programs are declared under examples/."
                         )
                     )
                 return Result.ok(test_targets)
@@ -388,7 +396,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         epilog="""
 Examples:
   python scripts/configure.py                    # Configure with defaults
-  python scripts/configure.py --clean --debug   # Clean configure for Debug
+  python scripts/configure.py --clean --build-type Debug  # Clean configure for Debug
   python scripts/configure.py --backend null    # Configure without a GPU backend
   python scripts/configure.py build --target rojo-renderer  # Build the renderer
   python scripts/configure.py build --target all       # Build all targets
@@ -454,7 +462,7 @@ Examples:
     build_parser.add_argument(
         "--run",
         action="store_true",
-        help="Run executable after building (for single target)",
+        help="Run after building: the one target, or every test program with --tests",
     )
     build_parser.add_argument(
         "--clean", action="store_true", help="Clean before building"
@@ -563,6 +571,11 @@ def main() -> int:
             log_environment_info()
             term.sep()
 
+        if get_platform_config() is None:
+            return handle_error(
+                PlatformError(f"Unsupported platform: {platform.system()}")
+            )
+
         # Resolve project root: scripts/ is one level below project root
         script_dir = Path(__file__).resolve().parent
         root_dir = script_dir.parent.resolve()
@@ -572,6 +585,9 @@ def main() -> int:
         if args.build_dir is not None:
             # Explicit override — use as-is
             build_dir = (root_dir / args.build_dir).resolve()
+        elif args.command == "build" and args.list_targets:
+            # The list does not depend on a build directory
+            build_dir = root_dir / BuildConstants.BUILD_DIR_BASE
         elif args.command == "build":
             # Build subcommand: resolve from existing build dirs
             build_dir = _resolve_build_dir_for_build(root_dir, args)

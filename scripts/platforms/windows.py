@@ -99,6 +99,8 @@ def detect_visual_studio_installations() -> List[Tuple[int, int]]:
 class WindowsConfig(PlatformConfig):
     """Windows-specific configuration."""
 
+    default_backend = "d3d12"
+
     # Windows-specific CMake generators
     VISUAL_STUDIO_2022 = "Visual Studio 17 2022"
     NINJA = "Ninja"

@@ -44,7 +44,11 @@ from utils.configure.cmake_core import (
     log_environment_info,
     # Running
     run_executable,
+    print_success_instructions,
 )
+import configure
+from utils.configure.constants import BuildConstants
+from utils.configure.output_strategies import ErrorOnlyStrategy, WarningLevelStrategy
 from configure import (
     create_argument_parser,
     # Command classes
@@ -52,6 +56,7 @@ from configure import (
     ConfigureCommand,
     BuildCommand,
     CommandFactory,
+    main,
 )
 
 
@@ -65,9 +70,10 @@ class TestBuildTypeEnum(unittest.TestCase):
         self.assertEqual(BuildType.RELEASE.value, "Release")
 
     def test_enum_members(self):
-        self.assertEqual(len(BuildType), 2)
+        self.assertEqual(len(BuildType), 3)
         self.assertIn(BuildType.DEBUG, BuildType)
         self.assertIn(BuildType.RELEASE, BuildType)
+        self.assertIn(BuildType.RELWITHDEBINFO, BuildType)
 
 
 class TestVisualStudioDetection(unittest.TestCase):
@@ -356,10 +362,14 @@ class TestPlatformConfiguration(unittest.TestCase):
     def test_linux_is_unsupported(self, _mock_system):
         self.assertIsNone(get_platform_config())
 
-    def test_cmake_chooses_the_backend_by_default(self):
-        config = MacOSConfig()
-        config.setup_cmake_args("Release")
-        self.assertEqual(config.cmake_args, ["-DCMAKE_BUILD_TYPE=Release"])
+    def test_default_backend_is_passed_explicitly(self):
+        # Without it, a backend chosen earlier stays in the CMake cache
+        for config, backend in [(MacOSConfig(), "metal4"), (WindowsConfig(), "d3d12")]:
+            config.setup_cmake_args("Release")
+            self.assertEqual(
+                config.cmake_args,
+                ["-DCMAKE_BUILD_TYPE=Release", f"-DROJORHI_BACKEND={backend}"],
+            )
 
     def test_backend_sets_the_rojorhi_backend(self):
         config = MacOSConfig()
@@ -383,24 +393,112 @@ class TestPlatformConfiguration(unittest.TestCase):
         self.assertNotRegex(" ".join(config.cmake_args), "(?i)vulkan")
 
 
+def write_generator(build_dir: Path, generator: str) -> None:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / "CMakeCache.txt").write_text(
+        f"CMAKE_GENERATOR:INTERNAL={generator}\nCMAKE_BUILD_TYPE:STRING=Release\n"
+    )
+
+
 class TestRunExecutable(unittest.TestCase):
     """Test running a built target."""
 
-    @patch("subprocess.run")
-    def test_runs_in_the_given_directory(self, mock_run):
+    def run_in(self, generator, exe_subdir, mock_run, system="Darwin", exe="rojo-renderer"):
         mock_run.return_value = MagicMock(returncode=0)
         with tempfile.TemporaryDirectory() as temp_dir:
             build_dir = Path(temp_dir) / "build"
-            exe_dir = build_dir / "bin" / "Release"
+            write_generator(build_dir, generator)
+            exe_dir = build_dir / exe_subdir
             exe_dir.mkdir(parents=True)
-            (exe_dir / "rojo-renderer").touch()
-            (exe_dir / "rojo-renderer.exe").touch()
+            (exe_dir / exe).touch()
 
-            self.assertTrue(
-                run_executable(build_dir, "rojo-renderer", "Release", Path(temp_dir))
-            )
+            with patch("platform.system", return_value=system):
+                self.assertTrue(
+                    run_executable(
+                        build_dir, "rojo-renderer", "Release", Path(temp_dir)
+                    )
+                )
 
             self.assertEqual(mock_run.call_args.kwargs["cwd"], Path(temp_dir))
+            self.assertEqual(
+                Path(mock_run.call_args.args[0][0]), exe_dir.resolve() / exe
+            )
+
+    @patch("subprocess.run")
+    def test_multi_config_programs_are_in_the_build_type_folder(self, mock_run):
+        self.run_in("Xcode", "bin/Release", mock_run)
+
+    @patch("subprocess.run")
+    def test_single_config_programs_are_in_bin(self, mock_run):
+        self.run_in("Ninja", "bin", mock_run)
+
+    @patch("subprocess.run")
+    def test_windows_programs_end_in_exe(self, mock_run):
+        self.run_in("Ninja", "bin", mock_run, "Windows", "rojo-renderer.exe")
+
+
+class TestGeneratorOverride(unittest.TestCase):
+    """Test the arguments left after --generator."""
+
+    def override(self, generator):
+        with patch(
+            "platforms.windows.detect_visual_studio_installations",
+            return_value=[(17, 2022)],
+        ):
+            config = WindowsConfig()
+            config.setup_cmake_args("Release")
+            config.configure()
+            args = argparse.Namespace(generator=generator)
+            ConfigureCommand(args, Path("."), Path("."))._override_generator(config)
+        return config.cmake_args
+
+    def test_ninja_takes_no_platform(self):
+        args = self.override("Ninja")
+        self.assertNotIn("-A", args)
+        self.assertNotIn("x64", args)
+        self.assertEqual(args[args.index("-G") + 1], "Ninja")
+
+    def test_visual_studio_keeps_its_platform(self):
+        args = self.override("Visual Studio 17 2022")
+        self.assertEqual(args[args.index("-A") + 1], "x64")
+
+
+class TestUnsupportedPlatform(unittest.TestCase):
+    """Test running the script where the project does not build."""
+
+    @patch("utils.configure.types.term")
+    @patch("platform.system", return_value="Linux")
+    def test_main_reports_the_platform(self, _mock_system, mock_term):
+        for argv in [["configure.py"], ["configure.py", "build", "--list-targets"]]:
+            with self.subTest(argv=argv), patch("sys.argv", argv):
+                mock_term.reset_mock()
+                self.assertNotEqual(configure.main(), 0)
+                mock_term.error.assert_called_once_with("Unsupported platform: Linux")
+
+
+class TestPrintedCommands(unittest.TestCase):
+    """Test the commands printed after configuring."""
+
+    @patch("builtins.print")
+    @patch("platform.system", return_value="Windows")
+    def test_paths_are_quoted(self, _mock_system, mock_print):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_dir = Path(temp_dir) / "a project"
+            source_dir.mkdir()
+            (source_dir / "CMakeLists.txt").write_text("project(Splats)")
+            build_dir = source_dir / "build"
+            write_generator(build_dir, "Visual Studio 17 2022")
+            (build_dir / "Splats.sln").touch()
+
+            args = argparse.Namespace(build_type="Release")
+            print_success_instructions(args, source_dir, build_dir)
+
+            printed = [str(c.args[0]) for c in mock_print.call_args_list if c.args]
+            resolved = build_dir.resolve()
+            self.assertIn(
+                f'  cmake --build "{resolved}" --config Release --parallel', printed
+            )
+            self.assertIn(f'  start "" "{build_dir / "Splats.sln"}"', printed)
 
 
 class TestGeneratorInfo(unittest.TestCase):
@@ -653,7 +751,7 @@ class TestErrorHandling(unittest.TestCase):
         with self.assertRaises(ConfigureError):
             result.unwrap()
 
-    @patch("utils.configure_utils.term")
+    @patch("utils.configure.types.term")
     def test_handle_error_basic(self, mock_term):
         """Test basic error handling."""
         error = ConfigureError("Test error", exit_code=5)
@@ -662,7 +760,7 @@ class TestErrorHandling(unittest.TestCase):
         mock_term.error.assert_called_once_with("Test error")
         self.assertEqual(exit_code, 5)
 
-    @patch("utils.configure_utils.term")
+    @patch("utils.configure.types.term")
     def test_handle_error_with_details(self, mock_term):
         """Test error handling with details."""
         error = ConfigureError("Test error", details="Additional info")
@@ -771,8 +869,8 @@ class TestConfigureCommand(unittest.TestCase):
         self.assertIn("Invalid build type", result.error.message)
 
     @patch("configure.get_platform_config")
-    @patch("utils.configure_utils.run_cmake")
-    @patch("utils.configure_utils.print_success_instructions")
+    @patch("configure.run_cmake")
+    @patch("configure.print_success_instructions")
     def test_execute_success(
         self, mock_print_success, mock_run_cmake, mock_get_platform_config
     ):
@@ -850,6 +948,68 @@ class TestBuildCommand(unittest.TestCase):
             "--run can only be used with a single target", result.error.message
         )
 
+    def test_validation_run_tests(self):
+        """--tests --run runs every test program."""
+        self.mock_args.tests = True
+        self.mock_args.run = True
+
+        command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
+
+        self.assertTrue(command.validate().success)
+
+    @patch("configure.build_targets", return_value=True)
+    @patch("configure.run_executable")
+    def test_run_tests_runs_every_program_and_reports_a_failure(
+        self, mock_run, _mock_build
+    ):
+        self.mock_args.tests = True
+        self.mock_args.run = True
+        mock_run.side_effect = [True, False, True]
+        targets = ["unit-tests", "perf-tests", "rojo-tests"]
+
+        command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
+        result = command._build_and_run_targets(targets)
+
+        self.assertEqual([c.args[1] for c in mock_run.call_args_list], targets)
+        self.assertFalse(result.success)
+        self.assertIn("perf-tests", result.error.message)
+
+    def test_validation_run_all_targets(self):
+        """all stands for several programs."""
+        self.mock_args.targets = ["all"]
+        self.mock_args.run = True
+
+        command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
+        result = command.validate()
+
+        self.assertFalse(result.success)
+        self.assertIn(
+            "--run can only be used with a single target", result.error.message
+        )
+
+    @patch("configure.auto_configure")
+    @patch("sys.argv", ["configure.py", "build", "--list-targets"])
+    def test_list_targets_needs_no_build_folder(self, mock_configure):
+        with patch(
+            "configure.find_existing_build_dirs",
+            return_value=[Path("build/one-Debug"), Path("build/two-Release")],
+        ):
+            self.assertEqual(main(), 0)
+        with patch("configure.find_existing_build_dirs", return_value=[]):
+            self.assertEqual(main(), 0)
+        mock_configure.assert_not_called()
+
+    @patch("configure.auto_configure", return_value=True)
+    def test_auto_configuration_uses_the_build_type(self, mock_auto_configure):
+        for given, expected in [("Release", "Release"), (None, "Debug")]:
+            with self.subTest(given=given):
+                self.mock_args.build_type = given
+                command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
+
+                command._handle_auto_configuration()
+
+                self.assertEqual(mock_auto_configure.call_args.args[2], expected)
+
     def test_determine_targets_all(self):
         """Test determining targets with 'all' target."""
         self.mock_args.targets = ["all"]
@@ -867,9 +1027,7 @@ class TestBuildCommand(unittest.TestCase):
             self.assertTrue(result.success)
             # The result should match what discover_cmake_targets returns
             self.assertEqual(result.value, ["rojo-renderer", "unit-tests", "perf-tests"])
-            mock_discover_targets.assert_called_once_with(
-                self.source_dir, self.build_dir
-            )
+            mock_discover_targets.assert_called_once_with(self.source_dir)
 
     def test_determine_targets_tests(self):
         """Test determining targets with --tests flag."""
@@ -897,7 +1055,7 @@ class TestBuildCommand(unittest.TestCase):
 
         with patch("configure.discover_cmake_targets") as mock_discover_targets:
             mock_discover_targets.return_value = ["rojo-renderer", "unit-tests"]
-            with patch("utils.term.warn") as mock_warn:
+            with patch("configure.term.warn") as mock_warn:
                 command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
                 result = command._determine_targets()
 
@@ -920,54 +1078,15 @@ class TestBuildCommand(unittest.TestCase):
         )
 
 
-# New tests for recent changes
-
-
 class TestOutputFiltering(unittest.TestCase):
     """Test output filtering functionality."""
 
     def test_output_config_patterns(self):
-        """Test OutputConfig pattern definitions."""
-        self.assertIn("error", OutputConfig.ERROR_PATTERNS)
-        self.assertIn("failed", OutputConfig.ERROR_PATTERNS)
-        self.assertIn("warning", OutputConfig.WARNING_PATTERNS)
-        self.assertIn("warn", OutputConfig.WARNING_PATTERNS)
-
-    def test_get_active_patterns_errors(self):
-        """Test getting active patterns for errors only."""
-        original_level = OutputConfig.OUTPUT_LEVEL
-        OutputConfig.OUTPUT_LEVEL = "errors"
-        try:
-            patterns = OutputConfig.get_active_patterns()
-            self.assertEqual(patterns, OutputConfig.ERROR_PATTERNS)
-        finally:
-            OutputConfig.OUTPUT_LEVEL = original_level
-
-    def test_get_active_patterns_warnings(self):
-        """Test getting active patterns for warnings level."""
-        original_level = OutputConfig.OUTPUT_LEVEL
-        OutputConfig.OUTPUT_LEVEL = "warnings"
-        try:
-            patterns = OutputConfig.get_active_patterns()
-            expected = OutputConfig.ERROR_PATTERNS + OutputConfig.WARNING_PATTERNS
-            self.assertEqual(patterns, expected)
-        finally:
-            OutputConfig.OUTPUT_LEVEL = original_level
-
-    def test_get_active_patterns_all(self):
-        """Test getting active patterns for all level."""
-        original_level = OutputConfig.OUTPUT_LEVEL
-        OutputConfig.OUTPUT_LEVEL = "all"
-        try:
-            patterns = OutputConfig.get_active_patterns()
-            expected = (
-                OutputConfig.ERROR_PATTERNS
-                + OutputConfig.WARNING_PATTERNS
-                + OutputConfig.INFO_PATTERNS
-            )
-            self.assertEqual(patterns, expected)
-        finally:
-            OutputConfig.OUTPUT_LEVEL = original_level
+        """Test the patterns of the output levels."""
+        self.assertIn("error", ErrorOnlyStrategy.ERROR_PATTERNS)
+        self.assertIn("failed", ErrorOnlyStrategy.ERROR_PATTERNS)
+        self.assertIn("warning", WarningLevelStrategy.WARNING_PATTERNS)
+        self.assertIn("warn", WarningLevelStrategy.WARNING_PATTERNS)
 
     def test_filter_build_output_with_errors(self):
         """Test filtering build output with error patterns."""
@@ -980,9 +1099,8 @@ Warning: deprecated function
 This is another regular line
 """
         stderr = "Critical stderr message"
-        patterns = ["error", "failed", "warning"]
 
-        filtered_stdout, filtered_stderr = filter_build_output(stdout, stderr, patterns)
+        filtered_stdout, filtered_stderr = filter_build_output(stdout, stderr)
 
         self.assertIn("error message", filtered_stdout)
         self.assertIn("failed operation", filtered_stdout)
@@ -992,7 +1110,7 @@ This is another regular line
 
     def test_filter_build_output_empty(self):
         """Test filtering with empty input."""
-        filtered_stdout, filtered_stderr = filter_build_output("", "", ["error"])
+        filtered_stdout, filtered_stderr = filter_build_output("", "")
         self.assertEqual(filtered_stdout, "")
         self.assertEqual(filtered_stderr, "")
 
@@ -1000,9 +1118,8 @@ This is another regular line
         """Test filtering with no matching patterns."""
         stdout = "Just some regular build output\nNothing special here"
         stderr = "Some stderr"
-        patterns = ["error", "failed"]
 
-        filtered_stdout, filtered_stderr = filter_build_output(stdout, stderr, patterns)
+        filtered_stdout, filtered_stderr = filter_build_output(stdout, stderr)
 
         self.assertEqual(filtered_stdout, "")
         self.assertEqual(filtered_stderr, stderr)
@@ -1010,19 +1127,18 @@ This is another regular line
     def test_filter_build_output_line_limit(self):
         """Test output line limiting."""
         # Create output with more lines than the limit
-        original_limit = OutputConfig.MAX_OUTPUT_LINES
-        OutputConfig.MAX_OUTPUT_LINES = 3
+        original_limit = BuildConstants.MAX_OUTPUT_LINES
+        BuildConstants.MAX_OUTPUT_LINES = 3
         try:
             stdout = "\n".join([f"error line {i}" for i in range(10)])
-            patterns = ["error"]
 
-            filtered_stdout, _ = filter_build_output(stdout, "", patterns)
+            filtered_stdout, _ = filter_build_output(stdout, "")
 
             lines = filtered_stdout.splitlines()
             self.assertEqual(len(lines), 4)  # 3 lines + truncation message
             self.assertIn("output truncated", lines[-1])
         finally:
-            OutputConfig.MAX_OUTPUT_LINES = original_limit
+            BuildConstants.MAX_OUTPUT_LINES = original_limit
 
 
 class TestTargetDiscovery(unittest.TestCase):
@@ -1040,93 +1156,70 @@ class TestTargetDiscovery(unittest.TestCase):
 
         shutil.rmtree(self.temp_dir)
 
-    @patch("subprocess.run")
-    def test_discover_cmake_targets_with_cmake_help(self, mock_run):
-        """Test target discovery using cmake --build --target help."""
-        # Mock successful cmake help output
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "rojo-renderer\nunit-tests\nperf-tests\nmsplat_core"
-        mock_run.return_value = mock_result
-
-        targets = discover_cmake_targets(self.source_dir, self.build_dir)
-
-        self.assertEqual(
-            targets, ["rojo-renderer", "unit-tests", "perf-tests", "msplat_core"]
-        )
-        mock_run.assert_called_once()
+    def write_cmake(self, folder: str, content: str) -> None:
+        path = self.source_dir / folder
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "CMakeLists.txt").write_text(content)
 
     @patch("subprocess.run")
-    def test_discover_cmake_targets_cmake_fails(self, mock_run):
-        """Test target discovery fallback when cmake fails."""
-        # Mock cmake failure
-        mock_run.side_effect = subprocess.CalledProcessError(1, "cmake")
+    def test_discover_cmake_targets_does_not_query_the_build_system(self, mock_run):
+        """The list is the same before and after configuring, with any generator."""
+        self.write_cmake("examples/one", "add_executable(rojo-renderer\n    main.cpp)")
 
-        # Create a CMakeLists.txt with targets
-        cmake_file = self.source_dir / "CMakeLists.txt"
-        cmake_file.write_text(
-            """
-project(TestProject)
-add_executable(rojo-renderer main.cpp)
-add_library(core src/core.cpp)
-"""
-        )
+        targets = discover_cmake_targets(self.source_dir)
 
-        targets = discover_cmake_targets(self.source_dir, self.build_dir)
+        self.assertEqual(targets, ["rojo-renderer"])
+        mock_run.assert_not_called()
 
-        self.assertIn("rojo-renderer", targets)
-        self.assertIn("core", targets)
+    def test_discover_cmake_targets_in_the_order_of_the_folders(self):
+        self.write_cmake("examples/two", "add_executable(second main.cpp)")
+        self.write_cmake("examples/one", "add_executable(first main.cpp)")
 
-    def test_discover_cmake_targets_no_build_dir(self):
-        """Test target discovery when build directory doesn't exist."""
-        non_existent_build = Path(self.temp_dir) / "nonexistent"
+        self.assertEqual(discover_cmake_targets(self.source_dir), ["first", "second"])
 
-        # Create a CMakeLists.txt with targets
-        cmake_file = self.source_dir / "CMakeLists.txt"
-        cmake_file.write_text(
+    def test_discover_cmake_targets_leaves_out_libraries(self):
+        """Programs are found without a build directory, libraries are left out."""
+        self.write_cmake(
+            "examples/one",
             """
 project(TestProject)
 add_executable(my_app main.cpp)
 add_library(my_lib STATIC src/lib.cpp)
-"""
+""",
         )
 
-        targets = discover_cmake_targets(self.source_dir, non_existent_build)
+        targets = discover_cmake_targets(self.source_dir)
 
-        self.assertIn("my_app", targets)
-        self.assertIn("my_lib", targets)
+        self.assertEqual(targets, ["my_app"])
 
     def test_discover_cmake_targets_fallback_to_defaults(self):
         """Test target discovery fallback to default targets."""
         # No CMakeLists.txt files, no cmake help - should use fallback
-        targets = discover_cmake_targets(self.source_dir, self.build_dir)
+        targets = discover_cmake_targets(self.source_dir)
 
         # Should contain fallback targets
         expected_fallbacks = ["rojo-renderer", "unit-tests", "perf-tests", "rojo-tests"]
         for target in expected_fallbacks:
             self.assertIn(target, targets)
 
-    def test_discover_cmake_targets_skips_third_party(self):
-        """Test that third-party directories are skipped."""
-        # Create third-party directory with CMakeLists.txt
-        third_party_dir = self.source_dir / "third-party" / "some-lib"
-        third_party_dir.mkdir(parents=True)
-        third_party_cmake = third_party_dir / "CMakeLists.txt"
-        third_party_cmake.write_text("add_executable(third_party_target main.cpp)")
+    def test_discover_cmake_targets_skips_other_folders(self):
+        """Only examples/ is read: not dependencies and not build folders."""
+        self.write_cmake("examples/one", "add_executable(main_target main.cpp)")
+        for folder in [
+            "third-party/some-lib",
+            "rojo-rhi/Templates/Starter",
+            "build/_deps/fetched",
+        ]:
+            self.write_cmake(folder, "add_executable(other_target main.cpp)")
 
-        # Create main CMakeLists.txt
-        main_cmake = self.source_dir / "CMakeLists.txt"
-        main_cmake.write_text("add_executable(main_target main.cpp)")
+        targets = discover_cmake_targets(self.source_dir)
 
-        targets = discover_cmake_targets(self.source_dir, self.build_dir)
-
-        self.assertIn("main_target", targets)
-        self.assertNotIn("third_party_target", targets)
+        self.assertEqual(targets, ["main_target"])
 
     def test_discover_build_targets_backward_compatibility(self):
         """Test that discover_build_targets still works for backward compatibility."""
         # This should call discover_cmake_targets internally
-        with patch("utils.configure_utils.discover_cmake_targets") as mock_discover:
+        with patch("utils.configure.cmake_core.discover_cmake_targets") as mock_discover:
             mock_discover.return_value = ["test_target"]
 
             targets = discover_build_targets(self.build_dir)
@@ -1138,10 +1231,7 @@ add_library(my_lib STATIC src/lib.cpp)
                 if self.build_dir.name == "build"
                 else self.build_dir
             )
-            mock_discover.assert_called_once_with(expected_source, self.build_dir)
-
-
-# Command pattern architecture successfully replaced old handle functions
+            mock_discover.assert_called_once_with(expected_source)
 
 
 if __name__ == "__main__":

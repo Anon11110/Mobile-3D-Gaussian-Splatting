@@ -13,6 +13,8 @@ from .platformBase import PlatformConfig
 class MacOSConfig(PlatformConfig):
     """macOS-specific configuration."""
 
+    default_backend = "metal4"
+
     # macOS-specific CMake generators
     XCODE = "Xcode"
     UNIX_MAKEFILES = "Unix Makefiles"

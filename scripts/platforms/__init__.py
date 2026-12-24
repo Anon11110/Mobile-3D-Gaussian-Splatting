@@ -20,5 +20,4 @@ def get_platform_config() -> Optional[PlatformConfig]:
     elif system == "darwin":
         return MacOSConfig()
     else:
-        print(f"Unsupported platform: {system}")
         return None

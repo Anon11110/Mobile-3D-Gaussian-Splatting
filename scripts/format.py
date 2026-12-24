@@ -19,6 +19,7 @@ ALLOWED_EXTENSIONS = {
 # Hardcoded directories to skip (takes priority over FORMAT_DIRS)
 SKIPPED_DIRS = {
     "third-party",
+    "rojo-rhi",
     "build",
     ".git",
     ".vscode",
