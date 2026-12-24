@@ -73,7 +73,7 @@ class Scene
 	rhi::FenceHandle UploadAttributeData();
 
 	// Triggers a new sort based on the camera's view matrix
-	void UpdateView(const math::mat4 &view_matrix);
+	void UpdateView(const math::mat4 &view_matrix, bool near_to_far);
 
 	// Checks for sorted data and uploads it to the GPU if available
 	rhi::FenceHandle ConsumeAndUploadSortedIndices();
@@ -139,8 +139,9 @@ class Scene
 	container::vector<math::vec3>         splatPositions;
 	container::unique_ptr<CpuSplatSorter> cpuSplatSorter;
 
-	// Store last sorted indices for verification
+	// Store last sorted indices and their direction for verification
 	mutable container::vector<uint32_t> lastSortedIndices;
+	bool                                lastSortedNearToFar{false};
 
 	// Dynamic scene management
 	container::unordered_map<SplatMesh::ID, MeshGpuRange> meshGpuRanges;

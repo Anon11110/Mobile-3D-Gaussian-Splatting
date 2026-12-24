@@ -1,10 +1,14 @@
 #include "test_framework.h"
 
 #include <chrono>
+#include <msplat/app/camera.h>
 #include <msplat/core/log.h>
 #include <msplat/core/math/math.h>
+#include <msplat/engine/scene/scene.h>
 #include <msplat/engine/sorting/cpu_splat_sorter.h>
+#include <msplat/engine/sorting/splat_sort_backend.h>
 #include <random>
+#include <rhi/rhi.h>
 #include <thread>
 #include <vector>
 
@@ -94,6 +98,31 @@ bool SortAndCheck(msplat::engine::CpuSplatSorter                      &sorter,
 	return false;
 }
 
+// Updates until the indices the backend uploaded are in the wanted order.
+bool UpdateUntilInOrder(msplat::engine::CpuSplatSortBackend                 &backend,
+                        const msplat::app::Camera                           &camera,
+                        rhi::IRHIBuffer                                     *sortedIndices,
+                        const msplat::container::vector<msplat::math::vec3> &positions,
+                        bool                                                 near_to_far)
+{
+	const auto deadline = std::chrono::steady_clock::now() + kSortTimeout;
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		backend.Update(camera);
+
+		const auto *mapped  = static_cast<const uint32_t *>(sortedIndices->Map());
+		const bool  inOrder = mapped && IsInOrder({mapped, positions.size()}, positions, near_to_far);
+		sortedIndices->Unmap();
+		if (inOrder)
+			return true;
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+
+	LOG_WARNING("Backend did not upload indices with near_to_far={}", near_to_far);
+	return false;
+}
+
 }        // namespace
 
 TEST(cpu_splat_sorter_default_far_to_near)
@@ -138,4 +167,48 @@ TEST(cpu_splat_sorter_direction_change)
 	       SortAndCheck(sorter, positions, true) &&
 	       SortAndCheck(sorter, positions, false) &&
 	       SortAndCheck(sorter, positions, true);
+}
+
+TEST(cpu_splat_sort_backend_direction)
+{
+	rhi::DeviceHandle device = rhi::CreateRHIDevice();
+	if (!device)
+		return false;
+
+	const auto positions = MakeSplatPositions();
+	auto       splatData = msplat::container::make_shared<msplat::engine::SplatSoA>();
+	splatData->Resize(kSplatCount, 0);
+	for (uint32_t i = 0; i < kSplatCount; ++i)
+	{
+		splatData->posX[i] = positions[i].x;
+		splatData->posY[i] = positions[i].y;
+		splatData->posZ[i] = positions[i].z;
+	}
+
+	msplat::engine::Scene scene(device.Get());
+	scene.AddMesh(splatData);
+	scene.AllocateGpuBuffers();
+
+	rhi::BufferDesc desc{};
+	desc.size                = kSplatCount * sizeof(uint32_t);
+	desc.usage               = rhi::BufferUsage::TRANSFER_DST;
+	desc.resourceUsage       = rhi::ResourceUsage::Readback;
+	rhi::BufferHandle buffer = device->CreateBuffer(desc);
+
+	msplat::engine::CpuSplatSortBackend backend;
+	if (!backend.Initialize(device.Get(), &scene, buffer, kSplatCount))
+		return false;
+
+	// The default camera is on +Z looking down -Z
+	const msplat::app::Camera camera;
+
+	if (!UpdateUntilInOrder(backend, camera, buffer.Get(), positions, false))
+		return false;
+
+	backend.SetSortAscending(true);
+	if (!UpdateUntilInOrder(backend, camera, buffer.Get(), positions, true))
+		return false;
+
+	backend.SetSortAscending(false);
+	return UpdateUntilInOrder(backend, camera, buffer.Get(), positions, false);
 }

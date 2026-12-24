@@ -267,6 +267,16 @@ class CpuSplatSortBackend : public ISplatSortBackend
 
 	bool VerifySort() override;
 
+	void SetSortAscending(bool ascending) override
+	{
+		m_sortAscending = ascending;
+	}
+
+	bool IsSortAscending() const override
+	{
+		return m_sortAscending;
+	}
+
   private:
 	rhi::IRHIDevice  *m_device = nullptr;
 	Scene            *m_scene  = nullptr;
@@ -281,6 +291,9 @@ class CpuSplatSortBackend : public ISplatSortBackend
 
 	// Store last view matrix for verification
 	math::mat4 m_lastViewMatrix{math::Identity()};
+
+	// Sort direction
+	bool m_sortAscending = false;        // false = far-to-near, true = near-to-far
 };
 
 }        // namespace msplat::engine

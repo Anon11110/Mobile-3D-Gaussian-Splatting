@@ -660,7 +660,7 @@ bool Scene::IsAttributeDataUploaded() const
 	return attributeDataUploaded;
 }
 
-void Scene::UpdateView(const math::mat4 &view_matrix)
+void Scene::UpdateView(const math::mat4 &view_matrix, bool near_to_far)
 {
 	if (!cpuSplatSorter)
 	{
@@ -669,7 +669,7 @@ void Scene::UpdateView(const math::mat4 &view_matrix)
 	}
 
 	UpdateSplatPositions();
-	cpuSplatSorter->RequestSort(splatPositions, view_matrix);
+	cpuSplatSorter->RequestSort(splatPositions, view_matrix, near_to_far);
 }
 
 rhi::FenceHandle Scene::ConsumeAndUploadSortedIndices()
@@ -771,6 +771,7 @@ container::span<const uint32_t> Scene::GetCpuSortedIndices()
 	{
 		// Store a copy for verification
 		lastSortedIndices.assign(indices.begin(), indices.end());
+		lastSortedNearToFar = cpuSplatSorter->IsSortedNearToFar();
 	}
 	return indices;
 }
@@ -793,9 +794,12 @@ bool Scene::VerifyCpuSortOrder(const math::mat4 &viewMatrix) const
 
 	const auto &sortedIndices = lastSortedIndices;
 
-	LOG_INFO("Checking if {} depths are sorted in ascending order...", sortedIndices.size());
+	LOG_INFO("Checking if {} depths are sorted {}...", sortedIndices.size(),
+	         lastSortedNearToFar ? "near-to-far" : "far-to-near");
 
-	// Compute depths and verify they are non-decreasing
+	// View-space z must be non-decreasing for far-to-near; negate it for near-to-far
+	const float depthSign = lastSortedNearToFar ? -1.0f : 1.0f;
+
 	float prevDepth      = -std::numeric_limits<float>::max();
 	bool  allCorrect     = true;
 	int   errorCount     = 0;
@@ -812,7 +816,7 @@ bool Scene::VerifyCpuSortOrder(const math::mat4 &viewMatrix) const
 			return false;
 		}
 
-		float depth = ComputeViewSpaceDepth(splatPositions[idx], viewMatrix);
+		float depth = depthSign * ComputeViewSpaceDepth(splatPositions[idx], viewMatrix);
 
 		if (depth < prevDepth)
 		{

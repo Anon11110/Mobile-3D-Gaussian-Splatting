@@ -42,7 +42,7 @@ void CpuSplatSortBackend::Update(const app::Camera &camera)
 	}
 
 	// Trigger async sort via Scene
-	m_scene->UpdateView(currentViewMatrix);
+	m_scene->UpdateView(currentViewMatrix, m_sortAscending);
 
 	// Check if sort completed and upload
 	if (m_scene->IsCpuSortComplete())

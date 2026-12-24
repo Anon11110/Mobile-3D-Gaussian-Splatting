@@ -3302,6 +3302,7 @@ void GaussianSplatRendererApp::PerformCrossBackendVerification()
 	}
 
 	// Trigger CPU sort
+	cpuBackend->SetSortAscending(m_backend->IsSortAscending());
 	cpuBackend->Update(m_camera);
 
 	// Wait for CPU sort to complete (poll until done)
