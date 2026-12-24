@@ -94,6 +94,9 @@ class IRHIDevice : public IRefCounted
 	// Frame retirement for GPU resource lifetime management
 	virtual void RetireCompletedFrame() = 0;
 
+	// Whether an indirect draw may have a non-zero firstInstance
+	virtual bool SupportsIndirectFirstInstance() const = 0;
+
 	// Query pool operations
 	virtual double GetTimestampPeriod() const = 0;
 	virtual bool   GetQueryPoolResults(

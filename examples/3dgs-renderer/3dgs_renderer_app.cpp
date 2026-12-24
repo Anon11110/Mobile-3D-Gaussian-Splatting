@@ -1152,7 +1152,7 @@ void GaussianSplatRendererApp::OnRender()
 					computeCmdList->BindDescriptorSet(0, m_splatPrecomputeDescriptorSets[writeIndex].Get());
 
 					uint32_t dispatchSize    = std::max((splatCount + 255) / 256, 1u);
-					uint32_t precomputePC[4] = {splatCount, needAscendingSort ? 1u : 0u, m_chunkCount, dispatchSize};
+					uint32_t precomputePC[4] = {splatCount, needAscendingSort ? 1u : 0u, GetPrecomputeChunkCount(), dispatchSize};
 					computeCmdList->PushConstants(rhi::ShaderStageFlags::COMPUTE, 0,
 					                              {reinterpret_cast<const std::byte *>(precomputePC), sizeof(precomputePC)});
 					computeCmdList->Dispatch(dispatchSize);
@@ -1306,7 +1306,7 @@ void GaussianSplatRendererApp::OnRender()
 				cmdList->BindDescriptorSet(0, m_splatPrecomputeDescriptorSets[m_currentFrame].Get());
 
 				uint32_t dispatchSize    = std::max((splatCount + 255) / 256, 1u);
-				uint32_t precomputePC[4] = {splatCount, needAscendingSort ? 1u : 0u, m_chunkCount, dispatchSize};
+				uint32_t precomputePC[4] = {splatCount, needAscendingSort ? 1u : 0u, GetPrecomputeChunkCount(), dispatchSize};
 				cmdList->PushConstants(rhi::ShaderStageFlags::COMPUTE, 0,
 				                       {reinterpret_cast<const std::byte *>(precomputePC), sizeof(precomputePC)});
 				cmdList->Dispatch(dispatchSize);
@@ -4469,6 +4469,12 @@ void GaussianSplatRendererApp::ResizeTransmCullingResources(uint32_t width, uint
 	LOG_INFO("Transmittance culling resources resized to {}x{}", width, height);
 }
 
+uint32_t GaussianSplatRendererApp::GetPrecomputeChunkCount() const
+{
+	// Its chunks are drawn indirectly, each after the first from a non-zero firstInstance
+	return m_deviceManager->GetDevice()->SupportsIndirectFirstInstance() ? m_chunkCount : 1;
+}
+
 void GaussianSplatRendererApp::RenderTransmittanceCulling(
     rhi::IRHICommandList *cmdList,
     uint32_t              splatCount,
@@ -4483,7 +4489,8 @@ void GaussianSplatRendererApp::RenderTransmittanceCulling(
 	// When using GPU-driven pipeline, per-chunk draw commands are pre-written
 	// at offset 100 in the indirect args buffer by PrepareIndirectArgs shader
 	// Otherwise, compute chunk sizes from total splatCount on the CPU
-	uint32_t splatsPerChunk = (splatCount + m_chunkCount - 1) / m_chunkCount;
+	const uint32_t chunkCount     = indirectArgsBuffer ? GetPrecomputeChunkCount() : m_chunkCount;
+	uint32_t       splatsPerChunk = (splatCount + chunkCount - 1) / chunkCount;
 
 	// Barrier: Transition accumulation texture to local read layout
 	rhi::TextureTransition accumTransition{};
@@ -4526,7 +4533,7 @@ void GaussianSplatRendererApp::RenderTransmittanceCulling(
 	cmdList->SetScissor(0, 0, width, height);
 
 	// Render chunks with interleaved stencil updates
-	for (uint32_t chunk = 0; chunk < m_chunkCount; ++chunk)
+	for (uint32_t chunk = 0; chunk < chunkCount; ++chunk)
 	{
 		// === Render splats for this chunk ===
 		if (m_splatPrecomputeEnabled && m_splatTransmCullingPipelinePreprocessed && m_descriptorSetsPreprocessed[frameIndex])
@@ -4558,7 +4565,7 @@ void GaussianSplatRendererApp::RenderTransmittanceCulling(
 		}
 
 		// === Stencil update pass (except for last chunk) ===
-		if (chunk < m_chunkCount - 1)
+		if (chunk < chunkCount - 1)
 		{
 			// Barrier: color attachment write -> input attachment read
 			rhi::MemoryBarrier colorToInput{};

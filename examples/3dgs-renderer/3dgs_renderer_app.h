@@ -485,4 +485,6 @@ class GaussianSplatRendererApp : public app::IApplication
 	void RenderTransmittanceCulling(rhi::IRHICommandList *cmdList, uint32_t splatCount,
 	                                uint32_t width, uint32_t height, uint32_t imageIndex,
 	                                uint32_t frameIndex, rhi::IRHIBuffer *indirectArgsBuffer = nullptr);
+
+	uint32_t GetPrecomputeChunkCount() const;
 };

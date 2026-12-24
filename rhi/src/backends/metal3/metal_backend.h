@@ -477,6 +477,8 @@ class MetalDevice final : public RefCounter<IRHIDevice>
 
 	void RetireCompletedFrame() override;
 
+	bool SupportsIndirectFirstInstance() const override;
+
 	double GetTimestampPeriod() const override;
 	bool   GetQueryPoolResults(IRHIQueryPool *queryPool, uint32_t firstQuery, uint32_t queryCount,
 	                           void *data, size_t dataSize, size_t stride,

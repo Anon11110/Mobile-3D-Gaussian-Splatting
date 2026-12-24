@@ -58,6 +58,7 @@ class VulkanDevice final : public RefCounter<IRHIDevice>
 	bool hasDynamicRendering;
 	bool hasDynamicRenderingLocalRead = false;
 	bool hasPipelineStatisticsQuery   = false;
+	bool hasIndirectFirstInstance     = false;
 
 	// Timestamp period for GPU profiling (nanoseconds)
 	float timestampPeriod;
@@ -386,6 +387,11 @@ class VulkanDevice final : public RefCounter<IRHIDevice>
 			}
 			throw;
 		}
+	}
+
+	bool SupportsIndirectFirstInstance() const override
+	{
+		return hasIndirectFirstInstance;
 	}
 
 	double GetTimestampPeriod() const override
@@ -1145,12 +1151,12 @@ class VulkanDevice final : public RefCounter<IRHIDevice>
 			fprintf(stdout, "Pipeline statistics queries unavailable; fragment invocation profiling disabled\n");
 		}
 
-		// Indirect draws may only use a nonzero firstInstance when this feature is enabled.
-		// Transmittance culling relies on it: each chunk's draw command starts at its first splat.
+		// Precomputed transmittance culling draws each chunk indirectly from its first instance
+		hasIndirectFirstInstance                 = supportedFeatures.drawIndirectFirstInstance == VK_TRUE;
 		deviceFeatures.drawIndirectFirstInstance = supportedFeatures.drawIndirectFirstInstance;
-		if (!supportedFeatures.drawIndirectFirstInstance)
+		if (!hasIndirectFirstInstance)
 		{
-			fprintf(stderr, "Warning: drawIndirectFirstInstance not supported; GPU-driven transmittance culling will not render correctly\n");
+			fprintf(stdout, "Indirect first instance unavailable; precomputed transmittance culling uses one chunk\n");
 		}
 
 		// Check if Vulkan 1.3 is supported (dynamic rendering is core in 1.3)

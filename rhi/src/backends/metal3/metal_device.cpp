@@ -658,6 +658,11 @@ void MetalDevice::WaitIdle()
 void MetalDevice::RetireCompletedFrame()
 {}
 
+bool MetalDevice::SupportsIndirectFirstInstance() const
+{
+	return true;
+}
+
 double MetalDevice::GetTimestampPeriod() const
 {
 	return 1.0;
