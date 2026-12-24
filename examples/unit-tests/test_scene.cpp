@@ -220,7 +220,50 @@ float HalfToFloat(uint16_t half)
 	return (half & 0x8000) ? -value : value;
 }
 
-// Packs the meshes in order and checks all 48 halfs of every 24-uint slot
+msplat::container::shared_ptr<msplat::engine::SplatSoA> MakeShTestData(const ShTestMesh &mesh)
+{
+	const uint32_t coeffsPerChannel = mesh.coeffsPerSplat / 3;
+
+	auto soa = msplat::container::make_shared<msplat::engine::SplatSoA>();
+	soa->Resize(mesh.numSplats, mesh.coeffsPerSplat);
+	for (uint32_t splat = 0; splat < mesh.numSplats; ++splat)
+	{
+		soa->rotX[splat] = 1.0f;        // Quaternion w, so Scene can normalize it
+		for (uint32_t c = 0; c < 3; ++c)
+		{
+			for (uint32_t i = 0; i < coeffsPerChannel; ++i)
+			{
+				soa->fRest[splat * mesh.coeffsPerSplat + c * coeffsPerChannel + i] = ShTestValue(mesh.seed, splat, c, i);
+			}
+		}
+	}
+	return soa;
+}
+
+// Checks all 48 halfs of each of the mesh's 24-uint slots, starting at firstSplat
+bool CheckShSlots(const uint32_t *packed, const ShTestMesh &mesh, uint32_t firstSplat)
+{
+	for (uint32_t splat = 0; splat < mesh.numSplats; ++splat)
+	{
+		const uint32_t globalIndex = firstSplat + splat;
+		for (uint32_t h = 0; h < 48; ++h)
+		{
+			// Halfs are interleaved RGB triplets; missing coefficients and padding are zero
+			const uint32_t i        = h / 3;
+			const float    expected = (i < mesh.coeffsPerSplat / 3) ? ShTestValue(mesh.seed, splat, h % 3, i) : 0.0f;
+			const float    actual   = HalfToFloat(static_cast<uint16_t>(packed[globalIndex * 24 + h / 2] >> ((h % 2) * 16)));
+
+			if (actual != expected)
+			{
+				LOG_WARNING("SH mismatch at splat {} half {}: {}, expected={}", globalIndex, h, actual, expected);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+// Packs the meshes in order and checks every slot
 bool CheckShPacking(const std::vector<ShTestMesh> &meshes)
 {
 	msplat::container::vector<uint32_t> packed;
@@ -228,22 +271,7 @@ bool CheckShPacking(const std::vector<ShTestMesh> &meshes)
 
 	for (const auto &mesh : meshes)
 	{
-		const uint32_t coeffsPerChannel = mesh.coeffsPerSplat / 3;
-
-		msplat::engine::SplatSoA soa;
-		soa.Resize(mesh.numSplats, mesh.coeffsPerSplat);
-		for (uint32_t splat = 0; splat < mesh.numSplats; ++splat)
-		{
-			for (uint32_t c = 0; c < 3; ++c)
-			{
-				for (uint32_t i = 0; i < coeffsPerChannel; ++i)
-				{
-					soa.fRest[splat * mesh.coeffsPerSplat + c * coeffsPerChannel + i] = ShTestValue(mesh.seed, splat, c, i);
-				}
-			}
-		}
-
-		msplat::engine::AppendPackedSH(soa, packed);
+		msplat::engine::AppendPackedSH(*MakeShTestData(mesh), packed);
 		totalSplats += mesh.numSplats;
 	}
 
@@ -253,25 +281,12 @@ bool CheckShPacking(const std::vector<ShTestMesh> &meshes)
 		return false;
 	}
 
-	uint32_t globalIndex = 0;
+	uint32_t firstSplat = 0;
 	for (const auto &mesh : meshes)
 	{
-		for (uint32_t splat = 0; splat < mesh.numSplats; ++splat, ++globalIndex)
-		{
-			for (uint32_t h = 0; h < 48; ++h)
-			{
-				// Halfs are interleaved RGB triplets; missing coefficients and padding are zero
-				const uint32_t i        = h / 3;
-				const float    expected = (i < mesh.coeffsPerSplat / 3) ? ShTestValue(mesh.seed, splat, h % 3, i) : 0.0f;
-				const float    actual   = HalfToFloat(static_cast<uint16_t>(packed[globalIndex * 24 + h / 2] >> ((h % 2) * 16)));
-
-				if (actual != expected)
-				{
-					LOG_WARNING("SH mismatch at splat {} half {}: {}, expected={}", globalIndex, h, actual, expected);
-					return false;
-				}
-			}
-		}
+		if (!CheckShSlots(packed.data(), mesh, firstSplat))
+			return false;
+		firstSplat += mesh.numSplats;
 	}
 
 	return true;
@@ -292,4 +307,66 @@ TEST(scene_sh_packing_mixed_degrees)
 {
 	// 9, 45 and 24 coefficients are SH degrees 1, 3 and 2
 	return CheckShPacking({{2, 9, 0}, {3, 45, 500}, {2, 24, 1000}});
+}
+
+TEST(scene_sh_upload_mixed_meshes)
+{
+	rhi::DeviceHandle device = rhi::CreateRHIDevice();
+	if (!device)
+		return false;
+
+	// With SH, without, with
+	const ShTestMesh meshes[] = {{2, 45, 0}, {3, 0, 0}, {3, 45, 1000}};
+
+	msplat::engine::Scene scene(device.Get());
+	for (const auto &mesh : meshes)
+	{
+		scene.AddMesh(MakeShTestData(mesh));
+	}
+	scene.AllocateGpuBuffers();
+
+	auto uploadFence = scene.UploadAttributeData();
+	if (!uploadFence)
+	{
+		LOG_WARNING("Failed to create upload fence");
+		return false;
+	}
+	uploadFence->Wait();
+	device->RetireCompletedFrame();
+
+	const auto  &shRest = scene.GetGpuData().shRest;
+	const size_t size   = scene.GetTotalSplatCount() * 24 * sizeof(uint32_t);
+	if (!shRest || shRest->GetSize() != size)
+	{
+		LOG_WARNING("GPU SH buffer is missing or has the wrong size");
+		return false;
+	}
+
+	rhi::BufferDesc desc{};
+	desc.size                  = size;
+	desc.usage                 = rhi::BufferUsage::TRANSFER_DST;
+	desc.resourceUsage         = rhi::ResourceUsage::Readback;
+	rhi::BufferHandle readback = device->CreateBuffer(desc);
+
+	// Copy on the queue that did the upload
+	auto cmdList = device->CreateCommandList(rhi::QueueType::TRANSFER);
+	cmdList->Begin();
+	const rhi::BufferCopy region{0, 0, size};
+	cmdList->CopyBuffer(shRest.Get(), readback.Get(), {&region, 1});
+	cmdList->End();
+
+	rhi::IRHICommandList *cmdLists[] = {cmdList.Get()};
+	device->SubmitCommandLists(cmdLists, rhi::QueueType::TRANSFER);
+	device->WaitIdle();
+
+	const auto *packed = static_cast<const uint32_t *>(readback->Map());
+	bool        ok     = packed != nullptr;
+	uint32_t    first  = 0;
+	for (const auto &mesh : meshes)
+	{
+		ok = ok && CheckShSlots(packed, mesh, first);
+		first += mesh.numSplats;
+	}
+	readback->Unmap();
+	return ok;
 }

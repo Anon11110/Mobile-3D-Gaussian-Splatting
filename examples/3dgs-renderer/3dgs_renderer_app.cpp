@@ -2400,6 +2400,12 @@ void GaussianSplatRendererApp::RecreateSHDependentPipelines()
 		m_splatPrecomputePipeline = device->CreateComputePipeline(splatPrecomputePipelineDesc);
 	}
 
+	// Not there yet when the first model loads during initialization
+	if (m_splatTransmCullingPipeline)
+	{
+		CreateSplatTransmCullingPipelines();
+	}
+
 	LOG_INFO("Recreated SH-dependent pipelines with SH degree {}", m_currentShDegree);
 }
 
@@ -4350,6 +4356,16 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 
 	m_stencilUpdatePipeline = device->CreateGraphicsPipeline(stencilPipelineDesc);
 
+	CreateSplatTransmCullingPipelines();
+
+	LOG_INFO("Transmittance culling resources created ({}x{}, {} chunks)", fbWidth, fbHeight, m_chunkCount);
+}
+
+void GaussianSplatRendererApp::CreateSplatTransmCullingPipelines()
+{
+	auto *device    = m_deviceManager->GetDevice();
+	auto *swapchain = m_deviceManager->GetSwapchain();
+
 	// Create splat pipeline (front-to-back blending + stencil test to skip saturated pixels)
 	rhi::GraphicsPipelineDesc splatPipelineDesc{};
 	splatPipelineDesc.vertexShader                = m_vertexShader.Get();
@@ -4378,6 +4394,7 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 	splatPipelineDesc.targetSignature.colorFormats = {swapchain->GetBackBuffer(0)->GetFormat()};
 	splatPipelineDesc.targetSignature.depthFormat  = rhi::TextureFormat::D32_SFLOAT_S8_UINT;
 	splatPipelineDesc.descriptorSetLayouts         = {m_descriptorSetLayout.Get()};
+	splatPipelineDesc.vertexSpecialization         = rhi::MakeSpecConstantU32(0, m_currentShDegree);
 
 	m_splatTransmCullingPipeline = device->CreateGraphicsPipeline(splatPipelineDesc);
 
@@ -4387,10 +4404,9 @@ void GaussianSplatRendererApp::CreateTransmCullingResources()
 		rhi::GraphicsPipelineDesc prepSplatPipelineDesc = splatPipelineDesc;
 		prepSplatPipelineDesc.vertexShader              = m_vertexShaderPreprocessed.Get();
 		prepSplatPipelineDesc.descriptorSetLayouts      = {m_descriptorSetLayoutPreprocessed.Get()};
+		prepSplatPipelineDesc.vertexSpecialization      = {};        // Its shader has no SH_DEGREE
 		m_splatTransmCullingPipelinePreprocessed        = device->CreateGraphicsPipeline(prepSplatPipelineDesc);
 	}
-
-	LOG_INFO("Transmittance culling resources created ({}x{}, {} chunks)", fbWidth, fbHeight, m_chunkCount);
 }
 
 void GaussianSplatRendererApp::ResizeTransmCullingResources(uint32_t width, uint32_t height)

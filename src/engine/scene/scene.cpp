@@ -599,7 +599,7 @@ void Scene::AllocateGpuBuffersInternal()
 	// For standard 3DGS models with SH degree 3, we need exactly 45 coefficients per splat
 	{
 		BufferDesc desc{};
-		desc.usage         = BufferUsage::STORAGE | BufferUsage::TRANSFER_DST;
+		desc.usage         = BufferUsage::STORAGE | BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC;        // SRC for readback
 		desc.resourceUsage = ResourceUsage::Static;
 
 		if (maxShCoeffsPerSplat > 0)

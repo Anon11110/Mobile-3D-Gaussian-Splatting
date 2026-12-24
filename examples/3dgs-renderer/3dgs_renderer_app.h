@@ -480,6 +480,7 @@ class GaussianSplatRendererApp : public app::IApplication
 
 	// Transmittance culling helpers
 	void CreateTransmCullingResources();
+	void CreateSplatTransmCullingPipelines();
 	void ResizeTransmCullingResources(uint32_t width, uint32_t height);
 	void RenderTransmittanceCulling(rhi::IRHICommandList *cmdList, uint32_t splatCount,
 	                                uint32_t width, uint32_t height, uint32_t imageIndex,
