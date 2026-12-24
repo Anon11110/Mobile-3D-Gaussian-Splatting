@@ -1,7 +1,7 @@
 #pragma once
 
-// This header includes Windows.h once and only undefines the CreateSemaphore
-// macro that conflicts with our RHI interface.
+// This header includes Windows.h once, without its min, max and CreateSemaphore
+// macros.
 
 #ifdef _WIN32
 
@@ -14,7 +14,6 @@
 
 #	include <Windows.h>
 
-// Only undef the specific macro that causes our conflict
 #	ifdef CreateSemaphore
 #		undef CreateSemaphore
 #	endif

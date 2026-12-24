@@ -349,7 +349,7 @@ struct Warnings
 ROJO_TEST(RojoModelsPackOneAfterTheOther)
 {
 	const std::array<uint32_t, 3> counts{2, 3, 1};
-	const std::array<uint32_t, 3> coefficients{45, 0, 3};
+	const std::array<uint32_t, 3> coefficients{45, 0, 9};
 	std::array<SplatSoA, 3>       splats;
 	std::array<math::mat4, 3>     matrices;
 	for (size_t m = 0; m < 3; ++m)
@@ -375,6 +375,7 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 		}
 		matrices[m] = glm::translate(glm::mat4(1.0f), glm::vec3(float(m), 0.0f, -1.0f));
 	}
+	ROJO_ASSERT_EQ(uint32_t(1), splats[2].shDegree);
 
 	for (size_t used : {size_t(2), size_t(3)})
 	{
@@ -614,7 +615,7 @@ ROJO_TEST(RojoModelsEmptySceneDrawsTheBackground)
 
 // translate * rotZ * rotY * rotX * scale: by hand, (1, 2, 3) doubled, then turned by a quarter about x, y and z
 // in turn, then moved.
-ROJO_TEST(RojoModelsPlaceAsTheCurrentRenderer)
+ROJO_TEST(RojoModelsPlaceByScaleTurnAndMove)
 {
 	const math::mat4 matrix = ModelMatrix({.position = {10.0f, 20.0f, 30.0f}, .rotation = {90.0f, 90.0f, 90.0f}, .scale = 2.0f});
 	const math::vec4 actual = matrix * math::vec4(1.0f, 2.0f, 3.0f, 1.0f);

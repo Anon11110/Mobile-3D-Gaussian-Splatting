@@ -357,11 +357,8 @@ ROJO_TEST(SplatScenePacksShByCoefficient)
 	for (const auto &[perChannel, degree] : {std::pair{3u, 1u}, std::pair{8u, 2u}, std::pair{15u, 3u}})
 	{
 		const uint32_t perSplat = perChannel * 3;
-		// Set by hand: Resize does not take every count
-		SplatSoA splats         = MakeSplats(2);
-		splats.shDegree         = degree;
-		splats.shCoeffsPerSplat = perSplat;
-		splats.fRest.resize(2 * perSplat);
+		SplatSoA       splats   = MakeSplats(2, perSplat);
+		ROJO_ASSERT_EQ(degree, splats.shDegree);
 		for (uint32_t i = 0; i < perSplat; ++i)
 		{
 			splats.fRest[i]            = float(i + 1);

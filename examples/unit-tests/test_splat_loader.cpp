@@ -245,7 +245,14 @@ TEST(splat_loader_sh_72_values)
 	return CheckShLoad(72, 3);
 }
 
-// 45 coefficients for each of 100 million splats do not fit the 32-bit indices of fRest
+TEST(splat_soa_stores_no_coefficients_without_an_sh_degree)
+{
+	msplat::engine::SplatSoA splats;
+	splats.Resize(2, 3);
+	return splats.numSplats == 2 && splats.shDegree == 0 && splats.shCoeffsPerSplat == 0 && splats.fRest.empty();
+}
+
+// 45 coefficients for each of 100 million splats do not fit in 32 bits
 TEST(splat_loader_rejects_more_sh_than_fits)
 {
 	const auto     stamp   = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -260,7 +267,7 @@ TEST(splat_loader_rejects_more_sh_than_fits)
 	msplat::engine::SplatLoader loader;
 	try
 	{
-		loader.Load(plyPath).get();
+		(void) loader.Load(plyPath).get();
 	}
 	catch (const std::exception &e)
 	{

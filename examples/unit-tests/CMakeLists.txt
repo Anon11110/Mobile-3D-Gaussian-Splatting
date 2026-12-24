@@ -34,6 +34,6 @@ set_target_properties(unit-tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
-# Setup asset downloading and copying for scene tests
+# Setup asset downloading and copying for the loader tests
 include(${CMAKE_SOURCE_DIR}/cmake/copy_assets.cmake)
 setup_splat_assets(unit-tests)

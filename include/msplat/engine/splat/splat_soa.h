@@ -52,10 +52,10 @@ struct SplatSoA
 	}
 #endif
 
+	// SH degrees 1 to 3 have 9, 24 and 45 coefficients per splat. With any other count, none are stored.
 	void Resize(uint32_t count, uint32_t coeffsPerSplat)
 	{
-		numSplats        = count;
-		shCoeffsPerSplat = coeffsPerSplat;
+		numSplats = count;
 
 		if (coeffsPerSplat == 45)
 		{
@@ -73,6 +73,7 @@ struct SplatSoA
 		{
 			shDegree = 0;
 		}
+		shCoeffsPerSplat = shDegree > 0 ? coeffsPerSplat : 0;
 
 		posX.resize(count);
 		posY.resize(count);
@@ -100,7 +101,7 @@ struct SplatSoA
 		fDc1.resize(count);
 		fDc2.resize(count);
 
-		fRest.resize(count * coeffsPerSplat);
+		fRest.resize(size_t{count} * shCoeffsPerSplat);
 	}
 
 	void Clear() noexcept

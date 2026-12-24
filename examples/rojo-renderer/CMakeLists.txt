@@ -39,4 +39,7 @@ target_include_directories(rojo-renderer PRIVATE ${CMAKE_SOURCE_DIR}/examples/ro
 target_link_libraries(rojo-renderer PRIVATE msplat-rojo msplat-rojo-imgui-adapter imgui app RojoRHI::RojoRHI glfw)
 target_compile_definitions(rojo-renderer PRIVATE "MSPLAT_ROJO_BACKEND=\"${ROJORHI_BACKEND}\"")
 rojorhi_d3d12_copy_runtime(rojo-renderer)
-set_target_properties(rojo-renderer PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_target_properties(rojo-renderer PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"  # The default scene is relative to it
+)

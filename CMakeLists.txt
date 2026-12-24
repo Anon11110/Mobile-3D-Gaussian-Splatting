@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.22.4)
 project(Mobile-3D-Gaussian-Splatting VERSION 1.0.0 LANGUAGES C CXX)
 
 # C++ Standard
@@ -28,14 +28,14 @@ include(cmake/core.cmake)
 # Include engine library configuration
 include(cmake/engine.cmake)
 
-# Include app library configuration
-include(cmake/app.cmake)
-
 # Add subdirectories
 if(APPLE)
     enable_language(OBJCXX)  # Must precede every add_subdirectory
 endif()
 include(cmake/glfw.cmake)
+
+# Include app library configuration
+include(cmake/app.cmake)
 include(cmake/imgui.cmake)
 enable_testing()
 include(cmake/rojorhi.cmake)
