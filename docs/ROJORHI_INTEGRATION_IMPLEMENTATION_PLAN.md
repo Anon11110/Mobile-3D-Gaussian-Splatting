@@ -1,25 +1,30 @@
 # RojoRHI integration
 
-This plan covers porting the renderer from its in-house RHI (rendering hardware interface, in `rhi/`) to
-[RojoRHI](https://github.com/AmanThuL/rojo-rhi). RojoRHI is pinned at the public release
-[v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3), as the submodule `third-party/rojo-rhi`.
+This plan covers porting the renderer from its in-house RHI (rendering hardware interface) to
+[RojoRHI](https://github.com/AmanThuL/rojo-rhi) and removing the in-house RHI. RojoRHI is pinned at the public
+release [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3), as the submodule `rojo-rhi`.
 
-The work is experimental; it is not merged into `dev` or `main`. It is behind the CMake option
-`MSPLAT_ENABLE_ROJORHI`, which is off by default. The in-house RHI remains the default. It also stays
-in use on Android and Linux, where RojoRHI v1.3.3 opens no GPU device.
+The work is experimental; it is not merged into `dev` or `main`. RojoRHI is its only backend, on macOS (Metal)
+and Windows (D3D12).
 
-The port lives in `cmake/rojorhi.cmake`, `src/rojo/` (splat passes), `shaders/slang/` (shaders in the
-[Slang](https://shader-slang.org) language), `examples/rojo-renderer/` and `examples/rojo-tests/`.
+In the stage results and below, "current renderer" means the renderer on the in-house RHI. It has since been
+removed and is kept on the branch `archive/in-house-rhi`.
+
+The port lives in `cmake/rojorhi.cmake`, `cmake/rojorhi_imgui.cmake`, `src/rojo/` (splat passes),
+`shaders/slang/` (shaders in the [Slang](https://shader-slang.org) language), `examples/rojo-renderer/` and
+`examples/rojo-tests/`.
 
 ## Build
 
 ```sh
-git submodule update --init third-party/rojo-rhi
-cmake -S . -B build-rojo -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMSPLAT_ENABLE_ROJORHI=ON
-cmake --build build-rojo --target rojo-tests rojo-renderer
-ctest --test-dir build-rojo --output-on-failure
-build-rojo/bin/rojo-renderer
+git submodule update --init --recursive
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+ctest --test-dir build --output-on-failure
+build/bin/rojo-renderer
 ```
+
+[README.md](../README.md) also describes the build with `scripts/configure.py`.
 
 Run `rojo-renderer` from the repository root, or pass `--scene <file>`; repeat it for several models.
 Options:
@@ -37,12 +42,11 @@ list of files under `assets/splats/`.
 
 Requirements:
 
-- macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (D3D12).
-  On Windows, D3D12 has been run on one GPU; see stage 5.
-- The dependencies of the normal build, including the Vulkan SDK and the other submodules. The
-  current renderer is configured in the same build tree.
-- Network access on the first configure, which downloads the Slang compiler, backend dependencies
-  that the release pins and Dear ImGui from GitHub.
+- macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC and a GPU with
+  D3D12 feature level 12_2. D3D12 has been run on one GPU; see stage 5.
+- CMake 3.22.4 or newer, Python 3, the submodules, and Ninja for the commands above.
+- Network access on the first configure, which downloads the Slang compiler and backend dependencies that
+  the release pins (on Windows DXC too).
 
 Run the tests in Debug. RojoRHI's Debug validation is what catches missing barriers; Release tests can
 pass without them.
@@ -51,8 +55,8 @@ RojoRHI v1.3.3 does not build its Vulkan backend with CMake, and CMake packages 
 selected backend. To package them for Vulkan, run this from the repository root:
 
 ```sh
-python3 third-party/rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
-    --module-dir third-party/rojo-rhi/Shaders/RojoRHI -I shaders/slang --target vulkan --out <dir> \
+python3 rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
+    --module-dir rojo-rhi/Shaders/RojoRHI -I shaders/slang --target vulkan --out <dir> \
     shaders/slang/ComputeRaster.slang shaders/slang/ComputeRasterComposite.slang \
     shaders/slang/RadixSort.slang shaders/slang/RadixSortWaves.slang \
     shaders/slang/SplatPrecompute.slang shaders/slang/SplatRaster.slang \
@@ -63,10 +67,11 @@ python3 third-party/rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
 must be given as an absolute path.
 
 ## Stage 1: Build and window
-- **Goal**: RojoRHI builds behind `MSPLAT_ENABLE_ROJORHI` and clears a window on Metal 4.
-- **Success Criteria**: Default build unchanged; `rojo-renderer` presents with no validation errors.
+- **Goal**: RojoRHI builds as an optional part of the project and clears a window on Metal 4.
+- **Success Criteria**: The current renderer's build is unchanged; `rojo-renderer` presents with no validation
+  errors.
 - **Tests**: `rojo-tests`: `ComputeShaderWritesBuffer`, `RenderPassClearsTexture`. Window check:
-  `MTL_DEBUG_LAYER=1 build-rojo/bin/rojo-renderer --frames 120`.
+  `MTL_DEBUG_LAYER=1 build/bin/rojo-renderer --frames 120`.
 - **Status**: Complete
 
 On an Apple M3 Max, both headless tests passed and the window presented 120 frames under Metal API
@@ -113,15 +118,14 @@ Results on an Apple M3 Max at commit `89af52b`:
 - Resize down to 1x1, minimise and restore produced no validation errors. These checks were scripted
   and not tried with a real mouse or keyboard.
 - Tests: 63 pass on Metal in Debug with Metal validation, 63 in Release and 64 on the null backend.
-  With `MSPLAT_ENABLE_ROJORHI` off, 19 RHI and 72 unit tests pass and nothing is downloaded.
+  In a build without the port, 19 RHI and 72 unit tests passed and nothing was downloaded.
 - About 5 ms per frame at 1280x720 in Release, measured by wall clock, not GPU timers.
 - Known gaps: file names outside the system code page do not load; with `--frames`, a minimised window
   waits until restored.
 
-ImGui is handled separately for the RojoRHI build. `cmake/imgui_rojo.cmake` downloads a pinned Dear
-ImGui (public `ocornut/imgui` commit `83f66862`), so the first configure needs access to GitHub.
-`cmake/rojorhi_imgui.cmake` provides a temporary target for RojoRHI's ImGui adapter until RojoRHI's
-CMake build has one. The current renderer keeps its own ImGui; the two never link into one executable.
+Dear ImGui is the submodule `third-party/imgui`, at the commit RojoRHI's ImGui adapter is tested with.
+`cmake/rojorhi_imgui.cmake` builds the adapter from its sources, because RojoRHI v1.3.3 has no CMake target
+for it.
 
 ## Stage 4: Remaining paths
 - **Goal**: Port every technique that works in the current renderer, all with equal priority. These
@@ -164,12 +168,14 @@ with the current renderer apply the projection correction to it (see Known diffe
   `flowers_1` plus a moved, turned and scaled train matches the current renderer to 71 to 73 dB with
   hardware drawing. The other techniques were not compared with it for two models.
 - Async compute is off by default, as in the current renderer. Frame times without and with it, in
-  Release at 1280x720, offscreen, median of 3:
+  Release at 1280x720, offscreen, median of 3. These results are unconfirmed: the timing runs never read the
+  picture back, and some frames may have finished without the full work. A check that read every picture
+  found them complete, so there is no sign of a drawing error.
 
-  | Technique             | `flowers_1` (ms) | train (ms) |
-  |-----------------------|------------------|------------|
-  | Hardware              | 5.0 to 3.2       | 5.9 to 3.9 |
-  | Transmittance culling | 3.9 to 3.2       | 4.7 to 3.9 |
+  | Technique             | `flowers_1` (ms, unconfirmed) | train (ms, unconfirmed) |
+  |-----------------------|-------------------------------|-------------------------|
+  | Hardware              | 5.0 to 3.2                    | 5.9 to 3.9              |
+  | Transmittance culling | 3.9 to 3.2                    | 4.7 to 3.9              |
 
   The picture is then one frame behind the camera and about 30 to 90 MB more memory is used. It has no
   effect with compute raster or the CPU sort. In a window most cases sit at the display's 120 Hz limit
@@ -244,16 +250,31 @@ At commit `ec3bd7b`, which has all of stage 4:
 
 Remaining: the unchecked items above and Vulkan. Nothing has run with RojoRHI on Vulkan.
 
+## Stage 6: Remove the in-house RHI
+- **Goal**: RojoRHI is the only backend. The in-house RHI, the renderer built on it, its HLSL shaders and the
+  Android app are removed and kept on `archive/in-house-rhi`.
+- **Success Criteria**: The project builds on macOS and Windows without the Vulkan SDK or a DXC install, and
+  its tests pass.
+- **Tests**: `rojo-tests` and `unit-tests`.
+- **Status**: In Progress
+
+Done on macOS. 178 of 178 `rojo-tests` pass on Metal with validation and in Release, 185 of 185 on the null
+backend, and 72 of 72 unit tests pass. These ran before the last small fixes of commit `502c37c`, which touch
+the scripts and unit test files.
+
+Remaining: it has not yet been built on Windows.
+
 ## Known differences from the current renderer
-- The port corrects a transposed projection Jacobian that the published current renderer still has;
-  the correction to the current renderer is not merged. Against the uncorrected renderer the port
-  differs: views A to E 38.9, 37.2, 38.3, 27.3 and 35.5 dB, train 26.4 dB. With the same correction in
+- The port corrects a transposed projection Jacobian that the current renderer had; `archive/in-house-rhi`
+  has the same correction. Against the uncorrected renderer the port differs: views A to E 38.9, 37.2, 38.3, 27.3 and 35.5 dB, train 26.4 dB. With the same correction in
   both, they match at 63.7 to 69.8 dB (M3 Max).
-- Pipeline statistics, heap usage and compute raster's transmittance statistics are not available.
+- The port does not have these features: sort verification and the cross-backend check, compute raster's
+  transmittance savings analysis and heatmap, its CPU sort debug switch, pipeline statistics, memory use,
+  turning sorting off, and keyboard shortcuts other than `H` and `Esc` (the camera keys work).
+- PLY files with SH degree 1 and 2 load, as on `archive/in-house-rhi`. A file with more SH coefficients than
+  a 32-bit number can count is refused; the current renderer does not check this.
 - Compute raster always sorts with the portable prescan sort, whatever `--sort-method` and
   `--sort-variant` say.
-- With the CPU sort, transmittance culling draws nearest first. The current renderer's CPU sort gives
-  it the wrong order, farthest first.
 - The integrated-scan and subgroup sorts use wave operations, which RojoRHI v1.3.3 does not promise in
   its docs; the API levels it requires provide what they use (Metal Apple7, D3D12 feature level 12_2,
   Vulkan 1.4). Precompute and compute raster use atomics instead.

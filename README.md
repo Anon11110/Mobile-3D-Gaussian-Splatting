@@ -6,17 +6,83 @@
 
 ![Kitchen](docs/figures/Kitchen.png)
 
-Real-time high performance [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer targeting mobile platforms (Android, iOS) with a Vulkan/MoltenVK RHI backend. Can also build and run on desktop (Windows, Linux, macOS).
+Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques are designed with mobile GPUs in mind.
 
-> **Moving to RojoRHI.** The renderer is moving from its in-house RHI (rendering hardware interface, in `rhi/`) to [RojoRHI](https://github.com/AmanThuL/rojo-rhi), pinned at [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3). The plan is to remove the in-house RHI completely; its code is kept on the branch `archive/in-house-rhi`. The removal has not happened yet on this branch, where the in-house renderer is still the default. The [RojoRHI renderer](#rojorhi-renderer) is optional and runs only on macOS (Metal) and Windows (D3D12). Unless it says otherwise, this README describes the in-house renderer.
+| Platform | Status |
+|----------|--------|
+| macOS on Apple silicon (Metal) | Supported |
+| Windows 11 (D3D12) | Run on one GPU only, and not yet built since the in-house RHI was removed |
+| Linux | Not supported and not planned |
+| Android | Not supported: RojoRHI v1.3.3 cannot open a device there |
+| iOS | Not implemented |
+
+An earlier renderer on an in-house Vulkan RHI (rendering hardware interface), which also ran on Linux and Android, is kept with its bug fixes on the branch `archive/in-house-rhi`. The [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) records the move to RojoRHI, the test results and the known differences between the two.
 
 ## Overview
 
-3D Gaussian Splatting represents scenes as collections of 3D Gaussians, each with a position, covariance, opacity, and view-dependent color encoded via spherical harmonics. This project implements both **compute rasterization** pipeline and **hardware rasterization** pipeline, with a focus on making 3DGS performant on mobile GPUs through the hardware rasterization path.
+3D Gaussian Splatting represents scenes as collections of 3D Gaussians, each with a position, covariance, opacity, and view-dependent color encoded via spherical harmonics (SH). This project has a **hardware rasterization** pipeline, the default and the main path for mobile-class GPUs, and a **compute rasterization** pipeline. Choose with `--technique` or in the panel.
+
+### Hardware Rasterization
+
+A compute precompute stage culls, projects, and stream-compacts visible Gaussians into a dense buffer of 2D screen ellipses. Each visible splat is then drawn as an instanced screen-aligned quad: the vertex shader reads the precomputed ellipse to emit the quad's vertices, and the fragment shader evaluates the Gaussian falloff with alpha blending.
+
+With the GPU sort, the pipeline is driven entirely from the GPU, with no CPU readback:
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  SPLAT PRECOMPUTE (compute shader)                                  │
+│                                                                     │
+│  For each Gaussian:                                                 │
+│    1. Frustum cull + alpha cull                                     │
+│    2. Project 3D covariance -> 2D screen ellipse                    │
+│    3. Evaluate SH -> view-dependent color                           │
+│    4. Compute depth sort key                                        │
+│    5. Stream-compact into dense visible array                       │
+│                                                                     │
+│  Stream Compaction                                                  │
+│    • 1 device atomic per thread group (not per splat)               │
+│    • Output is a dense array of visible splats only                 │
+│                                                                     │
+│  GPU-Driven Rendering                                               │
+│    • Small dispatches write the sort dispatch and draw arguments    │
+│    • Zero CPU readback, fully indirect pipeline                     │
+│                                                                     │
+├─────────────────────────────────────────────────────────────────────┤
+│           ▼                                                         │
+│  GPU RADIX SORT (DispatchIndirect)                                  │
+│  Sorts the depth keys of the visible splats                         │
+│                                                                     │
+├─────────────────────────────────────────────────────────────────────┤
+│           ▼                                                         │
+│  INSTANCED QUAD DRAW (DrawIndexedIndirect)                          │
+│  Reads the precomputed splats + sorted indices                      │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+With `--sort cpu`, a worker thread sorts all splats instead, and a window may draw an order a few frames old.
+
+#### Async Compute (optional, `--async`)
+
+![Async Compute 2 Frames in Flight](docs/figures/Async_Compute_2_Frames_in_Flight.png)
+
+Color blending keeps the raster hardware busy while much of the GPU's compute capacity can sit idle. With async compute, precompute and sort run on the compute queue while the graphics queue draws what the frame before found. The picture is then one frame behind the camera, and a second set of the buffers that the draw reads takes more memory. It applies to hardware rasterization, with or without transmittance culling, with the GPU sort.
+
+#### Chunked Transmittance Culling (optional, `--technique transmittance`)
+
+Skipping pixels that are already opaque needs the accumulated alpha while drawing. Reading it back in the fragment shader (framebuffer fetch) serializes threads in primitive order, so the splats are drawn in chunks instead, and the read-after-write dependency exists only between chunks:
+
+- Draw the sorted splats nearest first into an accumulation texture whose alpha is the transmittance left
+- Divide them into chunks (`--chunks`, 1 to 8, default 4)
+- After each chunk but the last, a stencil-only pass marks the pixels whose transmittance is below the threshold (`--saturation-threshold`)
+- Later chunks skip those pixels with the early stencil test
+- A final pass composites the accumulation texture onto the target
+
+![Chunked Transmittance Culling](docs/figures/Chunked_Transmittance_Culling.png)
 
 ### Compute Rasterization
 
-Splats are binned into screen tiles and rasterized entirely in compute shaders. The output image is blitted to the swapchain.
+Splats are binned into screen tiles and rasterized entirely in compute shaders. A fullscreen pass puts the output image on the swapchain.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -29,18 +95,17 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 │    4. Compute tile overlap bounding box                             │
 │    5. Emit (depth key, tile ID) pairs for each tile touched         │
 │                                                                     │
-│  Wave-Level Allocation                                              │
-│    • WaveActiveSum of tiles touched, 1 atomic per wave              │
-│    • Output is a flat array of tile-instance pairs                  │
+│  Tile Instance Allocation                                           │
+│    • Each splat reserves its instances with atomic adds             │
+│    • Those beyond the buffer are dropped; a later frame grows it    │
 │                                                                     │
-├──────────────────────────┬──────────────────────────────────────────┤
-│           ▼              │                                          │
-│  GPU RADIX SORT          │  Two-pass sort via indirect dispatch:    │
-│  (DispatchIndirect)      │    1. Sort by depth (front-to-back)      │
-│                          │    2. Re-key by tile ID, sort again      │
-│                          │                                          │
-│                          │                                          │
-├──────────────────────────┴──────────────────────────────────────────┤
+├─────────────────────────────────────────────────────────────────────┤
+│           ▼                                                         │
+│  GPU RADIX SORT (DispatchIndirect), two passes                      │
+│    1. Sort by depth (front-to-back)                                 │
+│    2. Re-key by tile ID, sort again                                 │
+│                                                                     │
+├─────────────────────────────────────────────────────────────────────┤
 │           ▼                                                         │
 │  IDENTIFY TILE RANGES (compute shader)                              │
 │  Detect tile boundaries in sorted array -> per-tile [start, end)    │
@@ -56,510 +121,135 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 │                                                                     │
 ├─────────────────────────────────────────────────────────────────────┤
 │           ▼                                                         │
-│  BLIT TO SWAPCHAIN                                                  │
+│  FULLSCREEN PASS TO SWAPCHAIN                                       │
 │                                                                     │
 └─────────────────────────────────────────────────────────────────────┘
 ```
-
-### Hardware Rasterization
-
-A compute precompute stage culls, projects, and stream-compacts visible Gaussians into a dense buffer of 2D screen ellipses. Each visible splat is then rendered as an instanced screen-aligned quad via the standard vertex/fragment pipeline, where the vertex shader reads the precomputed ellipse data to emit billboard vertices and the fragment shader evaluates the Gaussian falloff with alpha blending.
-
-The hardware rasterization pipeline is driven entirely from the GPU through a precompute stage that feeds into sorting, which feeds into rendering, with no CPU readback at any point:
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│  SPLAT PRECOMPUTE (compute shader)                                  │
-│                                                                     │
-│  For each Gaussian:                                                 │
-│    1. Frustum cull + alpha cull                                     │
-│    2. Project 3D covariance -> 2D screen ellipse (HWRasterSplat)    │
-│    3. Compute depth sort key                                        │
-│    4. Stream-compact into dense visible array                       │
-│                                                                     │
-│  Stream Compaction                                                  │
-│    • Wave intrinsics: 1 atomic per wave (not per splat)             │
-│    • Output is a dense array of visible splats only                 │
-│                                                                     │
-│  GPU-Driven Rendering                                               │
-│    • Last workgroup writes sort dispatch + draw args                │
-│    • Zero CPU readback, fully indirect pipeline                     │
-│                                                                     │
-├──────────────────────────┬──────────────────────────────────────────┤
-│           ▼              │                                          │
-│  GPU RADIX SORT          │  Sorts depth keys via indirect dispatch  │
-│  (DispatchIndirect)      │  using visible count from precompute     │
-│                          │                                          │
-├──────────────────────────┴──────────────────────────────────────────┤
-│           ▼                                                         │
-│  INSTANCED QUAD DRAW                                                │
-│  (DrawIndexedIndirect)     Reads precomputed HWRasterSplat data     │
-│                            + sorted indices                         │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-#### Async Compute (optional)
-
-![Async Compute 2 Frames in Flight](docs/figures/Async_Compute_2_Frames_in_Flight.png)
-
-After profiling, we noticed that color blending takes almost half of the render pass time on mobile. While the ROP is busy blending, the GPU ALUs are mostly sitting idle. That gives us an opportunity to overlap the next frame's precompute + sort with the current frame's color blending on a dedicated compute queue.
-
-- K-buffered resources with QFOT synchronization
-- Warmup phase (K frames with `WaitIdle`) then transitions to fully pipelined semaphore-based execution
-
-#### Chunked Transmittance Culling (optional)
-
-Native transmittance culling on hardware rasterization pipeline requires framebuffer fetch to read accumulated tile alpha mid-draw. On mobile tile-based GPUs, this is relatively efficient because the shader processor can read the pixel value directly from the tile buffer. In contrast, IMR GPUs have to flush the ROP cache back to GL2 and then reload the texture value through TCP.
-
-The main issue with mid-draw framebuffer fetch is that GPU threads have to be serialized according to primitive order. A later thread cannot start until the previous one has finished writing the current pixel, because the scoreboard must preserve API ordering. This turns the shader execution into a critical section, which can significantly hurt performance. And another problem is the corresponding Vulkan extension (`VK_EXT_rasterization_order_attachment_access`) is poorly supported on mobile.
-
-Thus, we design a chunked approach using early stencil test for transmittance culling, the RAW dependency only exists at chunk (subpass) boundaries:
-
-- Invert sorting to render the global splat array front-to-back (requires one additional composition pass)
-- Divide the sorted primitive stream into discrete, manageable chunks for incremental rendering
-- Use stencil buffer updates to mark pixels when accumulated transmittance drops below the termination threshold
-- Subsequent chunks use early-stencil testing, allowing the GPU to skip fragment shading and blending entirely for saturated pixels
-
-![Chunked Transmittance Culling](docs/figures/Chunked_Transmittance_Culling.png)
-
-Heatmap visualizing the savings from transmittance culling:
-
-![Chunked Transmittance Culling Saving](docs/figures/Chunked_Transmittance_Culling_Saving.png)
-
-### Performance
-
-These figures are for the in-house renderer, not for RojoRHI, which has not run on Android. On last-generation flagship mobile GPUs (Snapdragon 8 Elite / Exynos 2500) at 3200x1440 resolution, the hardware rasterization pipeline achieves 60 FPS on small scenes like Flower (562K splats) and 30 FPS on large-scale scenes like Garden (4.38M splats).
 
 ### Key Features
 
-- Native 3DGS tile-based compute rasterization implemented entirely in Vulkan compute shaders
-- Fully GPU-driven hardware rasterization pipeline: compute precompute with wave-level stream compaction writes indirect dispatch and draw arguments directly to GPU buffers
+- GPU-driven hardware rasterization and tile-based compute rasterization
+- Chunked transmittance culling and async compute
+- GPU radix sort with two methods (prescan and integrated scan), each with portable or wave-operation shaders, plus a CPU sort. Compute rasterization always uses the portable prescan sort.
 - Float16 packed colors and SH coefficients for bandwidth reduction
-- High-performance GPU radix sorter, plus a CPU sort backend as a correctness reference
-- Async compute to hide sorting latency, chunked transmittance culling to reduce fragment workload on hardware rasterization
-- Multi-frame-in-flight with per-frame resource arrays (UBOs, descriptor sets, command lists, fences, semaphores)
-- Dynamic multi-mesh scene management with per-mesh model transforms
-- Android surface pre-rotation handling to avoid compositor overhead
-- GPU timestamp profiling, pipeline statistics, and buffer memory tracking with VMA gap analysis
-- PLY and `.splat` file loading with coordinate system normalization
-- Configurable SH degree via specialization constants
+- SH degrees 0 to 3, with one shader permutation per degree, built offline
+- PLY and `.splat` file loading. A PLY file with more SH coefficients than a 32-bit number can count is refused.
+- Several models, which can be loaded, removed, moved, rotated and scaled in the panel
+- GPU time of each pass, in the panel and with `--timings`
+- Rendering to an image file without opening a window
 
-### Libraries
+### Code Layout
 
-- **`core`** - Static library with foundational utilities (math, logging, timer, VFS, platform abstraction)
-- **`engine`** - Static library with 3D Gaussian Splatting data structures and PLY loading functionality
-- **`RHI`** - Rendering Hardware Interface static library with Vulkan backend implementation
+- **`core`** (`src/core/`) - Static library with foundational utilities (math, logging, timer, VFS, platform abstraction)
+- **`engine`** (`src/engine/`) - Static library with the splat data structures, PLY and `.splat` loading and the CPU sorter
+- **`app`** (`src/app/`) - Static library with the camera
+- **`msplat-rojo`** (`src/rojo/`) - Static library with the splat passes on RojoRHI; its shaders are in `shaders/slang/`
+- Programs, in `examples/`: `rojo-renderer`, `rojo-tests` (GPU tests), `unit-tests` and `perf-tests`
 
-## RojoRHI Renderer
+## Requirements
 
-`rojo-renderer` is the port of `3dgs-renderer` to RojoRHI, with its shaders in [Slang](https://shader-slang.org). It is experimental and built only with the CMake option `MSPLAT_ENABLE_ROJORHI` (off by default).
+- macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with Visual Studio 2022 or newer (MSVC, x64) and a GPU with D3D12 feature level 12_2
+- CMake 3.22.4 or newer
+- Python 3
+- Network access on the first configure, when CMake fetches the Slang compiler and the backend dependencies (on Windows DXC too)
+- [Ninja](https://ninja-build.org), only for the plain CMake commands below
 
-| Renderer | Platforms and graphics APIs |
-|----------|-----------------------------|
-| `3dgs-renderer` (in-house RHI, default) | Windows, Linux, macOS and Android, on Vulkan (MoltenVK on macOS) |
-| `rojo-renderer` (RojoRHI, optional) | macOS on Metal, Windows on D3D12 |
+## Build and Run
 
-- On macOS it has every rendering technique that works in the in-house renderer.
-- On Windows, D3D12 has every technique too, and its tests pass; it has been run on one GPU only.
-- It has not run on Vulkan, Linux or Android. Only the in-house RHI covers those.
+On Windows, use `python` instead of `python3` in the commands below.
 
-### Build, Test and Run
-
-Requirements:
-
-- macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC (x64)
-- The dependencies listed below for [Windows](#windows) or [macOS](#macos), including the Vulkan SDK (the in-house RHI is configured in the same build tree), with CMake 3.22.4 or later
-- Ninja, for the commands below
-- Network access on the first configure, which downloads the Slang compiler, Dear ImGui and backend dependencies
-
-From the repository root (on Windows, use a Visual Studio developer prompt and `python` instead of `python3`):
+### Get the Code
 
 ```bash
-git submodule update --init --recursive        # includes third-party/rojo-rhi
+git clone <repository-url>
+cd Mobile-3D-Gaussian-Splatting
+git submodule update --init --recursive
 python3 scripts/download_assets.py flowers_1   # the default scene
-cmake -S . -B build-rojo -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMSPLAT_ENABLE_ROJORHI=ON
-cmake --build build-rojo --target rojo-tests rojo-renderer
-ctest --test-dir build-rojo --output-on-failure
-build-rojo/bin/rojo-renderer
 ```
 
-Run the tests in Debug, where RojoRHI's validation catches missing barriers. To judge speed, configure with `-DCMAKE_BUILD_TYPE=Release`.
+Building `rojo-renderer` downloads no scene. Building `unit-tests`, also as part of `--tests` or `--target all`, downloads five.
 
-Main options of `rojo-renderer` (`--help` lists all):
+**Existing clone from before the removal of the in-house RHI:** before pulling, unregister the old submodules:
+
+```bash
+git submodule deinit rhi/third-party/VMA rhi/third-party/Vulkan-Headers rhi/third-party/metal-cpp
+git submodule deinit third-party/rojo-rhi   # only if your clone has this one
+```
+
+Then pull and run `git submodule update --init --recursive`. Old build folders cannot be reused: configure with `--clean` or into a new folder.
+
+### With the Configure Script
+
+The script builds Release by default, with Xcode on macOS and the newest Visual Studio on Windows.
+
+```bash
+python3 scripts/configure.py
+python3 scripts/configure.py build --target rojo-renderer --run
+```
+
+Tests (`unit-tests`, `perf-tests` and `rojo-tests`). Run them in Debug, where RojoRHI's validation catches missing barriers:
+
+```bash
+python3 scripts/configure.py --build-type Debug
+python3 scripts/configure.py build --build-type Debug --tests --run
+```
+
+Each configuration has its own folder under `build/`. Once there are several, give `build` a `--build-type` or `--build-dir`. `--run` starts programs in the repository root.
+
+Known limit: with Xcode or Visual Studio, a Release folder that already contains `bin/Debug` (or `bin/RelWithDebInfo`), for example after a build in the IDE, is still built in that configuration, also with `build --build-type Release`.
+
+Options before `build`, for configuring:
+
+- `--backend metal4|d3d12|null` - RojoRHI backend (default: `metal4` on macOS, `d3d12` on Windows). `null` runs the tests without a GPU and does not check GPU results.
+- `--build-type Debug|Release|RelWithDebInfo` - Build configuration
+- `--clean` - Delete the build folder first
+- `--generator NAME` - `Xcode`, `Ninja` or `Unix Makefiles` on macOS; an installed Visual Studio or `Ninja` on Windows
+- `--build-dir DIR` - Build folder
+- `--verbose`, `--debug-mode` - More output
+
+Options of `build`:
+
+- `--target NAME` - Program to build, can be repeated; `all` builds all of them
+- `--tests` - Build the test programs
+- `--list-targets` - List the programs
+- `--run` - Run after building: the one target, or every test program with `--tests`
+- `--clean` - Clean before building
+- `--parallel N` - Number of parallel build jobs
+- `--build-type`, `--build-dir` - Choose the build folder
+- `--verbose` - More output
+
+### With Plain CMake
+
+On Windows, use a Visual Studio developer prompt.
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+ctest --test-dir build --output-on-failure   # rojo-tests only
+build/bin/unit-tests
+build/bin/rojo-renderer                      # from the repository root
+```
+
+To judge speed, configure with `-DCMAKE_BUILD_TYPE=Release`.
+
+### In Visual Studio or Xcode
+
+The script's default folder holds the solution or project, for example `build/macos-arm64-xcode-Release/`. Visual Studio starts `rojo-renderer` in the repository root; in Xcode, set the scheme's working directory to it. With these generators programs are in `<build folder>/bin/<build type>/`.
+
+## Running `rojo-renderer`
+
+Run it from the repository root, where it looks for the default scene, `assets/splats/flowers_1/flowers_1.ply`. Main options (`--help` lists all):
 
 - `--scene <file>` - Splat file to load; repeat it for several models
 - `--technique hardware|transmittance|compute` - Rendering technique (default: hardware)
+- `--chunks N`, `--saturation-threshold X` - Settings of transmittance culling
 - `--sort gpu|cpu` - Where to sort, for hardware and transmittance (default: gpu)
+- `--sort-method prescan|integrated`, `--sort-variant portable|subgroup` - Which GPU sort
 - `--async` - Precompute and sort on the compute queue, with the GPU sort
 - `--size WxH`, `--camera px,py,pz,tx,ty,tz` - Window or image size, camera position and target
-- `--capture file.ppm` - Render to a file without opening a window
+- `--frames N`, `--orbit` - Exit after N frames; circle the target
+- `--capture file.ppm` - Render to a file without opening a window; `--ui` draws the panel into it
+- `--no-ui` - Start with the panel hidden
 - `--timings` - Print median GPU times at the end
 
-In the window, `H` shows or hides the panel and `Esc` quits. The [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) has the test results, the known differences from the in-house renderer and further build notes.
-
-## Windows
-
-### Dependencies
-
-- **CMake** v3.20+
-- **Vulkan SDK** - Download and install from [LunarG](https://vulkan.lunarg.com/) with default options
-  - Requires Vulkan 1.3+ or `VK_KHR_dynamic_rendering` extension support
-  - Ensure the `VULKAN_SDK` environment variable is set automatically by the installer
-- **Python 3.7+** - Required for build configuration scripts
-
-### Build Instructions
-
-**Step 1.** Clone the repository and navigate to the project directory:
-```bash
-git clone <repository-url>
-cd Mobile-3D-Gaussian-Splatting
-```
-
-**Step 2.** Configure the project (Release build by default):
-```bash
-python scripts/configure.py
-```
-
-**Step 3.** Build and run the 3DGS renderer:
-```bash
-python scripts/configure.py build --target 3dgs-renderer --run
-```
-
-**Step 4.** (Optional) Build and run tests:
-```bash
-python scripts/configure.py build --tests --run
-```
-
-For Debug builds with validation layers:
-```bash
-python scripts/configure.py --clean --build-type Debug --validation
-python scripts/configure.py build --target 3dgs-renderer --run
-```
-
-### Using Visual Studio (Alternative)
-
-After configuring with the script, you can open the project in Visual Studio:
-
-**Step 1.** Configure the project (generates Visual Studio solution):
-```bash
-python scripts/configure.py --build-type Debug --validation
-```
-
-**Step 2.** Open the generated solution file:
-```bash
-# Open in Visual Studio
-start build/Mobile-3D-Gaussian-Splatting.sln
-```
-
-**Step 3.** Set the startup project to `3dgs-renderer` and build/run directly from the IDE.
-
-The configure script automatically sets `3dgs-renderer` as the startup project for Visual Studio.
-
-## Linux
-
-### Dependencies
-
-- **CMake** v3.20+ (install via package manager: `apt install cmake` or `dnf install cmake`)
-- **GCC** 9+ or **Clang** 10+ with C++20 support
-- **Vulkan development packages**:
-  - Ubuntu/Debian: `sudo apt install libvulkan-dev vulkan-tools vulkan-validationlayers-dev`
-  - Fedora/RHEL: `sudo dnf install vulkan-devel vulkan-tools vulkan-validation-layers-devel`
-  - Arch: `sudo pacman -S vulkan-devel vulkan-tools vulkan-validation-layers`
-- **Additional dependencies**:
-  - `pkg-config`, `libglfw3-dev` (or equivalent for your distribution)
-- **Python 3.7+** - Required for build configuration scripts
-
-### Build Instructions
-
-**Step 1.** Clone the repository and install dependencies:
-```bash
-git clone <repository-url>
-cd Mobile-3D-Gaussian-Splatting
-
-# Ubuntu/Debian
-sudo apt update
-sudo apt install build-essential cmake libvulkan-dev vulkan-tools vulkan-validationlayers-dev libglfw3-dev pkg-config
-
-# Fedora/RHEL
-sudo dnf install gcc-c++ cmake vulkan-devel vulkan-tools vulkan-validation-layers-devel glfw-devel pkgconfig
-```
-
-**Step 2.** Configure the project:
-```bash
-python3 scripts/configure.py
-```
-
-**Step 3.** Build and run the 3DGS renderer:
-```bash
-python3 scripts/configure.py build --target 3dgs-renderer --run
-```
-
-**Step 4.** (Optional) Build and run tests:
-```bash
-python3 scripts/configure.py build --tests --run
-```
-
-For Debug builds with validation:
-```bash
-python3 scripts/configure.py --clean --build-type Debug --validation
-python3 scripts/configure.py build --target 3dgs-renderer --run
-```
-
-## macOS
-
-### Dependencies
-
-- **CMake** v3.20+ (Apple Silicon requires at least v3.19.2)
-  - Install via Homebrew: `brew install cmake`
-  - Or download from [CMake.org](https://cmake.org/download/)
-- **Xcode** v12+ for Apple Silicon, v11+ for Intel
-  - Install from Mac App Store or Apple Developer site
-- **Command Line Tools (CLT) for Xcode**:
-  ```bash
-  xcode-select --install
-  ```
-- **Vulkan SDK** - Download and install from [LunarG](https://vulkan.lunarg.com/) with default options
-  - Includes MoltenVK for Vulkan-on-Metal translation
-  - Alternative: Install via Homebrew: `brew install vulkan-loader vulkan-headers`
-- **Python 3.7+** - Pre-installed on macOS 10.15+, or install via Homebrew
-
-### Build Instructions
-
-**Step 1.** Clone the repository and navigate to the project directory:
-```bash
-git clone <repository-url>
-cd Mobile-3D-Gaussian-Splatting
-```
-
-**Step 2.** Configure the project:
-```bash
-python3 scripts/configure.py
-```
-
-**Step 3.** Build and run the 3DGS renderer:
-```bash
-python3 scripts/configure.py build --target 3dgs-renderer --run
-```
-
-**Step 4.** (Optional) Build and run tests:
-```bash
-python3 scripts/configure.py build --tests --run
-```
-
-For Debug builds with validation layers:
-```bash
-python3 scripts/configure.py --clean --build-type Debug --validation
-python3 scripts/configure.py build --target 3dgs-renderer --run
-```
-
-**Note**: For Debug builds, the script automatically generates `compile_commands.json` for IDE integration when using Unix Makefiles or Ninja generators.
-
-### Using Xcode (Alternative)
-
-After configuring with the script, you can open the project in Xcode:
-
-**Step 1.** Configure the project (generates Xcode project):
-```bash
-python3 scripts/configure.py --generator "Xcode" --build-type Debug --validation
-```
-
-**Step 2.** Open the generated Xcode project:
-```bash
-# Open in Xcode
-open build/Mobile-3D-Gaussian-Splatting.xcodeproj
-```
-
-**Step 3.** Select the `3dgs-renderer` scheme and build/run directly from Xcode.
-
-**Alternative IDEs:**
-- **VS Code**: Use `--generator "Unix Makefiles"` and open with `code .`
-- **CLion**: Open the project directory after configuration
-
-## iOS
-
-*Coming Soon* - iOS support is planned for future releases.
-
-## Android
-
-### Dependencies
-
-- **Android NDK** r27 or later
-  - Install via [Android Studio](https://developer.android.com/studio) or command line tools
-  - NDK can be installed via SDK Manager: `sdkmanager 'ndk;27.0.12077973'`
-  - Specify SDK path via `--sdk-path` argument, or set `ANDROID_HOME`/`ANDROID_SDK_ROOT` environment variable
-  - The build system automatically selects the newest installed NDK >= r27
-
-- **JDK** 17 or later
-  - Specify path via `--jdk-path` argument, or set `JAVA_HOME` environment variable
-  - Android Studio bundled JDK works fine (auto-detected if not specified)
-  - Or download from [Eclipse Temurin](https://adoptium.net/) or [Oracle](https://www.oracle.com/java/technologies/downloads/)
-- **Minimum Android API Level**: 24 (Android 7.0 Nougat) - Required for Vulkan 1.0 support
-
-### Build Instructions
-
-**Step 1.** Clone the repository and navigate to the project directory:
-```bash
-git clone <repository-url>
-cd Mobile-3D-Gaussian-Splatting
-```
-
-**Step 2.** Build debug APK:
-```bash
-python scripts/configure.py android --build-type debug
-```
-
-Or with explicit SDK/JDK paths:
-```bash
-python scripts/configure.py android --sdk-path ~/Android/Sdk --jdk-path /path/to/jdk
-```
-
-**Step 3.** Install APK to device using adb:
-```bash
-adb install android/app/build/outputs/apk/debug/app-debug.apk
-```
-
-The APK will be generated at:
-- Debug: `android/app/build/outputs/apk/debug/app-debug.apk`
-- Release: `android/app/build/outputs/apk/release/app-release.apk`
-
-### Android Build Options
-
-```bash
-python scripts/configure.py android [OPTIONS]
-```
-
-**Options:**
-- `--build-type {debug,release}` - Build configuration (default: debug)
-- `--sdk-path PATH` - Path to Android SDK (overrides ANDROID_HOME environment variable)
-- `--jdk-path PATH` - Path to JDK (overrides JAVA_HOME and auto-detection)
-- `--clean` - Clean build artifacts before building
-- `--verbose` - Show detailed Gradle build output
-
-### Examples
-
-```bash
-# Build debug APK (uses auto-detected SDK/JDK or environment variables)
-python scripts/configure.py android
-
-# Build release APK
-python scripts/configure.py android --build-type release
-
-# Build with explicit SDK and JDK paths
-python scripts/configure.py android --sdk-path ~/Android/Sdk --jdk-path ~/.jdks/temurin-17
-
-# Clean build with verbose output
-python scripts/configure.py android --clean --build-type debug --verbose
-```
-
-### Project Structure
-
-The Android build integrates with the main CMake project:
-- [android/app/src/main/cpp/android_main.cpp](android/app/src/main/cpp/android_main.cpp) - Android native activity entry point
-- [android/CMakeLists.txt](android/CMakeLists.txt) - Android-specific CMake configuration
-- [android/app/build.gradle.kts](android/app/build.gradle.kts) - Gradle build configuration
-- Shaders and models are automatically copied to APK assets during build
-
-## Configure Script Options
-
-### Configuration Options
-```bash
-python3 scripts/configure.py [OPTIONS]
-```
-
-- `--build-type {Debug,Release,RelWithDebInfo}` - Set build configuration (default: Release)
-- `--clean` - Clean build directory before configuring
-- `--validation` - Enable Vulkan validation layers (recommended for Debug builds)
-- `--generator GENERATOR` - Override CMake generator (e.g., "Ninja", "Unix Makefiles")
-- `--build-dir BUILD_DIR` - Specify build directory (default: "build")
-- `--verbose` - Show detailed configuration output
-- `--debug-mode` - Enable debug logging for configuration process
-
-### Build Command Options
-```bash
-python3 scripts/configure.py build [OPTIONS]
-```
-
-- `--target TARGET` - Build specific target (can be repeated). Use `all` to build all executable targets and RHI
-- `--tests` - Build test targets (unit-tests, perf-tests, and rhi-tests if available)
-- `--list-targets` - List all available build targets
-- `--run` - Run executable after building (single target only)
-- `--clean` - Clean before building
-- `--parallel N` - Number of parallel build jobs
-- `--verbose` - Show detailed build output (all compiler/linker messages)
-
-### Target Validation
-
-The build system automatically validates that requested targets exist before attempting to build them:
-- Invalid targets will show an error with available targets listed
-- `--target all` filters to only build executable targets and RHI
-- Libraries (core, app, engine) and shader compilation targets are excluded from `--target all`
-- The `rhi-tests` target is only available when project is configured with `--tests` flag
-
-### Examples
-
-```bash
-# Quick start with 3DGS renderer
-python3 scripts/configure.py
-python3 scripts/configure.py build --target 3dgs-renderer --run
-
-# Debug build with validation
-python3 scripts/configure.py --clean --build-type Debug --validation
-python3 scripts/configure.py build --target 3dgs-renderer --run
-
-# RelWithDebInfo build (Release optimization + debug symbols)
-python3 scripts/configure.py --clean --build-type RelWithDebInfo
-python3 scripts/configure.py build --target 3dgs-renderer --run
-
-# Build all executable targets and RHI library
-# Note: This builds executables from examples/ plus RHI, not static libraries or shader targets
-python3 scripts/configure.py build --target all
-
-# Build and run tests with detailed output
-python3 scripts/configure.py build --tests --run --verbose
-
-# Use Ninja generator for faster builds
-python3 scripts/configure.py --generator "Ninja" --build-type Debug
-python3 scripts/configure.py build --target 3dgs-renderer --parallel 8
-```
-
-## Alternative Build Methods
-
-While the configure script is the recommended approach, you can also build the project using other methods:
-
-### Direct CMake Commands
-
-For users familiar with CMake who prefer direct control:
-
-```bash
-# Configure (replace with your preferred generator and options)
-cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DENABLE_VULKAN_VALIDATION=ON
-
-# Build specific targets
-cmake --build build --target 3dgs-renderer --parallel
-
-# Build all targets
-cmake --build build --parallel
-
-# Run (requires proper working directory)
-cd build/bin/Debug && ./3dgs-renderer
-```
-
-### IDE Project Generation
-
-Generate project files for your preferred IDE:
-
-```bash
-# Visual Studio (Windows)
-cmake -B build -S . -G "Visual Studio 17 2022" -DCMAKE_BUILD_TYPE=Debug
-start build/Mobile-3D-Gaussian-Splatting.sln
-
-# Xcode (macOS)
-cmake -B build -S . -G "Xcode" -DCMAKE_BUILD_TYPE=Debug
-open build/Mobile-3D-Gaussian-Splatting.xcodeproj
-
-# Unix Makefiles (Linux/macOS) with compile_commands.json for IDEs
-cmake -B build -S . -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-```
-
-**Note**: The configure script handles platform detection, dependency verification, and proper environment setup automatically. Direct CMake usage requires manual environment configuration and may not work on all systems without additional setup.
+In the window, `W`, `A`, `S`, `D`, `Q` and `E` move the camera, dragging with the right mouse button turns it, `H` shows or hides the panel and `Esc` quits.
