@@ -51,7 +51,6 @@ graph TB
         subgraph "Platform Implementations"
             windows["windows.py"]
             macos["macos.py"]
-            linux["linux.py"]
         end
     end
 
@@ -84,7 +83,6 @@ graph TB
     %% Platform relationships
     platforms ==>|implements| windows
     platforms ==>|implements| macos
-    platforms ==>|implements| linux
 
     style configure fill:#ff9999,stroke:#333,stroke-width:4px
     style cmake_core fill:#9999ff,stroke:#333,stroke-width:3px
@@ -123,7 +121,6 @@ graph LR
         platforms["platforms/__init__.py"]
         windows["windows.py"]
         macos["macos.py"]
-        linux["linux.py"]
     end
 
     subgraph "Core Operations"
@@ -150,12 +147,9 @@ graph LR
     windows --> term
     macos --> platformBase
     macos --> term
-    linux --> platformBase
-    linux --> term
     platforms --> platformBase
     platforms --> windows
     platforms --> macos
-    platforms --> linux
 
     %% Core operations
     orchestrator --> term
@@ -226,11 +220,10 @@ graph LR
 
 ### Platform Modules
 
-- **platforms/**: Platform-specific configurations for Windows, macOS, and Linux.
+- **platforms/**: Platform-specific configurations for Windows and macOS.
   - **platformBase.py**: Abstract base class defining the platform configuration interface
   - **windows.py**: Windows-specific build configuration and Visual Studio detection
-  - **macos.py**: macOS-specific configuration with Vulkan/MoltenVK setup
-  - **linux.py**: Linux-specific configuration with package detection
+  - **macos.py**: macOS-specific configuration
 
 ## Dependency Flow
 

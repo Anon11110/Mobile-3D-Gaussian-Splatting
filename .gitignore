@@ -47,38 +47,6 @@ __pycache__/
 build/
 build-rojo/
 
-# Android build artifacts
-android/.gradle/
-android/build/
-android/app/.cxx/
-android/app/build/
-android/local.properties
-android/app/src/main/assets/
-
-# Android Studio/IntelliJ IDE files
-android/*.iml
-android/app/*.iml
-android/.idea/
-
-# Android package files
-android/*.apk
-android/*.aab
-android/*.ap_
-android/*.dex
-
-# Security-critical files
-android/*.keystore
-android/*.jks
-android/google-services.json
-
-# Other Android build artifacts
-android/.externalNativeBuild/
-android/captures/
-android/.navigation/
-android/output-metadata.json
-android/*.hprof
-android/*.log
-
 # AI/IDE generated directories/files
 .claude/
 GEMINI.md
@@ -87,10 +55,6 @@ GEMINI.md
 .mcp.json
 .serena/
 .vs/
-
-# Ignore all compiled SPIR-V shader binaries
-shaders/compiled/*.spv
-examples/particles/shaders/compiled/*.spv
 
 # Large asset files, downloaded automatically by scripts/download_assets.py
 assets/splats/

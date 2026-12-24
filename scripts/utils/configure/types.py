@@ -91,16 +91,7 @@ def handle_error(error: ConfigureError) -> int:
         term.info(f"Details: {error.details}")
 
     # Provide context-specific recovery suggestions
-    if isinstance(error, PlatformError):
-        term.info("Recovery suggestions:")
-        if "Vulkan" in error.message:
-            print("  • Install Vulkan SDK from https://vulkan.lunarg.com/")
-            print("  • Set VULKAN_SDK environment variable")
-        elif "MoltenVK" in error.message:
-            print("  • Install MoltenVK via Vulkan SDK or Homebrew")
-            print("  • Check VK_ICD_FILENAMES environment variable")
-
-    elif isinstance(error, CMakeError):
+    if isinstance(error, CMakeError):
         term.info("Recovery suggestions:")
         print("  • Check CMakeLists.txt for syntax errors")
         print("  • Verify all dependencies are installed")

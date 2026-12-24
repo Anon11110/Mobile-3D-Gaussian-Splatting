@@ -119,13 +119,6 @@ def log_environment_info():
         except (subprocess.TimeoutExpired, FileNotFoundError):
             print("  CMake: Not found or not accessible")
 
-        # Check Vulkan SDK
-        vulkan_sdk = os.environ.get("VULKAN_SDK")
-        if vulkan_sdk:
-            print(f"  Vulkan SDK: {vulkan_sdk}")
-        else:
-            print("  Vulkan SDK: Not set")
-
     except Exception as e:
         term.warn(f"Could not gather environment info: {e}")
 
@@ -262,7 +255,7 @@ def auto_configure(
         return False
 
     # Setup configuration with defaults
-    config.setup_cmake_args(build_type, enable_validation=False)
+    config.setup_cmake_args(build_type)
 
     # Platform-specific configuration
     if not config.configure():
@@ -308,7 +301,7 @@ def discover_cmake_targets(source_dir: Path, build_dir: Path) -> List[str]:
                                 # Skip cmake internal targets and unwanted library/shader targets
                                 if line not in ["ALL_BUILD", "ZERO_CHECK", "install", "uninstall", "update_mappings"]:
                                     # Filter out static libraries and shader compilation targets
-                                    if not line.endswith("_shaders") and line not in ["core", "app", "engine", "glfw"]:
+                                    if not line.endswith("-shaders") and line not in ["core", "app", "engine", "glfw"]:
                                         targets.append(line)
                             else:
                                 break
@@ -337,7 +330,7 @@ def discover_cmake_targets(source_dir: Path, build_dir: Path) -> List[str]:
                     line = line.strip()
                     if line and not line.startswith("..."):
                         # Filter out static libraries and shader compilation targets
-                        if not line.endswith("_shaders") and line not in ["core", "app", "engine", "glfw"]:
+                        if not line.endswith("-shaders") and line not in ["core", "app", "engine", "glfw"]:
                             targets.append(line)
                 if targets:
                     return targets
@@ -367,10 +360,6 @@ def discover_cmake_targets(source_dir: Path, build_dir: Path) -> List[str]:
                             target_name = match.group(1)
                             if target_name not in discovered_targets:
                                 discovered_targets.append(target_name)
-                    # Special case: always include RHI even though it's a library
-                    elif line.startswith("add_library(RHI"):
-                        if "RHI" not in discovered_targets:
-                            discovered_targets.append("RHI")
             except Exception:
                 # Skip files that can't be read or parsed
                 continue
@@ -456,9 +445,12 @@ def get_build_type_from_cache(build_dir: Path) -> str:
 
 
 def run_executable(
-    build_dir: Path, target: str, build_type: Optional[str] = None
+    build_dir: Path,
+    target: str,
+    build_type: Optional[str] = None,
+    working_dir: Optional[Path] = None,
 ) -> bool:
-    """Run an executable target from the proper working directory."""
+    """Run an executable target, from its own directory unless another is given."""
     # Auto-detect build type if not provided
     if build_type is None:
         # Determine if this is a multi-config generator
@@ -491,20 +483,14 @@ def run_executable(
         term.error(f"Executable not found: {exe_path}")
         return False
 
+    working_dir = working_dir or exe_dir
+
     term.section(f"Running {target}")
     term.kv("Executable", str(exe_path))
-    term.kv("Working directory", str(exe_dir))
-
-    # Set up platform-specific runtime environment
-    env = os.environ.copy()
-
-    # macOS: Add Vulkan library path for dynamic linking
-    if platform.system().lower() == "darwin":
-        env["DYLD_LIBRARY_PATH"] = "/usr/local/lib"
+    term.kv("Working directory", str(working_dir))
 
     try:
-        # Run from the executable's directory (important for asset loading)
-        result = subprocess.run([f"./{target}"], cwd=exe_dir, env=env, check=False)
+        result = subprocess.run([str(exe_path.resolve())], cwd=working_dir, check=False)
 
         if result.returncode == 0:
             term.success(f"{target} completed successfully")
@@ -549,7 +535,7 @@ def print_success_instructions(args, source_dir: Path, build_dir: Path) -> None:
 
     # Print build command suggestions
     term.info("Build with the new build command:")
-    print(f"  python scripts/configure.py build --target 3dgs-renderer")
+    print(f"  python scripts/configure.py build --target rojo-renderer")
     print(f"  python scripts/configure.py build --tests --run")
     print(f"  python scripts/configure.py build --target all")
     print(f"  python scripts/configure.py build --list-targets")

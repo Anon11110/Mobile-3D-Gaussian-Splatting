@@ -14,10 +14,6 @@ ALLOWED_EXTENSIONS = {
     ".h",
     ".hpp",
     ".cpp",
-    # Shaders
-    ".vert",
-    ".frag",
-    ".comp",
 }
 
 # Hardcoded directories to skip (takes priority over FORMAT_DIRS)
@@ -39,11 +35,8 @@ SKIPPED_FILES = {
 # Hardcoded whitelist of directories to format (relative to repo root).
 # Edit this list to add/remove directories.
 FORMAT_DIRS = [
-    "rhi/src/",
-    "rhi/src/backends/metal3/",
-    "rhi/src/backends/vulkan/",
-    "rhi/include/",
-    "examples/3dgs-renderer/",
+    "examples/rojo-renderer/",
+    "examples/rojo-tests/",
     "examples/unit-tests/",
     "examples/perf-tests/",
     "include/msplat/app",
@@ -52,7 +45,7 @@ FORMAT_DIRS = [
     "src/app",
     "src/core",
     "src/engine",
-    "android/app/src/main/cpp/",
+    "src/rojo",
     #"shaders",
 ]
 

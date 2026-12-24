@@ -146,23 +146,6 @@ class WindowsConfig(PlatformConfig):
     def configure(self):
         term.section("Configuring for Windows")
 
-        # Detect Vulkan SDK
-        vulkan_sdk = self.detect_vulkan_sdk()
-        if vulkan_sdk:
-            term.success(f"Found Vulkan SDK at: {vulkan_sdk}")
-            self.cmake_args.extend(
-                [
-                    f"-DVULKAN_SDK={vulkan_sdk}",
-                    f"-DVulkan_INCLUDE_DIRS={vulkan_sdk / 'Include'}",
-                    f"-DVulkan_LIBRARIES={vulkan_sdk / 'Lib' / 'vulkan-1.lib'}",
-                ]
-            )
-        else:
-            term.warn(
-                "Vulkan SDK not found. Please install Vulkan SDK and set VULKAN_SDK environment variable."
-            )
-            return False
-
         # Windows-specific CMake settings
         self.cmake_args.extend(
             [

@@ -116,14 +116,7 @@ class ConfigureCommand(Command):
                     PlatformError(f"Unsupported platform: {platform.system()}")
                 )
 
-            # Enable RHI tests if --tests flag is used
-            enable_rhi_tests = getattr(self.args, "tests", False)
-            config.setup_cmake_args(
-                self.args.build_type,
-                self.args.validation,
-                enable_rhi_tests,
-                getattr(self.args, "backend", "vulkan"),
-            )
+            config.setup_cmake_args(self.args.build_type, self.args.backend)
 
             if not config.configure():
                 return Result.fail(PlatformError("Platform configuration failed"))
@@ -172,8 +165,8 @@ class ConfigureCommand(Command):
         term.kv("Source directory", str(self.source_dir))
         term.kv("Build directory", str(self.build_dir))
         term.kv("Build type", self.args.build_type)
-        if hasattr(self.args, "backend"):
-            term.kv("RHI backend", self.args.backend)
+        if self.args.backend:
+            term.kv("RojoRHI backend", self.args.backend)
 
     def _override_generator(self, config):
         """Override the CMake generator with validation."""
@@ -280,7 +273,10 @@ class BuildCommand(Command):
             if self.args.run:
                 target = targets[0]
                 run_build_type = getattr(self.args, "build_type", None)
-                if not run_executable(self.build_dir, target, run_build_type):
+                # From the project root, which rojo-renderer loads assets relative to
+                if not run_executable(
+                    self.build_dir, target, run_build_type, self.source_dir
+                ):
                     return Result.fail(BuildError(f"Failed to run {target}"))
 
             return Result.ok(0)
@@ -315,10 +311,6 @@ class BuildCommand(Command):
                         term.warn(
                             f"Test target '{target}' not found in current build configuration"
                         )
-
-                # Also check for rhi-tests if it exists (when RHI_BUILD_TESTS=ON)
-                if "rhi-tests" in available_targets and "rhi-tests" not in test_targets:
-                    test_targets.append("rhi-tests")
 
                 if not test_targets:
                     return Result.fail(
@@ -397,8 +389,8 @@ def create_argument_parser() -> argparse.ArgumentParser:
 Examples:
   python scripts/configure.py                    # Configure with defaults
   python scripts/configure.py --clean --debug   # Clean configure for Debug
-  python scripts/configure.py --backend metal3  # Configure with Metal3 backend
-  python scripts/configure.py build --target 3dgs-renderer  # Build 3DGS renderer
+  python scripts/configure.py --backend null    # Configure without a GPU backend
+  python scripts/configure.py build --target rojo-renderer  # Build the renderer
   python scripts/configure.py build --target all       # Build all targets
   python scripts/configure.py build --tests --run      # Build and run tests
   python scripts/configure.py build --list-targets     # Show available targets
@@ -411,9 +403,9 @@ Examples:
     # Configure command (default behavior, so these are also top-level args)
     parser.add_argument(
         "--backend",
-        choices=["vulkan", "metal3"],
-        default="vulkan",
-        help="RHI backend to configure (default: vulkan)",
+        choices=["metal4", "d3d12", "null"],
+        default=None,
+        help="RojoRHI backend (default: metal4 on macOS, d3d12 on Windows)",
     )
     parser.add_argument(
         "--build-type",
@@ -425,16 +417,6 @@ Examples:
         "--clean",
         action="store_true",
         help="Clean build directory before configuration",
-    )
-    parser.add_argument(
-        "--validation",
-        action="store_true",
-        help="Enable Vulkan validation layers (Debug builds)",
-    )
-    parser.add_argument(
-        "--tests",
-        action="store_true",
-        help="Enable building of all test targets including RHI tests",
     )
     parser.add_argument("--generator", help="Override CMake generator")
     parser.add_argument(
@@ -467,7 +449,7 @@ Examples:
     build_parser.add_argument(
         "--tests",
         action="store_true",
-        help="Build all test targets (unit-tests, perf-tests)",
+        help="Build all test targets (unit-tests, perf-tests, rojo-tests)",
     )
     build_parser.add_argument(
         "--run",
@@ -495,35 +477,6 @@ Examples:
         "--verbose",
         action="store_true",
         help="Show detailed output during build operations",
-    )
-
-    # Android subcommand
-    android_parser = subparsers.add_parser("android", help="Build for Android")
-    android_parser.add_argument(
-        "--build-type",
-        choices=["debug", "release"],
-        default="debug",
-        help="Android build type (default: debug)",
-    )
-    android_parser.add_argument(
-        "--sdk-path",
-        type=str,
-        help="Path to Android SDK (overrides ANDROID_HOME environment variable)",
-    )
-    android_parser.add_argument(
-        "--jdk-path",
-        type=str,
-        help="Path to JDK (overrides JAVA_HOME and auto-detection)",
-    )
-    android_parser.add_argument(
-        "--clean",
-        action="store_true",
-        help="Clean before building",
-    )
-    android_parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Show detailed build output",
     )
 
     return parser
@@ -604,10 +557,6 @@ def main() -> int:
         parser = create_argument_parser()
         args = parser.parse_args()
 
-        # Handle Android command separately
-        if args.command == "android":
-            return handle_android_command(args)
-
         # Enable debug logging if requested
         if hasattr(args, "debug_mode") and args.debug_mode:
             term.section("Debug Mode Enabled")
@@ -662,32 +611,6 @@ def main() -> int:
         except:
             pass  # Don't let debug logging cause additional errors
         return handle_error(error)
-
-
-def handle_android_command(args) -> int:
-    """Handle Android-specific commands."""
-    from platforms.android import AndroidConfig
-
-    sdk_path = getattr(args, "sdk_path", None)
-    jdk_path = getattr(args, "jdk_path", None)
-    config = AndroidConfig(sdk_path=sdk_path, jdk_path=jdk_path)
-
-    # Clean if requested
-    if args.clean:
-        if not config.clean():
-            return 1
-
-    # Check SDK
-    if not config.configure():
-        return 1
-
-    # Build APK
-    verbose = getattr(args, "verbose", False)
-    build_type = getattr(args, "build_type", "debug")
-
-    if config.build_apk(build_type, verbose):
-        return 0
-    return 1
 
 
 if __name__ == "__main__":

@@ -48,15 +48,15 @@ class BuildConstants:
     """Central configuration for build system constants and settings."""
 
     # Test targets
-    DEFAULT_TEST_TARGETS: List[str] = ["unit-tests", "perf-tests"]
+    DEFAULT_TEST_TARGETS: List[str] = ["unit-tests", "perf-tests", "rojo-tests"]
 
     # Fallback targets when discovery fails
     FALLBACK_TARGETS: List[str] = [
-        "3dgs-renderer",
+        "rojo-renderer",
         "unit-tests",
         "perf-tests",
+        "rojo-tests",
         "core",
-        "RHI",
     ]
 
     # Timeouts and limits

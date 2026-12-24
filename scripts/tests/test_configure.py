@@ -19,7 +19,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 from utils.terminal import term
 from platforms.windows import WindowsConfig, detect_visual_studio_installations
 from platforms.macos import MacOSConfig
-from platforms.linux import LinuxConfig
+from platforms import get_platform_config
 from utils.configure.types import (
     # Error handling and Result types
     ConfigureError,
@@ -42,6 +42,8 @@ from utils.configure.cmake_core import (
     filter_build_output,
     # Environment
     log_environment_info,
+    # Running
+    run_executable,
 )
 from configure import (
     create_argument_parser,
@@ -331,15 +333,6 @@ class TestPlatformGenerators(unittest.TestCase):
         self.assertIn("Ninja", supported)
         self.assertEqual(len(supported), 3)
 
-    def test_linux_generators(self):
-        """Test Linux platform generator configuration."""
-        config = LinuxConfig()
-        self.assertEqual(config.get_default_generator(), "Unix Makefiles")
-        supported = config.get_supported_generators()
-        self.assertIn("Unix Makefiles", supported)
-        self.assertIn("Ninja", supported)
-        self.assertEqual(len(supported), 2)
-
     @patch("platforms.windows.detect_visual_studio_installations")
     def test_generator_validation(self, mock_detect):
         """Test generator validation across platforms."""
@@ -355,10 +348,59 @@ class TestPlatformGenerators(unittest.TestCase):
         self.assertTrue(macos_config.validate_generator("Unix Makefiles"))
         self.assertFalse(macos_config.validate_generator("Visual Studio 17 2022"))
 
-        linux_config = LinuxConfig()
-        self.assertTrue(linux_config.validate_generator("Unix Makefiles"))
-        self.assertTrue(linux_config.validate_generator("Ninja"))
-        self.assertFalse(linux_config.validate_generator("Visual Studio 17 2022"))
+
+class TestPlatformConfiguration(unittest.TestCase):
+    """Test the CMake arguments of the platforms."""
+
+    @patch("platform.system", return_value="Linux")
+    def test_linux_is_unsupported(self, _mock_system):
+        self.assertIsNone(get_platform_config())
+
+    def test_cmake_chooses_the_backend_by_default(self):
+        config = MacOSConfig()
+        config.setup_cmake_args("Release")
+        self.assertEqual(config.cmake_args, ["-DCMAKE_BUILD_TYPE=Release"])
+
+    def test_backend_sets_the_rojorhi_backend(self):
+        config = MacOSConfig()
+        config.setup_cmake_args("Release", "null")
+        self.assertIn("-DROJORHI_BACKEND=null", config.cmake_args)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_macos_needs_no_sdk(self):
+        config = MacOSConfig()
+        config.setup_cmake_args("Release")
+        self.assertTrue(config.configure())
+        self.assertEqual(config.env_vars, {})
+        args = " ".join(config.cmake_args)
+        self.assertNotRegex(args, "(?i)vulkan|moltenvk|VK_|DEPLOYMENT_TARGET")
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_windows_needs_no_sdk(self):
+        config = WindowsConfig()
+        config.setup_cmake_args("Release")
+        self.assertTrue(config.configure())
+        self.assertNotRegex(" ".join(config.cmake_args), "(?i)vulkan")
+
+
+class TestRunExecutable(unittest.TestCase):
+    """Test running a built target."""
+
+    @patch("subprocess.run")
+    def test_runs_in_the_given_directory(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            build_dir = Path(temp_dir) / "build"
+            exe_dir = build_dir / "bin" / "Release"
+            exe_dir.mkdir(parents=True)
+            (exe_dir / "rojo-renderer").touch()
+            (exe_dir / "rojo-renderer.exe").touch()
+
+            self.assertTrue(
+                run_executable(build_dir, "rojo-renderer", "Release", Path(temp_dir))
+            )
+
+            self.assertEqual(mock_run.call_args.kwargs["cwd"], Path(temp_dir))
 
 
 class TestGeneratorInfo(unittest.TestCase):
@@ -477,9 +519,9 @@ class TestCreateArgumentParser(unittest.TestCase):
         args = self.parser.parse_args([])
         self.assertEqual(args.build_type, "Release")
         self.assertFalse(args.clean)
-        self.assertFalse(args.validation)
+        self.assertIsNone(args.backend)
         self.assertIsNone(args.generator)
-        self.assertEqual(args.build_dir, "build")
+        self.assertIsNone(args.build_dir)
         self.assertIsNone(args.command)
 
     def test_configure_arguments(self):
@@ -489,7 +531,8 @@ class TestCreateArgumentParser(unittest.TestCase):
                 "--build-type",
                 "Debug",
                 "--clean",
-                "--validation",
+                "--backend",
+                "null",
                 "--generator",
                 "Ninja",
                 "--build-dir",
@@ -499,24 +542,42 @@ class TestCreateArgumentParser(unittest.TestCase):
 
         self.assertEqual(args.build_type, "Debug")
         self.assertTrue(args.clean)
-        self.assertTrue(args.validation)
+        self.assertEqual(args.backend, "null")
         self.assertEqual(args.generator, "Ninja")
         self.assertEqual(args.build_dir, "custom_build")
 
+    def test_backend_choices(self):
+        for backend in ["metal4", "d3d12", "null"]:
+            self.assertEqual(
+                self.parser.parse_args(["--backend", backend]).backend, backend
+            )
+
+    @patch("sys.stderr", new_callable=MagicMock)
+    def test_removed_arguments_are_rejected(self, _mock_stderr):
+        for argv in [
+            ["--backend", "vulkan"],
+            ["--backend", "metal3"],
+            ["--validation"],
+            ["--tests"],
+            ["android"],
+        ]:
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                self.parser.parse_args(argv)
+
     def test_build_command_basic(self):
         """Test basic build command parsing."""
-        args = self.parser.parse_args(["build", "--target", "3dgs-renderer"])
+        args = self.parser.parse_args(["build", "--target", "rojo-renderer"])
         self.assertEqual(args.command, "build")
-        self.assertEqual(args.targets, ["3dgs-renderer"])
+        self.assertEqual(args.targets, ["rojo-renderer"])
         self.assertFalse(args.tests)
         self.assertFalse(args.run)
 
     def test_build_command_multiple_targets(self):
         """Test build command with multiple targets."""
         args = self.parser.parse_args(
-            ["build", "--target", "3dgs-renderer", "--target", "unit-tests"]
+            ["build", "--target", "rojo-renderer", "--target", "unit-tests"]
         )
-        self.assertEqual(args.targets, ["3dgs-renderer", "unit-tests"])
+        self.assertEqual(args.targets, ["rojo-renderer", "unit-tests"])
 
     def test_build_command_tests(self):
         """Test build command with tests flag."""
@@ -663,7 +724,7 @@ class TestConfigureCommand(unittest.TestCase):
         # Create mock args
         self.mock_args = MagicMock()
         self.mock_args.build_type = "Release"
-        self.mock_args.validation = False
+        self.mock_args.backend = None
         self.mock_args.generator = None
         self.mock_args.clean = False
 
@@ -756,7 +817,7 @@ class TestBuildCommand(unittest.TestCase):
 
     def test_validation_conflicting_options(self):
         """Test validation with conflicting target options."""
-        self.mock_args.targets = ["3dgs-renderer"]
+        self.mock_args.targets = ["rojo-renderer"]
         self.mock_args.tests = True
 
         command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
@@ -777,7 +838,7 @@ class TestBuildCommand(unittest.TestCase):
 
     def test_validation_run_multiple_targets(self):
         """Test validation with run flag and multiple targets."""
-        self.mock_args.targets = ["3dgs-renderer", "unit-tests"]
+        self.mock_args.targets = ["rojo-renderer", "unit-tests"]
         self.mock_args.run = True
 
         command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
@@ -795,7 +856,7 @@ class TestBuildCommand(unittest.TestCase):
 
         with patch("configure.discover_cmake_targets") as mock_discover_targets:
             mock_discover_targets.return_value = [
-                "3dgs-renderer",
+                "rojo-renderer",
                 "unit-tests",
                 "perf-tests",
             ]
@@ -805,7 +866,7 @@ class TestBuildCommand(unittest.TestCase):
 
             self.assertTrue(result.success)
             # The result should match what discover_cmake_targets returns
-            self.assertEqual(result.value, ["3dgs-renderer", "unit-tests", "perf-tests"])
+            self.assertEqual(result.value, ["rojo-renderer", "unit-tests", "perf-tests"])
             mock_discover_targets.assert_called_once_with(
                 self.source_dir, self.build_dir
             )
@@ -818,30 +879,30 @@ class TestBuildCommand(unittest.TestCase):
         result = command._determine_targets()
 
         self.assertTrue(result.success)
-        self.assertEqual(result.value, ["unit-tests", "perf-tests"])
+        self.assertEqual(result.value, ["unit-tests", "perf-tests", "rojo-tests"])
 
     def test_determine_targets_specific(self):
         """Test determining specific targets."""
-        self.mock_args.targets = ["3dgs-renderer", "vulkan_rhi"]
+        self.mock_args.targets = ["rojo-renderer", "unit-tests"]
 
         command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
         result = command._determine_targets()
 
         self.assertTrue(result.success)
-        self.assertEqual(result.value, ["3dgs-renderer", "vulkan_rhi"])
+        self.assertEqual(result.value, ["rojo-renderer", "unit-tests"])
 
     def test_determine_targets_all_with_warning(self):
         """Test determining targets with 'all' plus other targets (shows warning)."""
-        self.mock_args.targets = ["all", "3dgs-renderer", "other"]
+        self.mock_args.targets = ["all", "rojo-renderer", "other"]
 
         with patch("configure.discover_cmake_targets") as mock_discover_targets:
-            mock_discover_targets.return_value = ["3dgs-renderer", "unit-tests"]
+            mock_discover_targets.return_value = ["rojo-renderer", "unit-tests"]
             with patch("utils.term.warn") as mock_warn:
                 command = BuildCommand(self.mock_args, self.source_dir, self.build_dir)
                 result = command._determine_targets()
 
                 self.assertTrue(result.success)
-                self.assertEqual(result.value, ["3dgs-renderer", "unit-tests"])
+                self.assertEqual(result.value, ["rojo-renderer", "unit-tests"])
                 mock_warn.assert_called_once_with(
                     "When using 'all' target, other targets are ignored."
                 )
@@ -911,7 +972,7 @@ class TestOutputFiltering(unittest.TestCase):
     def test_filter_build_output_with_errors(self):
         """Test filtering build output with error patterns."""
         stdout = """
-Building target 3dgs-renderer
+Building target rojo-renderer
 This is an error message
 This is a regular line
 Another failed operation occurred
@@ -985,13 +1046,13 @@ class TestTargetDiscovery(unittest.TestCase):
         # Mock successful cmake help output
         mock_result = MagicMock()
         mock_result.returncode = 0
-        mock_result.stdout = "3dgs-renderer\nunit-tests\nperf-tests\nmsplat_core"
+        mock_result.stdout = "rojo-renderer\nunit-tests\nperf-tests\nmsplat_core"
         mock_run.return_value = mock_result
 
         targets = discover_cmake_targets(self.source_dir, self.build_dir)
 
         self.assertEqual(
-            targets, ["3dgs-renderer", "unit-tests", "perf-tests", "msplat_core"]
+            targets, ["rojo-renderer", "unit-tests", "perf-tests", "msplat_core"]
         )
         mock_run.assert_called_once()
 
@@ -1006,14 +1067,14 @@ class TestTargetDiscovery(unittest.TestCase):
         cmake_file.write_text(
             """
 project(TestProject)
-add_executable(3dgs-renderer main.cpp)
+add_executable(rojo-renderer main.cpp)
 add_library(core src/core.cpp)
 """
         )
 
         targets = discover_cmake_targets(self.source_dir, self.build_dir)
 
-        self.assertIn("3dgs-renderer", targets)
+        self.assertIn("rojo-renderer", targets)
         self.assertIn("core", targets)
 
     def test_discover_cmake_targets_no_build_dir(self):
@@ -1041,7 +1102,7 @@ add_library(my_lib STATIC src/lib.cpp)
         targets = discover_cmake_targets(self.source_dir, self.build_dir)
 
         # Should contain fallback targets
-        expected_fallbacks = ["3dgs-renderer", "unit-tests", "perf-tests"]
+        expected_fallbacks = ["rojo-renderer", "unit-tests", "perf-tests", "rojo-tests"]
         for target in expected_fallbacks:
             self.assertIn(target, targets)
 

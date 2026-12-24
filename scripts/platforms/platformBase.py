@@ -3,11 +3,10 @@
 Base platform configuration class.
 """
 
-import os
 import platform
 import re
 from pathlib import Path
-from typing import Union, List
+from typing import Union, List, Optional
 from abc import ABC, abstractmethod
 
 from utils.configure.types import BuildType
@@ -19,7 +18,7 @@ from utils.configure.types import BuildType
 
 
 def normalize_os_name() -> str:
-    """Return normalized OS name: 'macos', 'windows', or 'linux'."""
+    """Return normalized OS name: 'macos' or 'windows'."""
     system = platform.system().lower()
     if system == "darwin":
         return "macos"
@@ -97,13 +96,6 @@ class PlatformConfig(ABC):
         """Validate if a generator is supported on this platform."""
         return generator in self.get_supported_generators()
 
-    def detect_vulkan_sdk(self):
-        """Detect Vulkan SDK installation."""
-        vulkan_sdk = os.environ.get("VULKAN_SDK")
-        if vulkan_sdk:
-            return Path(vulkan_sdk)
-        return None
-
     def get_build_dir_name(self, build_type: str) -> str:
         """Return the build subdirectory name for this platform config.
 
@@ -114,28 +106,20 @@ class PlatformConfig(ABC):
     def setup_cmake_args(
         self,
         build_type: Union[BuildType, str] = BuildType.RELEASE,
-        enable_validation: bool = False,
-        enable_rhi_tests: bool = False,
-        backend: str = "vulkan",
+        backend: Optional[str] = None,
     ):
-        """Setup basic CMake arguments."""
+        """Setup basic CMake arguments. Without a backend, CMake chooses one."""
         build_type_str = (
             build_type.value if isinstance(build_type, BuildType) else build_type
         )
-        self.cmake_args = [
-            f"-DCMAKE_BUILD_TYPE={build_type_str}",
-            f"-DRHI_BACKEND={backend.upper()}",
-        ]
+        self.cmake_args = [f"-DCMAKE_BUILD_TYPE={build_type_str}"]
+
+        if backend:
+            self.cmake_args.append(f"-DROJORHI_BACKEND={backend}")
 
         # Enable compile_commands.json generation for Debug/RelWithDebInfo builds (IDE integration)
         if build_type_str in (BuildType.DEBUG.value, BuildType.RELWITHDEBINFO.value):
             self.cmake_args.append("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
-
-        if enable_validation:
-            self.cmake_args.append("-DENABLE_VULKAN_VALIDATION=ON")
-
-        if enable_rhi_tests:
-            self.cmake_args.append("-DRHI_BUILD_TESTS=ON")
 
     def configure(self):
         """Platform-specific configuration. Override in subclasses."""
