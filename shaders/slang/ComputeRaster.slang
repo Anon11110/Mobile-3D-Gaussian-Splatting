@@ -18,11 +18,14 @@ static const uint RESERVE_SIZE = 4096;
 static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / GROUP_SIZE;
 // What a refused reservation gives. No reserved instance is as high.
 static const uint NOT_RESERVED = 0xffffffffu;
+static const float MAX_HALF = 65504.0;
 
 // Matches Gaussian2D in src/rojo/compute_raster.h: one splat in pixels, y down.
 struct Gaussian2D
 {
-    float4 conicOpacity; // (a, b, c) of the inverse covariance, a x^2 + 2 b x y + c y^2, and the opacity
+    // (l11, l21, l22) and the opacity. The exponent of the Gaussian is -0.5 ((l11 x + l21 y)^2 + (l22 y)^2): L is the
+    // Cholesky factor of the inverse covariance. All fit in a half.
+    float4 factorOpacity;
     float4 color;
     float2 screenPos;
     float radius;        // Of the box of tiles around the centre
@@ -144,13 +147,15 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
         c += 1e-6;
         det = a * c - b * b;
     }
-    // A covariance that is huge on screen overflows here, and would give a conic of zeros or NaNs
+    // A covariance that is huge on screen overflows here, and would give a factor of zeros or NaNs
     if (!(det > 0.0) || !isFiniteBits(det))
     {
         return false;
     }
-    float invDet = 1.0 / det;
-    float3 conic = float3(c * invDet, -b * invDet, a * invDet);
+    // Straight from the covariance, as l22 from the inverse would be a small difference of large numbers for a thin splat
+    float sqrtDet = sqrt(det);
+    float sqrtC = sqrt(c);
+    float3 factor = float3(sqrtC / sqrtDet, -b / (sqrtC * sqrtDet), 1.0 / sqrtC);
 
     // The radius of the box: sqrt(8) standard deviations along the longer axis, capped. The Gaussian
     // keeps its size, so a capped box cuts it off.
@@ -162,17 +167,25 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     {
         return false;
     }
-    // A NaN that the comparisons above let through ends up in one of these
-    if (!isFiniteBits(opacity) || !isFiniteBits(linearDepth) || !isFiniteBits(screenPos.x) || !isFiniteBits(screenPos.y))
+    // A NaN or infinity that the comparisons above let through ends up in one of these. Before any more arithmetic on
+    // them, which fast math may turn into finite numbers.
+    if (!isFiniteBits(opacity) || !isFiniteBits(linearDepth) || !isFiniteBits(screenPos.x) || !isFiniteBits(screenPos.y) ||
+        !isFiniteBits(factor.x) || !isFiniteBits(factor.y) || !isFiniteBits(factor.z))
     {
         return false;
+    }
+    // All by the same scale, which keeps the direction of the splat
+    float largest = max(max(factor.x, abs(factor.y)), factor.z);
+    if (largest > MAX_HALF)
+    {
+        factor *= MAX_HALF / largest;
     }
     float radius = min(sqrt(8.0) * sqrt(max(lambda1, 1e-8)) * root.splatScale, root.maxSplatRadius);
 
     float3 viewDir = normalize(root.cameraPos.xyz - center);
     float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseColor.rgb);
 
-    result.conicOpacity = float4(conic, opacity);
+    result.factorOpacity = float4(factor, opacity);
     result.color = float4(color, 1.0);
     result.screenPos = screenPos;
     result.radius = radius;
@@ -445,12 +458,14 @@ struct RasterRoot
 // Instances a group loads at once, one per thread
 static const uint BATCH_SIZE = TILE_SIZE * TILE_SIZE;
 
-// The part of a Gaussian2D the blend needs, packed to 16 bits except the position.
+// The part of a Gaussian2D the blend needs, packed to 16 bits except the position. That is why the ellipse is a factor:
+// the inverse covariance itself falls below the normal range of a half when a splat is hundreds of pixels wide, and
+// rounding it can make the exponent positive along a thin one.
 struct GaussianShared
 {
     float2 screenPos;
-    uint conicXY;
-    uint conicZOpacity;
+    uint factorXY;       // l11, l21
+    uint factorZOpacity; // l22, opacity
     uint colorRG;
     uint colorBA;
 };
@@ -493,8 +508,8 @@ void rasterize(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
 
                 GaussianShared packed;
                 packed.screenPos = gaussian.screenPos;
-                packed.conicXY = packFloat16x2(gaussian.conicOpacity.xy);
-                packed.conicZOpacity = packFloat16x2(gaussian.conicOpacity.zw);
+                packed.factorXY = packFloat16x2(gaussian.factorOpacity.xy);
+                packed.factorZOpacity = packFloat16x2(gaussian.factorOpacity.zw);
                 packed.colorRG = packFloat16x2(gaussian.color.rg);
                 packed.colorBA = packFloat16x2(gaussian.color.ba);
                 sharedSplats[lid] = packed;
@@ -515,15 +530,9 @@ void rasterize(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
 
                     GaussianShared splat = sharedSplats[i];
                     float2 d = pixelCenter - splat.screenPos;
-                    float2 conicXY = unpackFloat16x2(splat.conicXY);
-                    float2 conicZOpacity = unpackFloat16x2(splat.conicZOpacity);
-                    float power = -0.5 * (conicXY.x * d.x * d.x + 2.0 * conicXY.y * d.x * d.y + conicZOpacity.x * d.y * d.y);
-                    if (power > 0.0)
-                    {
-                        continue;
-                    }
-
-                    float alpha = min(0.99, conicZOpacity.y * exp(power));
+                    float2 factorZOpacity = unpackFloat16x2(splat.factorZOpacity);
+                    float2 scaled = float2(dot(unpackFloat16x2(splat.factorXY), d), factorZOpacity.x * d.y);
+                    float alpha = min(0.99, factorZOpacity.y * exp(-0.5 * dot(scaled, scaled)));
                     if (alpha < 1.0 / 255.0)
                     {
                         continue;

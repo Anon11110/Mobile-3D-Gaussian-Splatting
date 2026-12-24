@@ -13,7 +13,7 @@ namespace msplat::rojo
 // Mirrors Gaussian2D in shaders/slang/ComputeRaster.slang: one splat in pixels, y down.
 struct Gaussian2D
 {
-	float conicOpacity[4];        // (a, b, c) of the inverse 2x2 covariance, and the opacity
+	float factorOpacity[4];        // (l11, l21, l22) of the Cholesky factor of the inverse 2x2 covariance, and the opacity
 	float color[4];
 	float screenPos[2];
 	float radius;        // Of the box of tiles around the centre

@@ -331,6 +331,13 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	                .depth   = -viewPosition.z};
 }
 
+// (a, b, c) of a x^2 + 2 b x y + c y^2, as in Expected, from the factor the shader keeps
+glm::dvec3 Conic(const Gaussian2D &gaussian)
+{
+	const double l11 = gaussian.factorOpacity[0], l21 = gaussian.factorOpacity[1], l22 = gaussian.factorOpacity[2];
+	return {l11 * l11, l11 * l21, l21 * l21 + l22 * l22};
+}
+
 uint32_t Tiles(uint32_t pixels)
 {
 	return (pixels + kTile - 1) / kTile;
@@ -1027,23 +1034,24 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 			if (!expected)
 			{
 				++culled;
-				ROJO_ASSERT(actual.screenPos[0] == -10000.0f && actual.radius == 0.0f && actual.conicOpacity[3] == 0.0f);
+				ROJO_ASSERT(actual.screenPos[0] == -10000.0f && actual.radius == 0.0f && actual.factorOpacity[3] == 0.0f);
 				ROJO_ASSERT(first == last);
 				continue;
 			}
-			const double scale = std::abs(expected->conic.x) + std::abs(expected->conic.z);
-			bool         same  = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
+			const glm::dvec3 conic = Conic(actual);
+			const double     scale = std::abs(expected->conic.x) + std::abs(expected->conic.z);
+			bool             same  = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
 			                     std::abs(actual.depth - expected->depth) < 1e-5 * expected->depth &&
 			                     std::abs(actual.radius - expected->radius) < 1e-3 * expected->radius &&
-			                     std::abs(actual.conicOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
+			                     std::abs(actual.factorOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
 			for (int k = 0; k < 3; ++k)
 			{
-				same = same && std::abs(actual.conicOpacity[k] - expected->conic[k]) < 2e-3 * scale && std::abs(actual.color[k] - expected->color[k]) < 1e-3;
+				same = same && std::abs(conic[k] - expected->conic[k]) < 2e-3 * scale && std::abs(actual.color[k] - expected->color[k]) < 1e-3;
 			}
 			if (!same)
 			{
 				std::cerr << "splat " << splat << ": expected at " << expected->screen.x << ", " << expected->screen.y << " conic " << expected->conic.x << " " << expected->conic.y << " " << expected->conic.z << " radius " << expected->radius
-				          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << actual.conicOpacity[0] << " " << actual.conicOpacity[1] << " " << actual.conicOpacity[2] << " radius " << actual.radius << std::endl;
+				          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << conic.x << " " << conic.y << " " << conic.z << " radius " << actual.radius << std::endl;
 				return false;
 			}
 			// A box edge this close to a tile's edge may fall either way
@@ -1238,8 +1246,9 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 		}
 		const Gaussian2D &g = drawn->front().gaussians[drawn->front().splats[instance]];
 		const double      x = 24.5 - g.screenPos[0], y = 24.5 - g.screenPos[1];
-		const double      power = -0.5 * (g.conicOpacity[0] * x * x + 2.0 * g.conicOpacity[1] * x * y + g.conicOpacity[2] * y * y);
-		const double      alpha = std::min(0.99, g.conicOpacity[3] * std::exp(power));
+		const glm::dvec3  conic = Conic(g);
+		const double      power = -0.5 * (conic.x * x * x + 2.0 * conic.y * x * y + conic.z * y * y);
+		const double      alpha = std::min(0.99, g.factorOpacity[3] * std::exp(power));
 		if (alpha < 1.0 / 255.0)
 		{
 			continue;
@@ -1263,8 +1272,9 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 // Elongated, turned splats at a size that is not a multiple of the tile. The two paths differ in that:
 // - the quad ends at sqrt(8) standard deviations, while a tile goes on to an alpha of 1/255, so beyond that
 //   ellipse compute raster adds up to opacity * exp(power) <= opacity * exp(-4);
-// - the tile shader keeps the conic, the opacity and the colour in 16 bits, a relative error of up to 2^-11
-//   in each, which moves the power by at most 2^-11 of the sum of the quadratic form's magnitudes;
+// - the tile shader keeps a factor of the conic, the opacity and the colour in 16 bits, a relative error e of up to
+//   2^-10 in each, as D3D12 rounds towards zero. With `size` the sum of the absolute terms of the form, that moves the
+//   power by at most e sqrt(form size) + e^2 size / 2;
 // - the hardware path rounds to 8 bits after each splat and compute raster once, which for three splats is
 //   up to 2 levels.
 ROJO_TEST(ComputeImageMatchesTheHardwarePath)
@@ -1301,8 +1311,11 @@ ROJO_TEST(ComputeImageMatchesTheHardwarePath)
 					const double     form     = expected.conic.x * d.x * d.x + 2.0 * expected.conic.y * d.x * d.y + expected.conic.z * d.y * d.y;
 					const double     size     = std::abs(expected.conic.x * d.x * d.x) + 2.0 * std::abs(expected.conic.y * d.x * d.y) + std::abs(expected.conic.z * d.y * d.y);
 					const double     alpha    = expected.opacity * std::exp(-0.5 * form);
+					const double     half     = 1.0 / 1024.0;
+					const double     moved    = half * std::sqrt(form * size) + 0.5 * half * half * size;
 					// 8 standard deviations squared is the rim; a pixel near it may go either way
-					bound += form > 7.9 ? std::min(alpha, expected.opacity * std::exp(-3.95)) : alpha * (0.5 * size + 2.0) / 2048.0;
+					bound += form > 7.9 ? std::min(alpha, expected.opacity * std::exp(-3.95)) :
+					                      alpha * ((1.0 + half) * (1.0 + half) * std::exp(moved) - 1.0);
 				}
 				const double levels = bound * 255.0 + 2.0;
 				largestBound        = std::max(largestBound, levels);
@@ -1778,6 +1791,30 @@ ROJO_TEST(ComputeCompositesOverTheTarget)
 	return true;
 }
 
+// Long splats across the whole target. Far from their centres, a small error in the ellipse moves their edges.
+ROJO_TEST(ComputeKeepsTheEdgesOfLongSplats)
+{
+	struct Shape
+	{
+		float    major, minor, angle;
+		uint32_t filter;
+	};
+	const Extent2D extent{640, 480};
+	for (const Shape &shape : {Shape{400.0f, 12.0f, 0.0f, 1}, Shape{400.0f, 12.0f, 0.3f, 1}, Shape{400.0f, 12.0f, 0.8f, 1}, Shape{400.0f, 12.0f, 1.3f, 1},
+	                           Shape{400.0f, 12.0f, 1.5708f, 1}, Shape{400.0f, 12.0f, 2.2f, 1}, Shape{400.0f, 12.0f, 0.785f, 0}})
+	{
+		SplatFrame frame        = MakeFrame(extent);
+		frame.enableSplatFilter = shape.filter;
+		const View view{frame, extent};
+		Scene      scene;
+		scene.Add(Stroke(frame, {320.0f, 240.0f}, 4.0f, shape.major, shape.minor, shape.angle, {0.9f, 0.6f, 0.3f, 0.9f}));
+		const auto drawn = Draw(scene, std::array{view}, {.tilesPerSplat = 40 * 30});
+		ROJO_ASSERT(drawn.has_value());
+		ROJO_ASSERT(MatchesTheBlend(drawn->front(), scene, view));
+	}
+	return true;
+}
+
 // The tile at the right edge has 4 of its 16 columns on the target. The threads of the others load splats too.
 // The splats stay clear of the tile to the left, which would leave the same ones in shared memory.
 ROJO_TEST(ComputeDrawsATileThatIsPartlyOnTheTarget)
@@ -1830,7 +1867,7 @@ ROJO_TEST(ComputeClampsAndCutsOffAlphaAsTheReference)
 	const auto third  = Draw(faint, std::array{view});
 	ROJO_ASSERT(first.has_value() && second.has_value() && third.has_value());
 #ifndef MSPLAT_ROJO_NULL
-	// Away from the centre the front splat lets more through, and its 16-bit conic shows with such colours
+	// Away from the centre the front splat lets more through, and what 16 bits leave of its ellipse shows with such colours
 	const size_t at = (16 * extent.width + 24) * 4;
 	for (const auto &[drawn, expected] : {std::pair{&first->front(), glm::ivec3(101, 50, 25)}, std::pair{&second->front(), glm::ivec3(0, 0, 0)}})
 	{
