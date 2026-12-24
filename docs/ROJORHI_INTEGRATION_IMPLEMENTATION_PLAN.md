@@ -185,7 +185,11 @@ with the current renderer apply the projection correction to it (see Known diffe
 - Each splat's ellipse is now stored as a factor in the tiles. This removes the streaks in the close-up
   view D: the largest difference from full floats falls from 97 to 2 levels of 255 on Metal and from 39 to 2
   on D3D12. Against hardware drawing view D stays at 35.3 dB, also with full floats, so that difference does
-  not come from the packing.
+  not come from the packing. Its cause is that some splats have colours above 1: hardware drawing
+  clamps each splat to 1 as it blends into an 8-bit target, while compute raster blends the full value and
+  clamps the finished pixel. With each splat clamped in both paths (M3 Max), view D rises from 35.3 to
+  44.4 dB and `flowers_1` from 41.4 to 52.0 dB; train rises only from 37.0 to 38.3 dB, so its difference has
+  another cause, not found. The shaders are left as they are.
 - Precompute reserves the tile instances of small splats once per thread group. On an NVIDIA RTX 3080 Ti
   (D3D12) its time on the garden scene falls from 1.83 to 0.89 ms; on an M3 Max it does not gain.
 - Frame times on an M3 Max at 1280x720, before and after both changes, in ms: `flowers_1` 5.16 to 4.84,
