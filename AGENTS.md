@@ -36,7 +36,7 @@ python3 scripts/configure.py build --list-targets
 
 - Configure options go without the `build` subcommand.
 - Build directories are `build/<os>-<arch>-<generator>-<type>/`. The default generator is Xcode on macOS
-  and the newest Visual Studio on Windows. With several directories, `build` needs `--build-type` or
+  and the newest Visual Studio that the installed CMake supports on Windows. With several directories, `build` needs `--build-type` or
   `--build-dir`; with none, it configures a Debug one.
 - `--run` takes one `--target`, or `--tests` to run every test program, and starts them in the repository
   root.

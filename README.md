@@ -149,7 +149,7 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 ## Requirements
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with Visual Studio 2022 or newer (MSVC, x64) and a GPU with D3D12 feature level 12_2
-- CMake 3.22.4 or newer. Visual Studio 2026 needs CMake 4.2 or newer, such as the one that ships with it; an older CMake that comes first on the `PATH` stops the configure script with `Could not create named generator`
+- CMake 3.22.4 or newer. Visual Studio 2026 needs CMake 4.2 or newer, such as the one that ships with it; with an older CMake first on the `PATH`, the configure script uses an older installed Visual Studio that it supports, or stops and says what to do
 - Python 3
 - Network access on the first configure, when CMake fetches the Slang compiler and the backend dependencies (on Windows DXC too)
 - [Ninja](https://ninja-build.org), only for the plain CMake commands below
@@ -180,7 +180,7 @@ Then pull and run `git submodule update --init --recursive`. Old build folders c
 
 ### With the Configure Script
 
-The script builds Release by default, with Xcode on macOS and the newest Visual Studio on Windows. With `--generator Ninja` on Windows, run it from a Visual Studio developer prompt.
+The script builds Release by default, with Xcode on macOS and, on Windows, the newest Visual Studio that your CMake supports. With `--generator Ninja` on Windows, run it from a Visual Studio developer prompt.
 
 ```bash
 python3 scripts/configure.py
