@@ -53,6 +53,8 @@ python3 scripts/configure.py build --list-targets
 - `rojo-tests` takes part of a test name. `ctest` runs only `rojo-tests`.
 - Run `rojo-tests` in Debug: RojoRHI's validation catches missing barriers that Release can hide.
 - The null backend (`--backend null`) needs no GPU and does not check GPU results.
+- On macOS, put `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` in front of `rojo-tests` for Metal's API and
+  shader validation.
 
 ## Shaders
 

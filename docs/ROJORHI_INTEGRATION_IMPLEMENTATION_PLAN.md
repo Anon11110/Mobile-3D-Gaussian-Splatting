@@ -148,8 +148,8 @@ with the current renderer apply the projection correction to it (see Known diffe
   path by 35.6 to 43.5 dB PSNR, as it does in the current renderer.
 - Integrated-scan and subgroup sorts: written to be correct for any wave size. They bring no gain on
   this GPU, so the wave-free prescan sort stays the default.
-- Compute raster matches the current renderer's to 65 to 73 dB; one close-up view reaches only 52.5 dB,
-  because both pack the inverse covariance to 16 bits, which distorts needle-thin splats. Its buffers,
+- Compute raster matched the current renderer's to 65 to 73 dB; one close-up view reached only 52.5 dB,
+  because both packed the inverse covariance to 16 bits, which distorts needle-thin splats. Its buffers,
   about 290 MB for `flowers_1`, are made when it is first used.
 - CPU sort: the image equals the port's GPU sort to 89 dB or better, and the current renderer's CPU
   sort to 64 to 70 dB. A sort takes about 30 ms on a worker thread, so in a moving window the order is
@@ -180,6 +180,18 @@ with the current renderer apply the projection correction to it (see Known diffe
   The picture is then one frame behind the camera and about 30 to 90 MB more memory is used. It has no
   effect with compute raster or the CPU sort. In a window most cases sit at the display's 120 Hz limit
   either way.
+
+### Later changes to compute raster
+- Each splat's ellipse is now stored as a factor in the tiles. This removes the streaks in the close-up
+  view D: the largest difference from full floats falls from 97 to 2 levels of 255 on Metal and from 39 to 2
+  on D3D12. Against hardware drawing view D stays at 35.3 dB, also with full floats, so that difference does
+  not come from the packing.
+- Precompute reserves the tile instances of small splats once per thread group. On an NVIDIA RTX 3080 Ti
+  (D3D12) its time on the garden scene falls from 1.83 to 0.89 ms; on an M3 Max it does not gain.
+- Frame times on an M3 Max at 1280x720, before and after both changes, in ms: `flowers_1` 5.16 to 4.84,
+  view D 7.62 to 7.18, kitchen 9.23 to 9.13, garden 10.13 to 9.39, train 9.98 to 9.34.
+- Tests with these changes: 183 of 183 `rojo-tests` on Metal in Release and with API and shader validation,
+  190 of 190 on the null backend, 182 of 182 on D3D12 in Release (before the last, test-only change).
 
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.
@@ -243,7 +255,7 @@ At commit `ec3bd7b`, which has all of stage 4:
 - Against the current renderer on Vulkan with the projection correction applied to it: hardware path
   63.0 to 71.1 dB, transmittance culling 60.3 to 63.5 dB (61.9 dB with two models), compute raster
   61.7 to 67.2 dB in most views. In the close-up view D compute raster reaches 48.9 dB, with
-  differences in a few thin streaks.
+  differences in a few thin streaks (fixed since, see Later changes to compute raster).
 - CPU sort, async compute, every sort method and variant, and two models in either order match the
   GPU sort: identical, or at most 5 levels of 255 apart.
 - Not checked: the window with these techniques, and timings.
@@ -274,6 +286,8 @@ On Windows 11 (NVIDIA RTX 3080 Ti), a clean clone of commit `94b28b6` with no Vu
 - The port corrects a transposed projection Jacobian that the current renderer had; `archive/in-house-rhi`
   has the same correction. Against the uncorrected renderer the port differs: views A to E 38.9, 37.2, 38.3, 27.3 and 35.5 dB, train 26.4 dB. With the same correction in
   both, they match at 63.7 to 69.8 dB (M3 Max).
+- Compute raster stores the ellipse of a splat differently from the current renderer, which shows streaks
+  in close-ups of needle-thin splats.
 - The port does not have these features: sort verification and the cross-backend check, compute raster's
   transmittance savings analysis and heatmap, its CPU sort debug switch, pipeline statistics, memory use,
   turning sorting off, and keyboard shortcuts other than `H` and `Esc` (the camera keys work).
