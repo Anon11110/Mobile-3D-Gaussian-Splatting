@@ -24,6 +24,7 @@ from utils.configure.types import (
 )
 from utils.configure.cmake_core import (
     log_environment_info,
+    generator_problem,
     run_cmake,
     is_project_configured,
     auto_configure,
@@ -123,6 +124,10 @@ class ConfigureCommand(Command):
 
             if self.args.generator:
                 self._override_generator(config)
+
+            problem = generator_problem(config)
+            if problem:
+                return Result.fail(PlatformError(problem))
 
             return Result.ok(config)
         except Exception as e:

@@ -12,6 +12,7 @@ This module provides CMake-specific functionality including:
 For complete module architecture and dependencies, see CONFIGURE_MODULE_ARCHITECTURE.md
 """
 
+import json
 import os
 import sys
 import platform
@@ -136,6 +137,34 @@ def clean_build_dir(build_dir: Path) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
 
 
+def get_cmake_generators() -> List[str]:
+    """The generators this CMake knows, or none if it cannot be asked."""
+    try:
+        result = subprocess.run(
+            [BuildConstants.CMAKE_EXECUTABLE, "-E", "capabilities"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return [g["name"] for g in json.loads(result.stdout)["generators"]]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return []
+
+
+def generator_problem(config) -> Optional[str]:
+    """What to do if CMake does not know the chosen generator, otherwise None."""
+    generator = config.cmake_args[config.cmake_args.index("-G") + 1]
+    known = get_cmake_generators()
+    if not known or generator in known:
+        return None
+    needs = " to 4.2 or newer" if generator == "Visual Studio 18 2026" else ""
+    return (
+        f"The installed CMake does not support '{generator}'. Update CMake{needs}, "
+        "or run this in a Visual Studio developer prompt: "
+        "python scripts/configure.py --generator Ninja"
+    )
+
+
 def run_cmake(config, source_dir: Path, build_dir: Path, verbose: bool = True) -> bool:
     """Run CMake configuration."""
     cmake_cmd = (
@@ -240,6 +269,11 @@ def auto_configure(
 
     # Platform-specific configuration
     if not config.configure():
+        return False
+
+    problem = generator_problem(config)
+    if problem:
+        term.error(problem)
         return False
 
     # Create build directory

@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Tuple
 
+from utils.configure.cmake_core import get_cmake_generators
 from utils.terminal import term
 from .platformBase import PlatformConfig
 
@@ -108,6 +109,7 @@ class WindowsConfig(PlatformConfig):
     def __init__(self):
         super().__init__()
         self._detected_installations: List[Tuple[int, int]] | None = None
+        self._cmake_generators: List[str] | None = None
 
     def _get_detected_installations(self) -> List[Tuple[int, int]]:
         """Get cached Visual Studio installations."""
@@ -118,14 +120,18 @@ class WindowsConfig(PlatformConfig):
     def get_default_generator(self) -> str:
         """Get the default CMake generator for Windows.
 
-        Auto-detects the newest installed Visual Studio >= 2022.
-        Falls back to VS 2022 if detection fails.
+        Auto-detects the newest installed Visual Studio >= 2022 that CMake supports.
+        Falls back to the newest one if CMake supports none, and to VS 2022 if detection fails.
         """
-        installations = self._get_detected_installations()
-        if installations:
-            # Use newest version (first in list since sorted descending)
-            major, year = installations[0]
-            return f"Visual Studio {major} {year}"
+        installed = [
+            f"Visual Studio {major} {year}"
+            for major, year in self._get_detected_installations()
+        ]
+        if installed:
+            if self._cmake_generators is None:
+                self._cmake_generators = get_cmake_generators()
+            supported = [g for g in installed if g in self._cmake_generators]
+            return (supported or installed)[0]
 
         # Fallback to VS 2022
         return self.VISUAL_STUDIO_2022

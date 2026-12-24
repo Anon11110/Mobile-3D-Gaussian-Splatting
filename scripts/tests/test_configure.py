@@ -34,6 +34,8 @@ from utils.configure.types import (
     GeneratorInfo,
 )
 from utils.configure.cmake_core import (
+    get_cmake_generators,
+    generator_problem,
     # Target discovery functions
     discover_cmake_targets,
     discover_build_targets,
@@ -278,8 +280,12 @@ class TestPlatformGenerators(unittest.TestCase):
         self.assertIn("Visual Studio 17 2022", supported)
         self.assertIn("Ninja", supported)
 
+    @patch(
+        "platforms.windows.get_cmake_generators",
+        return_value=["Visual Studio 18 2026", "Visual Studio 17 2022"],
+    )
     @patch("platforms.windows.detect_visual_studio_installations")
-    def test_windows_generators_vs2026_detected(self, mock_detect):
+    def test_windows_generators_vs2026_detected(self, mock_detect, _mock_generators):
         """Test Windows platform with VS 2026 as newest installation."""
         mock_detect.return_value = [(18, 2026), (17, 2022)]
 
@@ -311,6 +317,28 @@ class TestPlatformGenerators(unittest.TestCase):
         supported = config.get_supported_generators()
         self.assertIn("Visual Studio 17 2022", supported)
         self.assertIn("Visual Studio 18 2026", supported)
+
+    def default_generator(self, installed, known):
+        with patch(
+            "platforms.windows.detect_visual_studio_installations",
+            return_value=installed,
+        ), patch("platforms.windows.get_cmake_generators", return_value=known):
+            return WindowsConfig().get_default_generator()
+
+    def test_visual_studio_newer_than_cmake_is_passed_over(self):
+        generator = self.default_generator(
+            [(18, 2026), (17, 2022)], ["Visual Studio 17 2022", "Ninja"]
+        )
+        self.assertEqual(generator, "Visual Studio 17 2022")
+
+    def test_newest_visual_studio_stays_when_cmake_knows_none(self):
+        """Another one is not installed: generator_problem says what to do."""
+        generator = self.default_generator([(18, 2026)], ["Visual Studio 17 2022"])
+        self.assertEqual(generator, "Visual Studio 18 2026")
+
+    def test_newest_visual_studio_when_cmake_cannot_be_asked(self):
+        generator = self.default_generator([(18, 2026), (17, 2022)], [])
+        self.assertEqual(generator, "Visual Studio 18 2026")
 
     def test_windows_generators_no_mocking(self):
         """Test Windows platform generator without mocking (actual detection)."""
@@ -461,6 +489,47 @@ class TestGeneratorOverride(unittest.TestCase):
     def test_visual_studio_keeps_its_platform(self):
         args = self.override("Visual Studio 17 2022")
         self.assertEqual(args[args.index("-A") + 1], "x64")
+
+
+class TestCMakeGenerators(unittest.TestCase):
+    """Test asking CMake for its generators."""
+
+    @patch("subprocess.run")
+    def test_generators_come_from_cmake(self, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout='{"generators": [{"name": "Ninja"}, {"name": "Xcode"}]}'
+        )
+        self.assertEqual(get_cmake_generators(), ["Ninja", "Xcode"])
+        self.assertEqual(mock_run.call_args.args[0][1:], ["-E", "capabilities"])
+
+    @patch("subprocess.run", side_effect=FileNotFoundError)
+    def test_no_generators_without_cmake(self, _mock_run):
+        self.assertEqual(get_cmake_generators(), [])
+
+    def problem(self, generator, known):
+        config = MagicMock(cmake_args=["-G", generator])
+        with patch(
+            "utils.configure.cmake_core.get_cmake_generators", return_value=known
+        ):
+            return generator_problem(config)
+
+    def test_unknown_generator_says_what_to_do(self):
+        problem = self.problem("Visual Studio 18 2026", ["Ninja"])
+        self.assertIn("4.2 or newer", problem)
+        self.assertIn("--generator Ninja", problem)
+
+    def test_known_generator_is_no_problem(self):
+        self.assertIsNone(self.problem("Ninja", ["Ninja"]))
+
+    def test_no_problem_when_cmake_cannot_be_asked(self):
+        self.assertIsNone(self.problem("Ninja", []))
+
+    @patch("configure.clean_build_dir")
+    @patch("configure.generator_problem", return_value="unknown generator")
+    def test_unknown_generator_leaves_the_build_folder_alone(self, _mock, mock_clean):
+        with patch("sys.argv", ["configure.py", "--clean", "--build-dir", "unused"]):
+            self.assertNotEqual(main(), 0)
+        mock_clean.assert_not_called()
 
 
 class TestUnsupportedPlatform(unittest.TestCase):
@@ -877,7 +946,7 @@ class TestConfigureCommand(unittest.TestCase):
         """Test successful command execution."""
         mock_config = MagicMock()
         mock_config.configure.return_value = True
-        mock_config.cmake_args = []
+        mock_config.cmake_args = ["-G", "Ninja"]
         mock_config.env_vars = {}
         mock_get_platform_config.return_value = mock_config
         mock_run_cmake.return_value = True
