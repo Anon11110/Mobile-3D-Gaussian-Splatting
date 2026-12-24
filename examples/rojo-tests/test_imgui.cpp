@@ -144,31 +144,31 @@ bool CheckImage(const uint8_t *pixels, const Box &glyph)
 
 	// The middle of an 'O' is empty. It would be filled if the glyph sampled a texture that was never written.
 	const uint8_t *middle = pixels + (glyph.y0 + glyph.y1) / 2 * kRowPitch + (glyph.x0 + glyph.x1) / 2 * 4;
-	RHI_ASSERT(Pixel({middle[0], middle[1], middle[2], middle[3]}) == kBackground);
-	RHI_ASSERT(lit > 40);
-	RHI_ASSERT(opaque > 10);
+	ROJO_ASSERT(Pixel({middle[0], middle[1], middle[2], middle[3]}) == kBackground);
+	ROJO_ASSERT(lit > 40);
+	ROJO_ASSERT(opaque > 10);
 	return true;
 }
 
 }        // namespace
 
-RHI_TEST(ImGuiAdapterDrawsRectanglesAndText)
+ROJO_TEST(ImGuiAdapterDrawsRectanglesAndText)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	auto target = device.createTexture({.format = Format::RGBA8Unorm, .extent = {kWidth, kHeight, 1}, .usage = TextureUsage::RenderTarget, .label = "target"});
-	RHI_ASSERT(target.has_value());
+	ROJO_ASSERT(target.has_value());
 	auto readback = device.createBuffer({.size = kRowPitch * kHeight, .memory = Memory::Readback, .label = "readback"});
-	RHI_ASSERT(readback.has_value());
+	ROJO_ASSERT(readback.has_value());
 	auto fence = device.createFence(0, "done");
-	RHI_ASSERT(fence.has_value());
+	ROJO_ASSERT(fence.has_value());
 
 	{
 		ImGuiSession session;
 		auto         initialised = imgui::init({.device = device, .colorFormat = Format::RGBA8Unorm});
-		RHI_ASSERT(initialised.has_value());
+		ROJO_ASSERT(initialised.has_value());
 		session.rendererReady = true;
 
 		// First frame: creates the font texture.
@@ -176,7 +176,7 @@ RHI_TEST(ImGuiAdapterDrawsRectanglesAndText)
 		ImGui::NewFrame();
 		DrawBoxes(1.0f);
 		ImGui::Render();
-		RHI_ASSERT(WantsTexture(*ImGui::GetDrawData(), ImTextureStatus_WantCreate));
+		ROJO_ASSERT(WantsTexture(*ImGui::GetDrawData(), ImTextureStatus_WantCreate));
 		DrawFrame(device, *target, *readback, *fence, 1);
 
 		// Second frame: a glyph size not used before, so the font texture is updated.
@@ -189,17 +189,17 @@ RHI_TEST(ImGuiAdapterDrawsRectanglesAndText)
 		const ImFontGlyph *o = ImGui::GetFont()->GetFontBaked(kFontSize)->FindGlyph('O');
 		const Box          glyph{int(std::floor(kTextPos.x + o->X0)), int(std::floor(kTextPos.y + o->Y0)), int(std::ceil(kTextPos.x + o->X1)), int(std::ceil(kTextPos.y + o->Y1))};
 		ImGui::Render();
-		RHI_ASSERT(WantsTexture(*ImGui::GetDrawData(), ImTextureStatus_WantUpdates));
+		ROJO_ASSERT(WantsTexture(*ImGui::GetDrawData(), ImTextureStatus_WantUpdates));
 		DrawFrame(device, *target, *readback, *fence, 2);
 
-		RHI_ASSERT(glyph.x0 >= 76 && glyph.x1 <= int(kWidth) && glyph.y0 >= 0 && glyph.y1 <= int(kHeight));
+		ROJO_ASSERT(glyph.x0 >= 76 && glyph.x1 <= int(kWidth) && glyph.y0 >= 0 && glyph.y1 <= int(kHeight));
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT(CheckImage(reinterpret_cast<const uint8_t *>(device.cpuPointer(*readback)), glyph));
+		ROJO_ASSERT(CheckImage(reinterpret_cast<const uint8_t *>(device.cpuPointer(*readback)), glyph));
 #endif
 
 		imgui::shutdown();
 		session.rendererReady = false;
-		RHI_ASSERT(ImGui::GetIO().BackendRendererUserData == nullptr);
+		ROJO_ASSERT(ImGui::GetIO().BackendRendererUserData == nullptr);
 	}
 
 	device.destroy(*fence);
@@ -209,18 +209,18 @@ RHI_TEST(ImGuiAdapterDrawsRectanglesAndText)
 }
 
 // A Retina display: ImGui works in half as many units as the target has pixels, and the target is BGRA.
-RHI_TEST(ImGuiAdapterScalesToABgraFramebuffer)
+ROJO_TEST(ImGuiAdapterScalesToABgraFramebuffer)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	auto target = device.createTexture({.format = Format::BGRA8Unorm, .extent = {kWidth, kHeight, 1}, .usage = TextureUsage::RenderTarget, .label = "target"});
-	RHI_ASSERT(target.has_value());
+	ROJO_ASSERT(target.has_value());
 	auto readback = device.createBuffer({.size = kRowPitch * kHeight, .memory = Memory::Readback, .label = "readback"});
-	RHI_ASSERT(readback.has_value());
+	ROJO_ASSERT(readback.has_value());
 	auto fence = device.createFence(0, "done");
-	RHI_ASSERT(fence.has_value());
+	ROJO_ASSERT(fence.has_value());
 
 	{
 		ImGuiSession session;
@@ -228,7 +228,7 @@ RHI_TEST(ImGuiAdapterScalesToABgraFramebuffer)
 		io.DisplaySize             = ImVec2(float(kWidth / 2), float(kHeight / 2));
 		io.DisplayFramebufferScale = ImVec2(2.0f, 2.0f);
 		auto initialised           = imgui::init({.device = device, .colorFormat = Format::BGRA8Unorm});
-		RHI_ASSERT(initialised.has_value());
+		ROJO_ASSERT(initialised.has_value());
 		session.rendererReady = true;
 
 		imgui::newFrame();
@@ -244,7 +244,7 @@ RHI_TEST(ImGuiAdapterScalesToABgraFramebuffer)
 			for (int x = 0; x < int(kWidth); ++x)
 			{
 				const uint8_t *p = pixels + y * kRowPitch + x * 4;
-				RHI_ASSERT(MatchesBoxes(x, y, Pixel{p[2], p[1], p[0], p[3]}));
+				ROJO_ASSERT(MatchesBoxes(x, y, Pixel{p[2], p[1], p[0], p[3]}));
 			}
 		}
 #endif

@@ -162,18 +162,18 @@ bool Matches(const Image &image, const Color &clear, std::span<const RasterSplat
 
 }        // namespace
 
-RHI_TEST(SplatRasterDrawsGaussianInsideItsEllipse)
+ROJO_TEST(SplatRasterDrawsGaussianInsideItsEllipse)
 {
 	const Color          clear{0.2f, 0.4f, 0.6f, 0.2f};
 	const std::array     splats{MakeSplat({0.0f, 0.0f}, {0.5f, 0.0f}, {0.0f, 0.25f}, {0.9f, 0.5f, 0.1f, 0.6f})};
 	const std::array     indices{0u};
 	std::optional<Image> image = Render(clear, splats, indices, 1);
-	RHI_ASSERT(image.has_value());
-	RHI_ASSERT(Matches(*image, clear, splats));
+	ROJO_ASSERT(image.has_value());
+	ROJO_ASSERT(Matches(*image, clear, splats));
 	return true;
 }
 
-RHI_TEST(SplatRasterPutsPositiveClipYAtTheTop)
+ROJO_TEST(SplatRasterPutsPositiveClipYAtTheTop)
 {
 	const Color      clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const std::array indices{0u};
@@ -182,46 +182,46 @@ RHI_TEST(SplatRasterPutsPositiveClipYAtTheTop)
 	{
 		const std::array     splats{MakeSplat({0.0f, 0.5f}, {0.25f, 0.0f}, {0.0f, 0.25f}, {1.0f, 1.0f, 1.0f, 1.0f}, w)};
 		std::optional<Image> image = Render(clear, splats, indices, 1);
-		RHI_ASSERT(image.has_value());
-		RHI_ASSERT(Matches(*image, clear, splats));
+		ROJO_ASSERT(image.has_value());
+		ROJO_ASSERT(Matches(*image, clear, splats));
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT((*image)[16 * kRowPitch + 32 * 4] > 200);
-		RHI_ASSERT_EQ(0, int((*image)[47 * kRowPitch + 32 * 4]));
+		ROJO_ASSERT((*image)[16 * kRowPitch + 32 * 4] > 200);
+		ROJO_ASSERT_EQ(0, int((*image)[47 * kRowPitch + 32 * 4]));
 #endif
 	}
 	return true;
 }
 
-RHI_TEST(SplatRasterFollowsRotatedBasis)
+ROJO_TEST(SplatRasterFollowsRotatedBasis)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	// Semi-axes of 0.7 and 0.2, turned 30 degrees counter-clockwise.
 	const std::array     splats{MakeSplat({0.1f, -0.2f}, {0.606f, 0.35f}, {-0.1f, 0.173f}, {1.0f, 1.0f, 1.0f, 1.0f})};
 	const std::array     indices{0u};
 	std::optional<Image> image = Render(clear, splats, indices, 1);
-	RHI_ASSERT(image.has_value());
-	RHI_ASSERT(Matches(*image, clear, splats));
+	ROJO_ASSERT(image.has_value());
+	ROJO_ASSERT(Matches(*image, clear, splats));
 #ifndef MSPLAT_ROJO_NULL
 	// Up the long axis is covered; its mirror image below the centre is not.
-	RHI_ASSERT((*image)[31 * kRowPitch + 46 * 4] > 40);
-	RHI_ASSERT_EQ(0, int((*image)[45 * kRowPitch + 46 * 4]));
+	ROJO_ASSERT((*image)[31 * kRowPitch + 46 * 4] > 40);
+	ROJO_ASSERT_EQ(0, int((*image)[45 * kRowPitch + 46 * 4]));
 #endif
 	return true;
 }
 
-RHI_TEST(SplatRasterDrawsMirroredBasis)
+ROJO_TEST(SplatRasterDrawsMirroredBasis)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	// The second axis points the other way, so the quad winds clockwise.
 	const std::array     splats{MakeSplat({0.1f, -0.2f}, {0.606f, 0.35f}, {0.1f, -0.173f}, {1.0f, 1.0f, 1.0f, 1.0f})};
 	const std::array     indices{0u};
 	std::optional<Image> image = Render(clear, splats, indices, 1);
-	RHI_ASSERT(image.has_value());
-	RHI_ASSERT(Matches(*image, clear, splats));
+	ROJO_ASSERT(image.has_value());
+	ROJO_ASSERT(Matches(*image, clear, splats));
 	return true;
 }
 
-RHI_TEST(SplatRasterBlendsInSortedOrder)
+ROJO_TEST(SplatRasterBlendsInSortedOrder)
 {
 	const Color       clear{0.0f, 0.0f, 0.0f, 0.1f};
 	const RasterSplat red   = MakeSplat({-0.2f, 0.0f}, {0.6f, 0.0f}, {0.0f, 0.6f}, {1.0f, 0.0f, 0.0f, 0.8f});
@@ -229,23 +229,23 @@ RHI_TEST(SplatRasterBlendsInSortedOrder)
 	const std::array  splats{red, green};
 
 	std::optional<Image> redFirst = Render(clear, splats, std::array{0u, 1u}, 2);
-	RHI_ASSERT(redFirst.has_value());
-	RHI_ASSERT(Matches(*redFirst, clear, std::array{red, green}));
+	ROJO_ASSERT(redFirst.has_value());
+	ROJO_ASSERT(Matches(*redFirst, clear, std::array{red, green}));
 
 	std::optional<Image> greenFirst = Render(clear, splats, std::array{1u, 0u}, 2);
-	RHI_ASSERT(greenFirst.has_value());
-	RHI_ASSERT(Matches(*greenFirst, clear, std::array{green, red}));
+	ROJO_ASSERT(greenFirst.has_value());
+	ROJO_ASSERT(Matches(*greenFirst, clear, std::array{green, red}));
 
 #ifndef MSPLAT_ROJO_NULL
 	// At the shared centre, whichever splat is drawn last dominates.
 	const size_t centre = 32 * kRowPitch + 32 * 4;
-	RHI_ASSERT((*redFirst)[centre + 1] > (*redFirst)[centre] + 40);
-	RHI_ASSERT((*greenFirst)[centre] > (*greenFirst)[centre + 1] + 40);
+	ROJO_ASSERT((*redFirst)[centre + 1] > (*redFirst)[centre] + 40);
+	ROJO_ASSERT((*greenFirst)[centre] > (*greenFirst)[centre + 1] + 40);
 #endif
 	return true;
 }
 
-RHI_TEST(SplatRasterDrawsTheRecordedInstanceCount)
+ROJO_TEST(SplatRasterDrawsTheRecordedInstanceCount)
 {
 	const Color      clear{0.1f, 0.2f, 0.3f, 1.0f};
 	const std::array splats{MakeSplat({-0.5f, 0.5f}, {0.25f, 0.0f}, {0.0f, 0.25f}, {1.0f, 0.0f, 0.0f, 1.0f}),
@@ -254,11 +254,11 @@ RHI_TEST(SplatRasterDrawsTheRecordedInstanceCount)
 	const std::array indices{2u, 0u, 1u};
 
 	std::optional<Image> none = Render(clear, splats, indices, 0);
-	RHI_ASSERT(none.has_value());
-	RHI_ASSERT(Matches(*none, clear, {}));
+	ROJO_ASSERT(none.has_value());
+	ROJO_ASSERT(Matches(*none, clear, {}));
 
 	std::optional<Image> firstTwo = Render(clear, splats, indices, 2);
-	RHI_ASSERT(firstTwo.has_value());
-	RHI_ASSERT(Matches(*firstTwo, clear, std::array{splats[2], splats[0]}));
+	ROJO_ASSERT(firstTwo.has_value());
+	ROJO_ASSERT(Matches(*firstTwo, clear, std::array{splats[2], splats[0]}));
 	return true;
 }

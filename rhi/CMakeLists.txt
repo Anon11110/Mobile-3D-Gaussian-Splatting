@@ -20,14 +20,6 @@ endif()
 
 message(STATUS "RHI backend: ${RHI_BACKEND}")
 
-# Use bundled GLFW only on desktop platforms (not Android)
-if(NOT ANDROID)
-    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third-party/glfw ${CMAKE_CURRENT_BINARY_DIR}/glfw)
-endif()
-
 # RHI Library
 add_library(RHI STATIC)
 
@@ -152,12 +144,4 @@ endif()
 # Add /utf-8 flag for MSVC to fix Unicode support
 if(MSVC)
     target_compile_options(RHI PUBLIC /utf-8)
-endif()
-
-# Option to build RHI tests
-option(RHI_BUILD_TESTS "Build RHI tests" OFF)
-
-# Add tests subdirectory if enabled (desktop only for now)
-if(RHI_BUILD_TESTS AND NOT ANDROID)
-    add_subdirectory(tests)
 endif()

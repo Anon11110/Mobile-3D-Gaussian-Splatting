@@ -346,7 +346,7 @@ struct Warnings
 }        // namespace
 
 // Two and three models of different sizes and SH degrees: every buffer against the inputs.
-RHI_TEST(RojoModelsPackOneAfterTheOther)
+ROJO_TEST(RojoModelsPackOneAfterTheOther)
 {
 	const std::array<uint32_t, 3> counts{2, 3, 1};
 	const std::array<uint32_t, 3> coefficients{45, 0, 3};
@@ -416,57 +416,57 @@ RHI_TEST(RojoModelsPackOneAfterTheOther)
 				}
 			}
 		}
-		RHI_ASSERT(packed.positions == positions);
-		RHI_ASSERT(packed.meshIndices == meshIndices);
-		RHI_ASSERT(packed.modelMatrices == modelMatrices);
-		RHI_ASSERT(packed.colors == colors);
-		RHI_ASSERT(packed.shRest == shRest);
-		RHI_ASSERT_EQ(covariances.size(), packed.covariances.size());
+		ROJO_ASSERT(packed.positions == positions);
+		ROJO_ASSERT(packed.meshIndices == meshIndices);
+		ROJO_ASSERT(packed.modelMatrices == modelMatrices);
+		ROJO_ASSERT(packed.colors == colors);
+		ROJO_ASSERT(packed.shRest == shRest);
+		ROJO_ASSERT_EQ(covariances.size(), packed.covariances.size());
 		for (size_t i = 0; i < covariances.size(); ++i)
 		{
-			RHI_ASSERT(std::abs(packed.covariances[i] - covariances[i]) <= 1e-5f * std::max(1.0f, covariances[i]));
+			ROJO_ASSERT(std::abs(packed.covariances[i] - covariances[i]) <= 1e-5f * std::max(1.0f, covariances[i]));
 		}
 	}
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const std::vector<SplatModel> models{{&splats[1], matrices[1]}, {&splats[2], matrices[2]}, {&splats[0], matrices[0]}};
 	auto                          scene = SplatScene::Create(test.device, models);
-	RHI_ASSERT(scene.has_value());
-	RHI_ASSERT_EQ(uint32_t(6), scene->Count());
-	RHI_ASSERT_EQ(uint32_t(3), scene->ShDegree());
+	ROJO_ASSERT(scene.has_value());
+	ROJO_ASSERT_EQ(uint32_t(6), scene->Count());
+	ROJO_ASSERT_EQ(uint32_t(3), scene->ShDegree());
 	// The centres in the world, in the order of the buffers
-	RHI_ASSERT_EQ(size_t(6), scene->Positions().size());
-	RHI_ASSERT(math::Length(scene->Positions()[0] - math::vec3(11.0f, 10.25f, 9.5f)) < 1e-5f);
-	RHI_ASSERT(math::Length(scene->Positions()[3] - math::vec3(22.0f, 20.25f, 19.5f)) < 1e-5f);
-	RHI_ASSERT(math::Length(scene->Positions()[5] - math::vec3(1.0f, 1.25f, 0.5f)) < 1e-5f);
+	ROJO_ASSERT_EQ(size_t(6), scene->Positions().size());
+	ROJO_ASSERT(math::Length(scene->Positions()[0] - math::vec3(11.0f, 10.25f, 9.5f)) < 1e-5f);
+	ROJO_ASSERT(math::Length(scene->Positions()[3] - math::vec3(22.0f, 20.25f, 19.5f)) < 1e-5f);
+	ROJO_ASSERT(math::Length(scene->Positions()[5] - math::vec3(1.0f, 1.25f, 0.5f)) < 1e-5f);
 	scene->Destroy(test.device);
 	return true;
 }
 
 // Models that each fit are refused when all of them together do not.
-RHI_TEST(RojoModelsLimitTheSumOfTheirSplats)
+ROJO_TEST(RojoModelsLimitTheSumOfTheirSplats)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const uint32_t limit = SplatPrecompute::MaxSplats(test.device, 0);
-	RHI_ASSERT(limit < (1u << 25));        // Else this test needs too much memory
+	ROJO_ASSERT(limit < (1u << 25));        // Else this test needs too much memory
 	SplatSoA splats;
 	splats.Resize(limit / 16 + 1, 0);
 	const std::vector<SplatModel> models(16, SplatModel{&splats});
 
 	const auto scene = SplatScene::Create(test.device, models);
-	RHI_ASSERT(!scene.has_value());
-	RHI_ASSERT(scene.error().message.find(std::to_string(16ull * splats.numSplats)) != std::string::npos);
+	ROJO_ASSERT(!scene.has_value());
+	ROJO_ASSERT(scene.error().message.find(std::to_string(16ull * splats.numSplats)) != std::string::npos);
 	return true;
 }
 
 // The models' counts are added up without wrapping, against the limit of the highest SH degree among them. The
 // models claim splats and hold none: the limit is checked before any is read.
-RHI_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
+ROJO_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const auto claim = [](uint32_t count, uint32_t shDegree) {
 		SplatSoA splats;
 		splats.numSplats = count;
@@ -475,7 +475,7 @@ RHI_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
 	};
 	const auto refused = [&](std::span<const SplatModel> models, uint64_t total, uint32_t shDegree) {
 		const auto scene = SplatScene::Create(test.device, models);
-		RHI_ASSERT(!scene.has_value());
+		ROJO_ASSERT(!scene.has_value());
 		const std::string &message = scene.error().message;
 		if (message.find(std::format("{} splats", total)) == std::string::npos || message.find(std::format("SH degree {}", shDegree)) == std::string::npos)
 		{
@@ -488,7 +488,7 @@ RHI_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
 	// 2 to the 32 in all
 	const SplatSoA                quarter = claim(1u << 30, 0);
 	const std::vector<SplatModel> four(4, SplatModel{&quarter});
-	RHI_ASSERT(refused(four, 1ull << 32, 0));
+	ROJO_ASSERT(refused(four, 1ull << 32, 0));
 
 	// One more than the limit of degree 3, the first model being of degree 0
 	const uint32_t low = SplatPrecompute::MaxSplats(test.device, 3);
@@ -497,13 +497,13 @@ RHI_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
 	{
 		const SplatSoA                first = claim(1, 0), second = claim(low, 3);
 		const std::vector<SplatModel> two{{&first}, {&second}};
-		RHI_ASSERT(refused(two, uint64_t(low) + 1, 3));
+		ROJO_ASSERT(refused(two, uint64_t(low) + 1, 3));
 	}
 	return true;
 }
 
 // Two overlapping models with matrices draw what one model draws that holds both, placed on the CPU.
-RHI_TEST(RojoModelsDrawAsOneMergedModel)
+ROJO_TEST(RojoModelsDrawAsOneMergedModel)
 {
 	const SplatSoA first = Cloud(400, 45, 1), second = Cloud(250, 0, 2);
 	const Pose     a = Place({0.2f, -0.1f, 0.1f}, 35.0f, {1.0f, 2.0f, 0.5f}, 1.0f);
@@ -528,16 +528,16 @@ RHI_TEST(RojoModelsDrawAsOneMergedModel)
 	{
 		turns += depths[i].second != depths[i - 1].second;
 	}
-	RHI_ASSERT(turns > 100);
+	ROJO_ASSERT(turns > 100);
 
 	for (const auto &[name, settings] : Techniques())
 	{
 		const std::vector<uint8_t> expected = DrawAlone(one, settings);
 		const std::vector<uint8_t> actual   = DrawAlone(two, settings);
-		RHI_ASSERT(!expected.empty() && !actual.empty());
+		ROJO_ASSERT(!expected.empty() && !actual.empty());
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT(NotBackground(expected) > 2000);
-		RHI_ASSERT(SameImage(actual, expected, name));
+		ROJO_ASSERT(NotBackground(expected) > 2000);
+		ROJO_ASSERT(SameImage(actual, expected, name));
 #endif
 	}
 	return true;
@@ -545,7 +545,7 @@ RHI_TEST(RojoModelsDrawAsOneMergedModel)
 
 // Each frame shows the matrix it was recorded with, also when the model moves before the frame is submitted or
 // while the GPU still works on it. With the CPU sort, a waiting frame has the order of the new positions.
-RHI_TEST(RojoModelsMoveBetweenOverlappingFrames)
+ROJO_TEST(RojoModelsMoveBetweenOverlappingFrames)
 {
 	const SplatSoA first = Cloud(400, 45, 1), second = Cloud(400, 0, 2);
 	const Pose     still = Place({0.0f, 0.0f, 0.0f}, 0.0f, {0.0f, 1.0f, 0.0f}, 1.0f);
@@ -561,22 +561,22 @@ RHI_TEST(RojoModelsMoveBetweenOverlappingFrames)
 		{
 			const std::vector<SplatModel> models{{&first, still.Matrix()}, {&second, move.Matrix()}};
 			expected.push_back(DrawAlone(models, settings));
-			RHI_ASSERT(!expected.back().empty());
+			ROJO_ASSERT(!expected.back().empty());
 		}
 
 		Frames frames;
-		RHI_ASSERT(frames.test.valid);
+		ROJO_ASSERT(frames.test.valid);
 		Device                       &device = frames.test.device;
 		const std::vector<SplatModel> models{{&first, still.Matrix()}, {&second, moves[0].Matrix()}};
 		auto                          scene = SplatScene::Create(device, models);
-		RHI_ASSERT(scene.has_value());
+		ROJO_ASSERT(scene.has_value());
 		auto splats = SplatRenderer::Create(device, scene->Count(), renderer::kColorFormat);
-		RHI_ASSERT(splats.has_value());
+		ROJO_ASSERT(splats.has_value());
 
 		std::vector<size_t> images;
 		for (size_t i = 0; i < moves.size(); ++i)
 		{
-			RHI_ASSERT(splats->Resize(device, kExtent, settings, &scene->Positions()).has_value());
+			ROJO_ASSERT(splats->Resize(device, kExtent, settings, &scene->Positions()).has_value());
 			images.push_back(frames.Draw(*splats, *scene, settings, [&] {
 				scene->SetMatrix(1, second, moves[(i + 1) % moves.size()].Matrix());
 			}));
@@ -585,8 +585,8 @@ RHI_TEST(RojoModelsMoveBetweenOverlappingFrames)
 #ifndef MSPLAT_ROJO_NULL
 		for (size_t i = 0; i < moves.size(); ++i)
 		{
-			RHI_ASSERT(i == 0 || Difference(expected[i], expected[i - 1]).second > 1000);
-			RHI_ASSERT(SameImage(frames.Image(images[i]), expected[i], std::format("{}, frame {}", name, i)));
+			ROJO_ASSERT(i == 0 || Difference(expected[i], expected[i - 1]).second > 1000);
+			ROJO_ASSERT(SameImage(frames.Image(images[i]), expected[i], std::format("{}, frame {}", name, i)));
 		}
 #endif
 		splats->Destroy(device);
@@ -596,16 +596,16 @@ RHI_TEST(RojoModelsMoveBetweenOverlappingFrames)
 }
 
 // A scene of no models draws the background, with every technique and sort.
-RHI_TEST(RojoModelsEmptySceneDrawsTheBackground)
+ROJO_TEST(RojoModelsEmptySceneDrawsTheBackground)
 {
 	for (const auto &[name, settings] : Techniques())
 	{
 		const std::vector<uint8_t> image = DrawAlone({}, settings);
-		RHI_ASSERT(!image.empty());
+		ROJO_ASSERT(!image.empty());
 #ifndef MSPLAT_ROJO_NULL
 		for (size_t i = 0; i < kExtent.height * kRowPitch; i += 4)
 		{
-			RHI_ASSERT(image[i] == 0 && image[i + 1] == 0 && image[i + 2] == 0 && image[i + 3] == 255);
+			ROJO_ASSERT(image[i] == 0 && image[i + 1] == 0 && image[i + 2] == 0 && image[i + 3] == 255);
 		}
 #endif
 	}
@@ -614,38 +614,38 @@ RHI_TEST(RojoModelsEmptySceneDrawsTheBackground)
 
 // translate * rotZ * rotY * rotX * scale: by hand, (1, 2, 3) doubled, then turned by a quarter about x, y and z
 // in turn, then moved.
-RHI_TEST(RojoModelsPlaceAsTheCurrentRenderer)
+ROJO_TEST(RojoModelsPlaceAsTheCurrentRenderer)
 {
 	const math::mat4 matrix = ModelMatrix({.position = {10.0f, 20.0f, 30.0f}, .rotation = {90.0f, 90.0f, 90.0f}, .scale = 2.0f});
 	const math::vec4 actual = matrix * math::vec4(1.0f, 2.0f, 3.0f, 1.0f);
-	RHI_ASSERT(math::Length(math::vec3(actual) - math::vec3(16.0f, 24.0f, 28.0f)) < 1e-5f);
-	RHI_ASSERT(ModelMatrix({}) == math::Identity());
+	ROJO_ASSERT(math::Length(math::vec3(actual) - math::vec3(16.0f, 24.0f, 28.0f)) < 1e-5f);
+	ROJO_ASSERT(ModelMatrix({}) == math::Identity());
 	return true;
 }
 
-RHI_TEST(RojoModelsLoadNamesAndReportsFiles)
+ROJO_TEST(RojoModelsLoadNamesAndReportsFiles)
 {
 	const TempDirectory directory;
 	const auto          loaded = renderer::LoadModel(directory.Splats("five.splat", 5, 1));
-	RHI_ASSERT(loaded.has_value());
-	RHI_ASSERT(loaded->name == "five.splat");
-	RHI_ASSERT_EQ(uint32_t(5), loaded->splats->numSplats);
+	ROJO_ASSERT(loaded.has_value());
+	ROJO_ASSERT(loaded->name == "five.splat");
+	ROJO_ASSERT_EQ(uint32_t(5), loaded->splats->numSplats);
 
 	const auto missing = renderer::LoadModel(directory.path / "missing.splat");
-	RHI_ASSERT(!missing.has_value());
-	RHI_ASSERT(missing.error().message.find("missing.splat") != std::string::npos);
+	ROJO_ASSERT(!missing.has_value());
+	ROJO_ASSERT(missing.error().message.find("missing.splat") != std::string::npos);
 	return true;
 }
 
 // Models are added and removed between frames that are not waited for, down to none and back.
-RHI_TEST(RojoModelsAreAddedAndRemovedBetweenFrames)
+ROJO_TEST(RojoModelsAreAddedAndRemovedBetweenFrames)
 {
 	const TempDirectory directory;
 	const auto          fileA = directory.Splats("a.splat", 300, 1);
 	const auto          fileB = directory.Splats("b.splat", 500, 2);
 	const auto          a     = renderer::LoadModel(fileA);
 	const auto          b     = renderer::LoadModel(fileB);
-	RHI_ASSERT(a.has_value() && b.has_value());
+	ROJO_ASSERT(a.has_value() && b.has_value());
 	const std::vector<SplatModel> onlyA{{a->splats.get()}}, onlyB{{b->splats.get()}}, both{{a->splats.get()}, {b->splats.get()}};
 
 	for (const auto &[name, settings] : Techniques())
@@ -653,10 +653,10 @@ RHI_TEST(RojoModelsAreAddedAndRemovedBetweenFrames)
 		const std::array expected{DrawAlone(onlyA, settings), DrawAlone(both, settings), DrawAlone(onlyB, settings), DrawAlone({}, settings), DrawAlone(onlyA, settings)};
 
 		Frames frames;
-		RHI_ASSERT(frames.test.valid);
+		ROJO_ASSERT(frames.test.valid);
 		Device &device = frames.test.device;
 		auto    models = SceneModels::Create(device, {*a});
-		RHI_ASSERT(models.has_value());
+		ROJO_ASSERT(models.has_value());
 
 		std::vector<size_t> images;
 		// As the window does it: the request, then either Apply replaces and resizes, or the renderer resizes
@@ -673,26 +673,26 @@ RHI_TEST(RojoModelsAreAddedAndRemovedBetweenFrames)
 			images.push_back(frames.Draw(models->Renderer(), models->Scene(), settings));
 			return true;
 		};
-		RHI_ASSERT(draw(false));
+		ROJO_ASSERT(draw(false));
 		models->RequestLoad(fileB);
-		RHI_ASSERT(draw(true));
-		RHI_ASSERT_EQ(uint32_t(800), models->Scene().Count());
+		ROJO_ASSERT(draw(true));
+		ROJO_ASSERT_EQ(uint32_t(800), models->Scene().Count());
 		models->RequestRemove(0);
-		RHI_ASSERT(draw(true));
-		RHI_ASSERT(models->Models().size() == 1 && models->Models()[0].name == "b.splat");
+		ROJO_ASSERT(draw(true));
+		ROJO_ASSERT(models->Models().size() == 1 && models->Models()[0].name == "b.splat");
 		models->RequestRemove(0);
-		RHI_ASSERT(draw(true));
-		RHI_ASSERT(models->Models().empty() && models->Scene().Count() == 0);
+		ROJO_ASSERT(draw(true));
+		ROJO_ASSERT(models->Models().empty() && models->Scene().Count() == 0);
 		models->RequestLoad(fileA);
-		RHI_ASSERT(draw(true));
-		RHI_ASSERT(draw(false));        // A request is carried out once
+		ROJO_ASSERT(draw(true));
+		ROJO_ASSERT(draw(false));        // A request is carried out once
 		frames.Wait();
 #ifndef MSPLAT_ROJO_NULL
 		for (size_t i = 0; i < expected.size(); ++i)
 		{
-			RHI_ASSERT(Difference(frames.Image(images[i]), expected[i]).first == 0);
+			ROJO_ASSERT(Difference(frames.Image(images[i]), expected[i]).first == 0);
 		}
-		RHI_ASSERT(Difference(expected[0], expected[1]).second > 1000);
+		ROJO_ASSERT(Difference(expected[0], expected[1]).second > 1000);
 #endif
 		models->Destroy(device);
 	}
@@ -700,103 +700,103 @@ RHI_TEST(RojoModelsAreAddedAndRemovedBetweenFrames)
 }
 
 // A model keeps its place through a change of the others.
-RHI_TEST(RojoModelsKeepTheirPlacesThroughARebuild)
+ROJO_TEST(RojoModelsKeepTheirPlacesThroughARebuild)
 {
 	const TempDirectory directory;
 	const auto          a = renderer::LoadModel(directory.Splats("a.splat", 30, 1));
 	const auto          b = renderer::LoadModel(directory.Splats("b.splat", 20, 2));
-	RHI_ASSERT(a.has_value() && b.has_value());
+	ROJO_ASSERT(a.has_value() && b.has_value());
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	auto models = SceneModels::Create(test.device, {*a, *b});
-	RHI_ASSERT(models.has_value());
-	RHI_ASSERT(models->Models()[0].id != models->Models()[1].id);
+	ROJO_ASSERT(models.has_value());
+	ROJO_ASSERT(models->Models()[0].id != models->Models()[1].id);
 	const uint32_t kept = models->Models()[1].id;
 	models->SetTransform(1, {.position = {5.0f, 0.0f, 0.0f}});
 	const math::vec3 moved(b->splats->posX[0] + 5.0f, b->splats->posY[0], b->splats->posZ[0]);
-	RHI_ASSERT(math::Length(models->Scene().Positions()[30] - moved) < 1e-5f);
+	ROJO_ASSERT(math::Length(models->Scene().Positions()[30] - moved) < 1e-5f);
 
 	models->RequestRemove(0);
-	RHI_ASSERT(models->Apply(test.device, kExtent, {}));
-	RHI_ASSERT(models->Models().size() == 1 && models->Models()[0].id == kept);
-	RHI_ASSERT(models->Models()[0].transform.position == math::vec3(5.0f, 0.0f, 0.0f));
-	RHI_ASSERT(math::Length(models->Scene().Positions()[0] - moved) < 1e-5f);
+	ROJO_ASSERT(models->Apply(test.device, kExtent, {}));
+	ROJO_ASSERT(models->Models().size() == 1 && models->Models()[0].id == kept);
+	ROJO_ASSERT(models->Models()[0].transform.position == math::vec3(5.0f, 0.0f, 0.0f));
+	ROJO_ASSERT(math::Length(models->Scene().Positions()[0] - moved) < 1e-5f);
 	models->Destroy(test.device);
 	return true;
 }
 
 // A model that cannot be loaded, or a renderer that cannot be made for the new scene, leaves the old scene,
 // which keeps drawing.
-RHI_TEST(RojoModelsStayWhenAChangeFails)
+ROJO_TEST(RojoModelsStayWhenAChangeFails)
 {
 	const TempDirectory directory;
 	const auto          fileB = directory.Splats("b.splat", 500, 2);
 	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 300, 1));
-	RHI_ASSERT(a.has_value());
+	ROJO_ASSERT(a.has_value());
 	const SplatSettings        settings{.technique = SplatTechnique::ComputeRaster};        // Its textures need views
 	const std::vector<uint8_t> expected = DrawAlone(std::vector<SplatModel>{{a->splats.get()}}, settings);
 
 	Frames frames;
-	RHI_ASSERT(frames.test.valid);
+	ROJO_ASSERT(frames.test.valid);
 	Device &device = frames.test.device;
 	auto    models = SceneModels::Create(device, {*a});
-	RHI_ASSERT(models.has_value());
-	RHI_ASSERT(models->Renderer().Resize(device, kExtent, settings).has_value());
+	ROJO_ASSERT(models.has_value());
+	ROJO_ASSERT(models->Renderer().Resize(device, kExtent, settings).has_value());
 
 	models->RequestLoad(directory.path / "missing.splat");
-	RHI_ASSERT(!models->Apply(device, kExtent, settings));
-	RHI_ASSERT(models->Message().find("missing.splat") != std::string::npos);
+	ROJO_ASSERT(!models->Apply(device, kExtent, settings));
+	ROJO_ASSERT(models->Message().find("missing.splat") != std::string::npos);
 
 	const std::vector<IndexRange> taken = TakeViews(device);
 	models->RequestLoad(fileB);
 	const bool replaced = models->Apply(device, kExtent, settings);
 	GiveBackViews(device, taken);
-	RHI_ASSERT(!replaced);
-	RHI_ASSERT(!models->Message().empty());
-	RHI_ASSERT(models->Models().size() == 1 && models->Scene().Count() == 300);
+	ROJO_ASSERT(!replaced);
+	ROJO_ASSERT(!models->Message().empty());
+	ROJO_ASSERT(models->Models().size() == 1 && models->Scene().Count() == 300);
 	const size_t image = frames.Draw(models->Renderer(), models->Scene(), settings);
 	frames.Wait();
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(Difference(frames.Image(image), expected).first == 0);
+	ROJO_ASSERT(Difference(frames.Image(image), expected).first == 0);
 #endif
 
 	models->RequestLoad(fileB);
-	RHI_ASSERT(models->Apply(device, kExtent, settings));
-	RHI_ASSERT(models->Message().empty() && models->Scene().Count() == 800);
+	ROJO_ASSERT(models->Apply(device, kExtent, settings));
+	ROJO_ASSERT(models->Message().empty() && models->Scene().Count() == 800);
 	models->Destroy(device);
 	return true;
 }
 
 // Loading, removing and a change that fails: every object is destroyed by the time the device is.
-RHI_TEST(RojoModelsLeakNothing)
+ROJO_TEST(RojoModelsLeakNothing)
 {
 	const TempDirectory directory;
 	const auto          fileB = directory.Splats("b.splat", 50, 2);
 	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 30, 1));
-	RHI_ASSERT(a.has_value());
+	ROJO_ASSERT(a.has_value());
 	const SplatSettings settings{.technique = SplatTechnique::ComputeRaster};        // Its textures need views
 
 	Warnings warnings;
 	{
 		TestDevice test;
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device &device = test.device;
 		auto    models = SceneModels::Create(device, {*a});
-		RHI_ASSERT(models.has_value());
+		ROJO_ASSERT(models.has_value());
 		models->RequestLoad(fileB);
-		RHI_ASSERT(models->Apply(device, kExtent, settings));
+		ROJO_ASSERT(models->Apply(device, kExtent, settings));
 		models->RequestRemove(0);
-		RHI_ASSERT(models->Apply(device, kExtent, settings));
+		ROJO_ASSERT(models->Apply(device, kExtent, settings));
 
 		const std::vector<IndexRange> taken = TakeViews(device);
 		models->RequestLoad(fileB);
 		const bool replaced = models->Apply(device, kExtent, settings);
 		GiveBackViews(device, taken);
-		RHI_ASSERT(!replaced);
+		ROJO_ASSERT(!replaced);
 		models->Destroy(device);
 	}
-	RHI_ASSERT(warnings.all.empty());
+	ROJO_ASSERT(warnings.all.empty());
 	return true;
 }
 
@@ -804,19 +804,19 @@ RHI_TEST(RojoModelsLeakNothing)
 // A change that fails for want of buffers, wherever it does, gives back those it made. The buffer table is
 // filled but for `room` slots, which only the null backend's buffers are cheap enough for, with the validation
 // tracker off.
-RHI_TEST(RojoModelsGiveBackWhatAFailedChangeMade)
+ROJO_TEST(RojoModelsGiveBackWhatAFailedChangeMade)
 {
 	const TempDirectory directory;
 	const auto          fileB = directory.Splats("b.splat", 50, 2);
 	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 30, 1));
-	RHI_ASSERT(a.has_value());
+	ROJO_ASSERT(a.has_value());
 	const SplatSettings settings{.sort = SortDevice::Cpu};        // The new renderer's Resize makes buffers too
 
 	TestDevice test(2, false, false);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 	auto    models = SceneModels::Create(device, {*a});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 
 	BufferTable table(device);
 	table.Fill();
@@ -830,11 +830,11 @@ RHI_TEST(RojoModelsGiveBackWhatAFailedChangeMade)
 		GiveBackViews(device);
 		if (!replaced)
 		{
-			RHI_ASSERT_EQ(room, table.Fill());
+			ROJO_ASSERT_EQ(room, table.Fill());
 		}
 	}
 	// Room for a scene, a renderer and the CPU sort, and no less: the failures were at every step
-	RHI_ASSERT(replaced && room > 10);
+	ROJO_ASSERT(replaced && room > 10);
 	table.GiveBack(table.Size());
 	models->Destroy(device);
 	return true;
@@ -842,13 +842,13 @@ RHI_TEST(RojoModelsGiveBackWhatAFailedChangeMade)
 #endif
 
 // The scene and the renderer are replaced while frames of the old ones are on both queues.
-RHI_TEST(RojoModelsAreReplacedWithComputeFramesInFlight)
+ROJO_TEST(RojoModelsAreReplacedWithComputeFramesInFlight)
 {
 	const TempDirectory directory;
 	const auto          fileB = directory.Splats("b.splat", 500, 2);
 	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 300, 1));
 	const auto          b     = renderer::LoadModel(fileB);
-	RHI_ASSERT(a.has_value() && b.has_value());
+	ROJO_ASSERT(a.has_value() && b.has_value());
 
 	for (SplatTechnique technique : {SplatTechnique::Hardware, SplatTechnique::TransmittanceCulling})
 	{
@@ -860,10 +860,10 @@ RHI_TEST(RojoModelsAreReplacedWithComputeFramesInFlight)
 		Warnings warnings;
 		{
 			Frames frames;
-			RHI_ASSERT(frames.test.valid);
+			ROJO_ASSERT(frames.test.valid);
 			Device &device = frames.test.device;
 			auto    models = SceneModels::Create(device, {*a});
-			RHI_ASSERT(models.has_value());
+			ROJO_ASSERT(models.has_value());
 
 			std::vector<size_t> images;
 			for (int frame = 0; frame < 8; ++frame)
@@ -874,22 +874,22 @@ RHI_TEST(RojoModelsAreReplacedWithComputeFramesInFlight)
 				}
 				if (!models->Apply(device, kExtent, async))
 				{
-					RHI_ASSERT(models->Renderer().Resize(device, kExtent, async).has_value());
+					ROJO_ASSERT(models->Renderer().Resize(device, kExtent, async).has_value());
 				}
 				images.push_back(frames.Draw(models->Renderer(), models->Scene(), async));
 			}
 			frames.Wait();
-			RHI_ASSERT_EQ(uint32_t(800), models->Scene().Count());
+			ROJO_ASSERT_EQ(uint32_t(800), models->Scene().Count());
 #ifndef MSPLAT_ROJO_NULL
-			RHI_ASSERT(Difference(before, after).second > 1000);
+			ROJO_ASSERT(Difference(before, after).second > 1000);
 			for (size_t frame = 0; frame < images.size(); ++frame)
 			{
-				RHI_ASSERT(Difference(frames.Image(images[frame]), frame < 4 ? before : after).first == 0);
+				ROJO_ASSERT(Difference(frames.Image(images[frame]), frame < 4 ? before : after).first == 0);
 			}
 #endif
 			models->Destroy(device);
 		}
-		RHI_ASSERT(warnings.all.empty());
+		ROJO_ASSERT(warnings.all.empty());
 	}
 	return true;
 }

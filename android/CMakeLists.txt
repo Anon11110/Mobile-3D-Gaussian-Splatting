@@ -26,12 +26,14 @@ include(${MSPLAT_ROOT}/cmake/core.cmake)
 
 # Include engine library configuration
 include(${MSPLAT_ROOT}/cmake/engine.cmake)
+include(${MSPLAT_ROOT}/cmake/engine_rhi.cmake)
 
 # Add RHI subdirectory
 add_subdirectory(${MSPLAT_ROOT}/rhi ${CMAKE_CURRENT_BINARY_DIR}/rhi)
 
 # Include app library configuration (will use android-specific sources)
 include(${MSPLAT_ROOT}/cmake/app.cmake)
+include(${MSPLAT_ROOT}/cmake/app_rhi.cmake)
 
 # Include imgui library configuration
 include(${MSPLAT_ROOT}/cmake/imgui.cmake)
@@ -68,7 +70,9 @@ target_include_directories(msplat_android PRIVATE
 target_link_libraries(msplat_android PRIVATE
     core
     engine
+    engine-rhi
     app
+    app-rhi
     RHI
     imgui
     native_app_glue

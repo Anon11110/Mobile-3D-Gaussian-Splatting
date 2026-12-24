@@ -18,8 +18,9 @@ add_executable(unit-tests
 
 # Link with core library, engine, and RHI
 target_link_libraries(unit-tests PRIVATE
-    core
+    engine-rhi
     engine
+    core
     RHI
     Threads::Threads
 )

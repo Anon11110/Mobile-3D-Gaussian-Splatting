@@ -484,13 +484,13 @@ bool RecordMatches(size_t place, const Expected &e, const RasterSplat &s)
 {
 	for (int k = 0; k < 4; ++k)
 	{
-		RHI_ASSERT(Near("centre", place, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
-		RHI_ASSERT(Near("color", place, e.color[k], s.color[k], kTolerance));
+		ROJO_ASSERT(Near("centre", place, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
+		ROJO_ASSERT(Near("color", place, e.color[k], s.color[k], kTolerance));
 	}
 	for (int k = 0; k < 2; ++k)
 	{
-		RHI_ASSERT(Near("basis 1", place, e.basis1[k], s.ndcBasis1[k], kTolerance * glm::length(e.basis1)));
-		RHI_ASSERT(Near("basis 2", place, e.basis2[k], s.ndcBasis2[k], kTolerance * glm::length(e.basis2)));
+		ROJO_ASSERT(Near("basis 1", place, e.basis1[k], s.ndcBasis1[k], kTolerance * glm::length(e.basis1)));
+		ROJO_ASSERT(Near("basis 2", place, e.basis2[k], s.ndcBasis2[k], kTolerance * glm::length(e.basis2)));
 	}
 	return true;
 }
@@ -498,7 +498,7 @@ bool RecordMatches(size_t place, const Expected &e, const RasterSplat &s)
 // Compaction order is unspecified, so splats are matched in the order of their depth keys.
 bool Matches(const Output &output, std::vector<Expected> expected, uint32_t sortAscending)
 {
-	RHI_ASSERT_EQ(expected.size(), size_t(output.count));
+	ROJO_ASSERT_EQ(expected.size(), size_t(output.count));
 
 	std::sort(expected.begin(), expected.end(), [&](const Expected &a, const Expected &b) { return sortAscending != 0 ? a.depth < b.depth : a.depth > b.depth; });
 	std::vector<glm::uvec2> pairs(output.pairs.begin(), output.pairs.begin() + output.count);
@@ -508,19 +508,19 @@ bool Matches(const Output &output, std::vector<Expected> expected, uint32_t sort
 	for (size_t i = 0; i < pairs.size(); ++i)
 	{
 		const uint32_t index = pairs[i].y;
-		RHI_ASSERT(index < output.count && !used[index]);
+		ROJO_ASSERT(index < output.count && !used[index]);
 		used[index] = true;
 
 		const Expected &e = expected[i];
-		RHI_ASSERT(Near("depth", i, e.depth, KeyDepth(pairs[i].x, sortAscending), 1e-5 * e.depth));
-		RHI_ASSERT(RecordMatches(i, e, output.splats[index]));
+		ROJO_ASSERT(Near("depth", i, e.depth, KeyDepth(pairs[i].x, sortAscending), 1e-5 * e.depth));
+		ROJO_ASSERT(RecordMatches(i, e, output.splats[index]));
 	}
 
 	// Nothing is written past the visible splats
 	for (size_t i = output.count; i < output.pairs.size(); ++i)
 	{
-		RHI_ASSERT_EQ(kUntouched, output.pairs[i].x);
-		RHI_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
+		ROJO_ASSERT_EQ(kUntouched, output.pairs[i].x);
+		ROJO_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
 	}
 	return true;
 }
@@ -547,17 +547,17 @@ Scene VisibleScene(uint32_t count, uint32_t seed)
 }        // namespace
 
 // Four workgroups, the last one partly filled.
-RHI_TEST(SplatPrecomputeMatchesReferenceForEveryShDegree)
+ROJO_TEST(SplatPrecomputeMatchesReferenceForEveryShDegree)
 {
 	const Scene      scene = VisibleScene(1000, 1);
 	const SplatFrame frame = MakeFrame();
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (uint32_t degree = 0; degree <= 3; ++degree)
 	{
 		const std::vector<Expected> expected = Reference(scene, frame, degree);
-		RHI_ASSERT_EQ(size_t(1000), expected.size());
+		ROJO_ASSERT_EQ(size_t(1000), expected.size());
 		const Output output = RunOnGpu(test.device, scene, frame, degree).front();
 #ifndef MSPLAT_ROJO_NULL
 		if (!Matches(output, expected, frame.sortAscending))
@@ -570,7 +570,7 @@ RHI_TEST(SplatPrecomputeMatchesReferenceForEveryShDegree)
 	return true;
 }
 
-RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
+ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 {
 	SplatFrame frame         = MakeFrame();
 	frame.alphaCullThreshold = 0.5f;
@@ -646,11 +646,11 @@ RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
 	const SplatFrame flipped = FlipY(frame);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (const SplatFrame &each : {frame, flipped})
 	{
 		const std::vector<Expected> expected = Reference(scene, each, 0);
-		RHI_ASSERT_EQ(visible, expected.size());
+		ROJO_ASSERT_EQ(visible, expected.size());
 
 		const Output output = RunOnGpu(test.device, scene, each, 0).front();
 #ifndef MSPLAT_ROJO_NULL
@@ -666,7 +666,7 @@ RHI_TEST(SplatPrecomputeCullsInvisibleSplats)
 
 // Rotated, elongated splats towards the corners of the view, and large ones centred outside it, past the
 // limit on each side, that still reach into it.
-RHI_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
+ROJO_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 {
 	// The quads are not turned or scaled, so that their extent is the splat's own
 	SplatFrame frame      = MakeFrame();
@@ -708,11 +708,11 @@ RHI_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 	}
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (const SplatFrame &each : {frame, FlipY(frame)})
 	{
 		const std::vector<Expected> expected = Reference(scene, each, 0);
-		RHI_ASSERT_EQ(size_t(scene.Count()), expected.size());
+		ROJO_ASSERT_EQ(size_t(scene.Count()), expected.size());
 
 		// The quads of the splats outside the view do reach into it
 		for (uint32_t i = inside; i < scene.Count(); ++i)
@@ -721,7 +721,7 @@ RHI_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 			const glm::dvec2 centre = glm::dvec2(splat.centerClip) / splat.centerClip.w;
 			for (int k = 0; k < 2; ++k)
 			{
-				RHI_ASSERT(std::abs(centre[k]) - std::hypot(splat.basis1[k], splat.basis2[k]) < 1.0);
+				ROJO_ASSERT(std::abs(centre[k]) - std::hypot(splat.basis1[k], splat.basis2[k]) < 1.0);
 			}
 		}
 
@@ -739,7 +739,7 @@ RHI_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 
 // A sphere off the axis is seen at an angle: with square pixels, its ellipse is as wide as on the axis
 // across the line from the image centre, and longer by 1 / cos of that angle along it.
-RHI_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
+ROJO_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 {
 	const glm::mat4 projection = glm::perspective(glm::radians(60.0f), kViewportWidth / kViewportHigh, 0.1f, 100.0f);
 	SplatFrame      frame      = MakeFrame();
@@ -769,12 +769,12 @@ RHI_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 	}
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (const SplatFrame &each : {frame, FlipY(frame)})
 	{
 		const Output output = RunOnGpu(test.device, scene, each, 0).front();
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT_EQ(uint32_t(tangents.size()), output.count);
+		ROJO_ASSERT_EQ(uint32_t(tangents.size()), output.count);
 		const glm::dvec2 halfViewport(kViewportWidth * 0.5, kViewportHigh * 0.5);
 		const double     focal = std::abs(double(each.focal[0]));
 		for (uint32_t i = 0; i < output.count; ++i)
@@ -782,7 +782,7 @@ RHI_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 			const RasterSplat &record = output.splats[i];
 			const double       depth  = record.centerClip[3];
 			const size_t       sphere = static_cast<size_t>(std::lround(depth - 4.0));
-			RHI_ASSERT(sphere < tangents.size());
+			ROJO_ASSERT(sphere < tangents.size());
 
 			// The quad's half axes and the splat's offset from the image centre, in pixels
 			const glm::dvec2 major   = glm::dvec2(record.ndcBasis1[0], record.ndcBasis1[1]) * halfViewport;
@@ -791,30 +791,30 @@ RHI_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 
 			const double flat    = std::sqrt(8.0) * kSigma * focal / depth;
 			const double stretch = std::sqrt(1.0 + glm::dot(glm::dvec2(tangents[sphere]), glm::dvec2(tangents[sphere])));
-			RHI_ASSERT(Near("major radius", sphere, flat * stretch, glm::length(major), kTolerance * flat));
-			RHI_ASSERT(Near("minor radius", sphere, flat, glm::length(minor), kTolerance * flat));
+			ROJO_ASSERT(Near("major radius", sphere, flat * stretch, glm::length(major), kTolerance * flat));
+			ROJO_ASSERT(Near("minor radius", sphere, flat, glm::length(minor), kTolerance * flat));
 			// The sine of the angle between the major axis and the outward direction
 			const double turned = major.x * outward.y - major.y * outward.x;
-			RHI_ASSERT(Near("major axis direction", sphere, 0.0, turned / glm::length(major), kTolerance));
+			ROJO_ASSERT(Near("major axis direction", sphere, 0.0, turned / glm::length(major), kTolerance));
 		}
 #endif
 	}
 	return true;
 }
 
-RHI_TEST(SplatPrecomputeKeysOrderByDepth)
+ROJO_TEST(SplatPrecomputeKeysOrderByDepth)
 {
 	const Scene scene = VisibleScene(700, 3);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (uint32_t sortAscending : {0u, 1u})
 	{
 		SplatFrame frame    = MakeFrame();
 		frame.sortAscending = sortAscending;
 		const Output output = RunOnGpu(test.device, scene, frame, 0).front();
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT(Matches(output, Reference(scene, frame, 0), sortAscending));
+		ROJO_ASSERT(Matches(output, Reference(scene, frame, 0), sortAscending));
 
 		// centerClip.w is the view depth
 		std::vector<glm::uvec2> pairs(output.pairs.begin(), output.pairs.begin() + output.count);
@@ -823,14 +823,14 @@ RHI_TEST(SplatPrecomputeKeysOrderByDepth)
 		{
 			const float previous = output.splats[pairs[i - 1].y].centerClip[3];
 			const float current  = output.splats[pairs[i].y].centerClip[3];
-			RHI_ASSERT(sortAscending != 0 ? previous < current : previous > current);
+			ROJO_ASSERT(sortAscending != 0 ? previous < current : previous > current);
 		}
 #endif
 	}
 	return true;
 }
 
-RHI_TEST(SplatPrecomputeWritesDrawArguments)
+ROJO_TEST(SplatPrecomputeWritesDrawArguments)
 {
 	Scene visible = VisibleScene(300, 4);
 
@@ -846,16 +846,16 @@ RHI_TEST(SplatPrecomputeWritesDrawArguments)
 	Scene empty;
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (const auto &[scene, count] : {std::pair{&visible, 300u}, std::pair{&hidden, 0u}, std::pair{&empty, 0u}})
 	{
 		const Output output = RunOnGpu(test.device, *scene, MakeFrame(), 0).front();
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT_EQ(count, output.count);
+		ROJO_ASSERT_EQ(count, output.count);
 		const std::array<uint32_t, 6> expected{0, 4, count, 0, 0, 0};
 		for (size_t i = 0; i < expected.size(); ++i)
 		{
-			RHI_ASSERT_EQ(expected[i], output.drawArgs[i]);
+			ROJO_ASSERT_EQ(expected[i], output.drawArgs[i]);
 		}
 #endif
 	}
@@ -864,12 +864,12 @@ RHI_TEST(SplatPrecomputeWritesDrawArguments)
 
 // Counts around the workgroup size, drawn by a pass sized for more. The pass is recorded twice a frame over
 // several frames, so that a missing barrier inside it has many chances to show.
-RHI_TEST(SplatPrecomputeKeepsEverySplatAcrossGroupsAndFrames)
+ROJO_TEST(SplatPrecomputeKeepsEverySplatAcrossGroupsAndFrames)
 {
 	const SplatFrame frame = MakeFrame();
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (uint32_t drawn : {1u, 255u, 256u, 257u, 513u})
 	{
 		Scene       scene;
@@ -890,7 +890,7 @@ RHI_TEST(SplatPrecomputeKeepsEverySplatAcrossGroupsAndFrames)
 
 		const std::vector<Expected> expected = Reference(scene, frame, 3, drawn);
 		const std::vector<Output>   outputs  = RunOnGpu(test.device, scene, frame, 3, {.drawn = drawn, .frames = 4, .recordsPerFrame = 2});
-		RHI_ASSERT_EQ(size_t(8), outputs.size());
+		ROJO_ASSERT_EQ(size_t(8), outputs.size());
 #ifndef MSPLAT_ROJO_NULL
 		for (size_t i = 0; i < outputs.size(); ++i)
 		{
@@ -910,12 +910,12 @@ constexpr RasterSplat kCulled{.centerClip = {0.0f, 0.0f, 2.0f, 1.0f}};
 
 // Without compaction record i is that of splat i, the same bytes as compaction writes somewhere. Half the
 // splats are culled, among them whole workgroups' worth.
-RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
+ROJO_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 {
 	const SplatFrame frame = MakeFrame();
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (uint32_t drawn : {0u, 1u, 255u, 257u, 1000u})
 	{
 		Scene       scene;
@@ -939,8 +939,8 @@ RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 #ifndef MSPLAT_ROJO_NULL
 			for (const Output &output : kept)
 			{
-				RHI_ASSERT_EQ(drawn, output.count);
-				RHI_ASSERT_EQ(drawn, output.drawArgs[2]);        // Instances
+				ROJO_ASSERT_EQ(drawn, output.count);
+				ROJO_ASSERT_EQ(drawn, output.drawArgs[2]);        // Instances
 				uint32_t visible = 0;
 				for (uint32_t i = 0; i < drawn; ++i)
 				{
@@ -949,9 +949,9 @@ RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 					if (const std::optional<Expected> expected = Project(scene, frame, i, degree))
 					{
 						++visible;
-						RHI_ASSERT(RecordMatches(i, *expected, record));
+						ROJO_ASSERT(RecordMatches(i, *expected, record));
 						const auto last = compacted.splats.begin() + compacted.count;
-						RHI_ASSERT(std::find_if(compacted.splats.begin(), last, is) != last);
+						ROJO_ASSERT(std::find_if(compacted.splats.begin(), last, is) != last);
 					}
 					else if (!is(kCulled))
 					{
@@ -959,14 +959,14 @@ RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 						return false;
 					}
 				}
-				RHI_ASSERT_EQ(compacted.count, visible);
+				ROJO_ASSERT_EQ(compacted.count, visible);
 				for (size_t i = drawn; i < output.splats.size(); ++i)
 				{
-					RHI_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
+					ROJO_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
 				}
 				for (const glm::uvec2 &pair : output.pairs)
 				{
-					RHI_ASSERT_EQ(kUntouched, pair.x);
+					ROJO_ASSERT_EQ(kUntouched, pair.x);
 				}
 			}
 #endif
@@ -977,10 +977,10 @@ RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 
 // An address reaches less than maxAddrOffset bytes past the start of its buffer. A RasterSplat takes 48 bytes,
 // and the SH data of a splat 96.
-RHI_TEST(SplatPrecomputeLimitsSplatCount)
+ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const Limits  &limits     = test.device.capabilities().limits;
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * 256;
 
@@ -992,21 +992,21 @@ RHI_TEST(SplatPrecomputeLimitsSplatCount)
 	const uint64_t plain  = std::min(dispatched, limits.maxAddrOffset / 48);
 	const uint64_t withSh = std::min(dispatched, limits.maxAddrOffset / 96);
 #endif
-	RHI_ASSERT(plain <= dispatched);
-	RHI_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 0)));
+	ROJO_ASSERT(plain <= dispatched);
+	ROJO_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 0)));
 	for (uint32_t degree = 1; degree <= 3; ++degree)
 	{
-		RHI_ASSERT_EQ(withSh, uint64_t(SplatPrecompute::MaxSplats(test.device, degree)));
+		ROJO_ASSERT_EQ(withSh, uint64_t(SplatPrecompute::MaxSplats(test.device, degree)));
 	}
 
 	const Result<SplatPrecompute> tooLarge = SplatPrecompute::Create(test.device, static_cast<uint32_t>(plain + 1));
-	RHI_ASSERT(!tooLarge.has_value());
-	RHI_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
+	ROJO_ASSERT(!tooLarge.has_value());
+	ROJO_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
 	return true;
 }
 
 // With validation on, destroyDevice warns about every object still alive.
-RHI_TEST(SplatPrecomputeLeavesNothingBehind)
+ROJO_TEST(SplatPrecomputeLeavesNothingBehind)
 {
 	std::vector<std::string> warnings;
 	setMessageCallback(
@@ -1037,7 +1037,7 @@ RHI_TEST(SplatPrecomputeLeavesNothingBehind)
 	{
 		std::cerr << warning << std::endl;
 	}
-	RHI_ASSERT(warnings.empty());
-	RHI_ASSERT(created);
+	ROJO_ASSERT(warnings.empty());
+	ROJO_ASSERT(created);
 	return true;
 }

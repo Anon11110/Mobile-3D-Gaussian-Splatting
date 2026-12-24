@@ -252,7 +252,7 @@ std::vector<uint32_t> Tags(const std::vector<RasterSplat> &drawn)
 
 }        // namespace
 
-RHI_TEST(SplatPipelineOrdersLikeCpuSorter)
+ROJO_TEST(SplatPipelineOrdersLikeCpuSorter)
 {
 	constexpr uint32_t kCount = 20000;
 
@@ -299,7 +299,7 @@ RHI_TEST(SplatPipelineOrdersLikeCpuSorter)
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (!cpu.IsSortComplete())
 	{
-		RHI_ASSERT(std::chrono::steady_clock::now() < deadline);
+		ROJO_ASSERT(std::chrono::steady_clock::now() < deadline);
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	std::vector<uint32_t> expected;
@@ -310,14 +310,14 @@ RHI_TEST(SplatPipelineOrdersLikeCpuSorter)
 			expected.push_back(index);
 		}
 	}
-	RHI_ASSERT(!expected.empty() && expected.size() < kCount);
+	ROJO_ASSERT(!expected.empty() && expected.size() < kCount);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const FrameResult result = RunChain(test.device, splats, std::array{frame}).front();
 #ifndef MSPLAT_ROJO_NULL
 	const std::vector<uint32_t> actual = Tags(result.drawn);
-	RHI_ASSERT_EQ(expected.size(), actual.size());
+	ROJO_ASSERT_EQ(expected.size(), actual.size());
 	for (size_t i = 0; i < expected.size(); ++i)
 	{
 		if (expected[i] != actual[i])
@@ -330,7 +330,7 @@ RHI_TEST(SplatPipelineOrdersLikeCpuSorter)
 	return true;
 }
 
-RHI_TEST(SplatPipelineDrawsNearSplatOnTop)
+ROJO_TEST(SplatPipelineDrawsNearSplatOnTop)
 {
 	const glm::mat4  view  = glm::lookAt(glm::vec3(2.0f, 1.0f, 4.0f), glm::vec3(0.5f, -0.5f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
 	const SplatFrame frame = MakeFrame(view, {float(kSize), float(kSize)});
@@ -344,7 +344,7 @@ RHI_TEST(SplatPipelineDrawsNearSplatOnTop)
 	const std::array<glm::uvec2, 5> pixels{glm::uvec2{17, 41}, {28, 41}, {23, 41}, {51, 12}, {51, 51}};
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const std::vector<Splat> farFirst{ToWorld(frame, farRed), ToWorld(frame, nearGreen), ToWorld(frame, sideBlue)};
 	const std::vector<Splat> nearFirst{ToWorld(frame, nearGreen), ToWorld(frame, farRed), ToWorld(frame, sideBlue)};
 	const Image              first  = RunChain(test.device, farFirst, std::array{frame}).front().image;
@@ -352,15 +352,15 @@ RHI_TEST(SplatPipelineDrawsNearSplatOnTop)
 #ifndef MSPLAT_ROJO_NULL
 	for (glm::uvec2 pixel : pixels)
 	{
-		RHI_ASSERT(PixelMatches(first, farToNear, pixel));
-		RHI_ASSERT(PixelMatches(second, farToNear, pixel));
+		ROJO_ASSERT(PixelMatches(first, farToNear, pixel));
+		ROJO_ASSERT(PixelMatches(second, farToNear, pixel));
 	}
-	RHI_ASSERT(first == second);
+	ROJO_ASSERT(first == second);
 #endif
 	return true;
 }
 
-RHI_TEST(SplatPipelineRunsOverlappingFrames)
+ROJO_TEST(SplatPipelineRunsOverlappingFrames)
 {
 	constexpr uint32_t kCount  = 3000;
 	constexpr uint32_t kFrames = 6;
@@ -405,20 +405,20 @@ RHI_TEST(SplatPipelineRunsOverlappingFrames)
 	}
 
 	TestDevice test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	std::vector<FrameResult> alone;
 	for (const SplatFrame &frame : frames)
 	{
 		alone.push_back(RunChain(test.device, splats, std::array{frame}).front());
 	}
 	const std::vector<FrameResult> overlapped = RunChain(test.device, splats, frames);
-	RHI_ASSERT_EQ(size_t(kFrames), overlapped.size());
+	ROJO_ASSERT_EQ(size_t(kFrames), overlapped.size());
 #ifndef MSPLAT_ROJO_NULL
 	for (uint32_t f = 0; f < kFrames; ++f)
 	{
-		RHI_ASSERT(!alone[f].drawn.empty() && alone[f].drawn.size() < kCount);
+		ROJO_ASSERT(!alone[f].drawn.empty() && alone[f].drawn.size() < kCount);
 		// A frame left over from the camera before must not pass for this one
-		RHI_ASSERT(f == 0 || alone[f].image != alone[f - 1].image);
+		ROJO_ASSERT(f == 0 || alone[f].image != alone[f - 1].image);
 
 		const std::vector<RasterSplat> &expected = alone[f].drawn;
 		const std::vector<RasterSplat> &actual   = overlapped[f].drawn;

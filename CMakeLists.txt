@@ -43,17 +43,20 @@ include(cmake/core.cmake)
 
 # Include engine library configuration
 include(cmake/engine.cmake)
+include(cmake/engine_rhi.cmake)
 
 # Include imgui library configuration
 include(cmake/imgui.cmake)
 
 # Include app library configuration
 include(cmake/app.cmake)
+include(cmake/app_rhi.cmake)
 
 # Add subdirectories
 if(APPLE)
     enable_language(OBJCXX)  # Must precede every add_subdirectory
 endif()
+include(cmake/glfw.cmake)
 add_subdirectory(rhi)
 enable_testing()
 include(cmake/rojorhi.cmake)

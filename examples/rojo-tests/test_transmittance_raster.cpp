@@ -403,14 +403,14 @@ std::vector<Image> RunAlone(Device &device, const msplat::engine::SplatSoA &spla
 }        // namespace
 
 // Chunk i covers the splats that follow chunk i - 1, ceil(count / chunks) of them until none is left.
-RHI_TEST(TransmittanceChunksCoverEverySplatOnce)
+ROJO_TEST(TransmittanceChunksCoverEverySplatOnce)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	Result<TransmittanceRaster> raster = TransmittanceRaster::Create(device, Format::RGBA8Unorm);
-	RHI_ASSERT(raster.has_value());
+	ROJO_ASSERT(raster.has_value());
 	Buffer count = device.createBuffer({.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "count"}).value();
 	Fence  fence = device.createFence(0, "done").value();
 
@@ -452,7 +452,7 @@ RHI_TEST(TransmittanceChunksCoverEverySplatOnce)
 				}
 				passed = passed && covered == splats;
 #endif
-				RHI_ASSERT(passed);
+				ROJO_ASSERT(passed);
 			}
 		}
 	}
@@ -463,25 +463,25 @@ RHI_TEST(TransmittanceChunksCoverEverySplatOnce)
 }
 
 // With no pixel near the threshold, the chunks change nothing: the picture is the hardware path's.
-RHI_TEST(TransmittanceMatchesHardwareWithoutSaturation)
+ROJO_TEST(TransmittanceMatchesHardwareWithoutSaturation)
 {
 	const Color clear{0.2f, 0.4f, 0.6f, 0.8f};
 	const Scene scene = TranslucentScene();
 
 	const std::optional<Image> hardware = Render(clear, scene, std::nullopt);
-	RHI_ASSERT(hardware.has_value());
+	ROJO_ASSERT(hardware.has_value());
 	for (uint32_t chunks : {1u, 2u, 3u, 8u})
 	{
 		const std::optional<Image> culled = Render(clear, scene, {{.chunkCount = chunks, .saturationThreshold = 0.001f}});
-		RHI_ASSERT(culled.has_value());
-		RHI_ASSERT(Matches(*culled, clear, scene, chunks, 0.001f));
+		ROJO_ASSERT(culled.has_value());
+		ROJO_ASSERT(Matches(*culled, clear, scene, chunks, 0.001f));
 #ifndef MSPLAT_ROJO_NULL
 		// The hardware path adds the splats' alphas, which the composite does not
 		for (size_t i = 0; i < culled->size(); ++i)
 		{
 			if (i % 4 != 3)
 			{
-				RHI_ASSERT(std::abs(int((*culled)[i]) - int((*hardware)[i])) <= 3);
+				ROJO_ASSERT(std::abs(int((*culled)[i]) - int((*hardware)[i])) <= 3);
 			}
 		}
 #endif
@@ -490,7 +490,7 @@ RHI_TEST(TransmittanceMatchesHardwareWithoutSaturation)
 }
 
 // Only the splats the count names are drawn, the nearest of them first.
-RHI_TEST(TransmittanceDrawsTheCountedSplats)
+ROJO_TEST(TransmittanceDrawsTheCountedSplats)
 {
 	const Color clear{0.1f, 0.2f, 0.3f, 1.0f};
 	Scene       scene = TranslucentScene();
@@ -498,14 +498,14 @@ RHI_TEST(TransmittanceDrawsTheCountedSplats)
 	{
 		scene.count                      = count;
 		const std::optional<Image> image = Render(clear, scene, {{.chunkCount = 4, .saturationThreshold = 0.001f}});
-		RHI_ASSERT(image.has_value());
-		RHI_ASSERT(Matches(*image, clear, scene, 4, 0.001f));
+		ROJO_ASSERT(image.has_value());
+		ROJO_ASSERT(Matches(*image, clear, scene, 4, 0.001f));
 	}
 	return true;
 }
 
 // A green splat in front saturates the middle of the picture, where the red one behind must not arrive.
-RHI_TEST(TransmittanceSkipsSaturatedPixels)
+ROJO_TEST(TransmittanceSkipsSaturatedPixels)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const Scene scene = Ordered({Disc(0.0f, 0.0f, 0.7f, {1.0f, 0.0f, 0.0f, 0.9f}),
@@ -513,22 +513,22 @@ RHI_TEST(TransmittanceSkipsSaturatedPixels)
 
 	const std::optional<Image> one = Render(clear, scene, {{.chunkCount = 1, .saturationThreshold = 0.5f}});
 	const std::optional<Image> two = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
-	RHI_ASSERT(one.has_value() && two.has_value());
-	RHI_ASSERT(Matches(*one, clear, scene, 1, 0.5f));
-	RHI_ASSERT(Matches(*two, clear, scene, 2, 0.5f));
+	ROJO_ASSERT(one.has_value() && two.has_value());
+	ROJO_ASSERT(Matches(*one, clear, scene, 1, 0.5f));
+	ROJO_ASSERT(Matches(*two, clear, scene, 2, 0.5f));
 #ifndef MSPLAT_ROJO_NULL
 	// Without a stencil pass between them, red shows through the green; with one, it does not
-	RHI_ASSERT(Channel(*one, 32, 32, 0) > 45);
-	RHI_ASSERT_EQ(0, Channel(*two, 32, 32, 0));
+	ROJO_ASSERT(Channel(*one, 32, 32, 0) > 45);
+	ROJO_ASSERT_EQ(0, Channel(*two, 32, 32, 0));
 	// Away from the middle nothing is saturated, and both arrive
-	RHI_ASSERT(Channel(*two, 32 + 16, 32, 0) > 20);
+	ROJO_ASSERT(Channel(*two, 32 + 16, 32, 0) > 20);
 #endif
 	return true;
 }
 
 // Saturation in one corner only. A stencil pass that reads the accumulation texture mirrored in x or in y
 // marks pixels on another side.
-RHI_TEST(TransmittanceMarksThePixelsThatSaturated)
+ROJO_TEST(TransmittanceMarksThePixelsThatSaturated)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	// Red over everything, and nearer, green up and to the right
@@ -536,20 +536,20 @@ RHI_TEST(TransmittanceMarksThePixelsThatSaturated)
 	                             Disc(0.45f, 0.4f, 0.55f, {0.0f, 1.0f, 0.0f, 0.75f})});
 
 	const std::optional<Image> image = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
-	RHI_ASSERT(image.has_value());
-	RHI_ASSERT(Matches(*image, clear, scene, 2, 0.5f));
+	ROJO_ASSERT(image.has_value());
+	ROJO_ASSERT(Matches(*image, clear, scene, 2, 0.5f));
 #ifndef MSPLAT_ROJO_NULL
 	// The middle of the green disc, and where its mirror images are
-	RHI_ASSERT_EQ(0, Channel(*image, 46, 19, 0));
-	RHI_ASSERT(Channel(*image, 17, 19, 0) > 40);
-	RHI_ASSERT(Channel(*image, 46, 44, 0) > 40);
+	ROJO_ASSERT_EQ(0, Channel(*image, 46, 19, 0));
+	ROJO_ASSERT(Channel(*image, 17, 19, 0) > 40);
+	ROJO_ASSERT(Channel(*image, 46, 44, 0) > 40);
 #endif
 	return true;
 }
 
 // A splat whose second axis points the other way winds the other way round. It is drawn like any other, and
 // the stencil keeps it off saturated pixels like any other.
-RHI_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
+ROJO_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	RasterSplat red   = Disc(0.0f, 0.0f, 0.7f, {1.0f, 0.0f, 0.0f, 0.9f});
@@ -558,19 +558,19 @@ RHI_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
 
 	const std::optional<Image> one = Render(clear, scene, {{.chunkCount = 1, .saturationThreshold = 0.5f}});
 	const std::optional<Image> two = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
-	RHI_ASSERT(one.has_value() && two.has_value());
-	RHI_ASSERT(Matches(*one, clear, scene, 1, 0.5f));
-	RHI_ASSERT(Matches(*two, clear, scene, 2, 0.5f));
+	ROJO_ASSERT(one.has_value() && two.has_value());
+	ROJO_ASSERT(Matches(*one, clear, scene, 1, 0.5f));
+	ROJO_ASSERT(Matches(*two, clear, scene, 2, 0.5f));
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(Channel(*one, 32, 32, 0) > 45);
-	RHI_ASSERT_EQ(0, Channel(*two, 32, 32, 0));
-	RHI_ASSERT(Channel(*two, 32 + 16, 32, 0) > 20);
+	ROJO_ASSERT(Channel(*one, 32, 32, 0) > 45);
+	ROJO_ASSERT_EQ(0, Channel(*two, 32, 32, 0));
+	ROJO_ASSERT(Channel(*two, 32 + 16, 32, 0) > 20);
 #endif
 	return true;
 }
 
 // The mark stays for every later chunk, and a pixel can saturate after a later chunk than the first.
-RHI_TEST(TransmittanceKeepsTheStencilThroughLaterChunks)
+ROJO_TEST(TransmittanceKeepsTheStencilThroughLaterChunks)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	// Green saturates after the first of three chunks
@@ -584,21 +584,21 @@ RHI_TEST(TransmittanceKeepsTheStencilThroughLaterChunks)
 
 	const std::optional<Image> first  = Render(clear, early, {{.chunkCount = 3, .saturationThreshold = 0.5f}});
 	const std::optional<Image> second = Render(clear, late, {{.chunkCount = 3, .saturationThreshold = 0.3f}});
-	RHI_ASSERT(first.has_value() && second.has_value());
-	RHI_ASSERT(Matches(*first, clear, early, 3, 0.5f));
-	RHI_ASSERT(Matches(*second, clear, late, 3, 0.3f));
+	ROJO_ASSERT(first.has_value() && second.has_value());
+	ROJO_ASSERT(Matches(*first, clear, early, 3, 0.5f));
+	ROJO_ASSERT(Matches(*second, clear, late, 3, 0.3f));
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(0, Channel(*first, 32, 32, 0));
-	RHI_ASSERT_EQ(0, Channel(*first, 32, 32, 2));
-	RHI_ASSERT(Channel(*second, 32, 32, 0) > 40);
-	RHI_ASSERT_EQ(0, Channel(*second, 32, 32, 2));
+	ROJO_ASSERT_EQ(0, Channel(*first, 32, 32, 0));
+	ROJO_ASSERT_EQ(0, Channel(*first, 32, 32, 2));
+	ROJO_ASSERT(Channel(*second, 32, 32, 0) > 40);
+	ROJO_ASSERT_EQ(0, Channel(*second, 32, 32, 2));
 #endif
 	return true;
 }
 
 // Above 1 every pixel counts as saturated, covered or not, so nothing after the first chunk is drawn. At
 // exactly 1, a pixel that nothing covers is not saturated.
-RHI_TEST(TransmittanceThresholdReachesTheStencilPass)
+ROJO_TEST(TransmittanceThresholdReachesTheStencilPass)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const Scene scene = Ordered({Disc(-0.5f, 0.0f, 0.4f, {1.0f, 0.0f, 0.0f, 0.9f}),
@@ -607,34 +607,34 @@ RHI_TEST(TransmittanceThresholdReachesTheStencilPass)
 	for (float threshold : {0.001f, 1.0f, 1.001f})
 	{
 		const std::optional<Image> image = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = threshold}});
-		RHI_ASSERT(image.has_value());
-		RHI_ASSERT(Matches(*image, clear, scene, 2, threshold));
+		ROJO_ASSERT(image.has_value());
+		ROJO_ASSERT(Matches(*image, clear, scene, 2, threshold));
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT(Channel(*image, 47, 32, 1) > 150);
-		RHI_ASSERT_EQ(threshold > 1.0f, Channel(*image, 16, 32, 0) == 0);
+		ROJO_ASSERT(Channel(*image, 47, 32, 1) > 150);
+		ROJO_ASSERT_EQ(threshold > 1.0f, Channel(*image, 16, 32, 0) == 0);
 #endif
 	}
 	return true;
 }
 
 // Chunk counts outside 1 to 8 are clamped: 0 writes the arguments of one chunk, 100 those of eight.
-RHI_TEST(TransmittanceClampsTheChunkCount)
+ROJO_TEST(TransmittanceClampsTheChunkCount)
 {
 	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const Scene scene = TranslucentScene();
 	for (uint32_t chunks : {0u, 100u})
 	{
 		const std::optional<Image> image = Render(clear, scene, {{.chunkCount = chunks, .saturationThreshold = 0.001f}});
-		RHI_ASSERT(image.has_value());
-		RHI_ASSERT(Matches(*image, clear, scene, 1, 0.001f));
+		ROJO_ASSERT(image.has_value());
+		ROJO_ASSERT(Matches(*image, clear, scene, 1, 0.001f));
 	}
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	Result<TransmittanceRaster> raster = TransmittanceRaster::Create(device, Format::RGBA8Unorm);
-	RHI_ASSERT(raster.has_value());
+	ROJO_ASSERT(raster.has_value());
 	constexpr uint32_t kSplats   = 17;
 	constexpr uint32_t kUnset    = 0xDEADBEEF;
 	constexpr uint64_t kArgsSize = TransmittanceRaster::kMaxChunks * sizeof(DrawIndexedIndirectArgs);
@@ -659,8 +659,8 @@ RHI_TEST(TransmittanceClampsTheChunkCount)
 			const auto args = transfer.Read<DrawIndexedIndirectArgs>(back, TransmittanceRaster::kMaxChunks);
 			if (chunks == 0)
 			{
-				RHI_ASSERT_EQ(kSplats, args[0].instanceCount);
-				RHI_ASSERT_EQ(kUnset, args[1].instanceCount);
+				ROJO_ASSERT_EQ(kSplats, args[0].instanceCount);
+				ROJO_ASSERT_EQ(kUnset, args[1].instanceCount);
 			}
 			else
 			{
@@ -668,7 +668,7 @@ RHI_TEST(TransmittanceClampsTheChunkCount)
 				const std::array<uint32_t, TransmittanceRaster::kMaxChunks> expected{3, 3, 3, 3, 3, 2, 0, 0};
 				for (uint32_t i = 0; i < expected.size(); ++i)
 				{
-					RHI_ASSERT_EQ(expected[i], args[i].instanceCount);
+					ROJO_ASSERT_EQ(expected[i], args[i].instanceCount);
 				}
 			}
 #endif
@@ -681,10 +681,10 @@ RHI_TEST(TransmittanceClampsTheChunkCount)
 }
 
 // The whole chain, through the frame that rojo-renderer records.
-RHI_TEST(TransmittanceRendererMatchesTheHardwarePath)
+ROJO_TEST(TransmittanceRendererMatchesTheHardwarePath)
 {
 	TestDevice test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const msplat::engine::SplatSoA splats = ToSoA(Cloud(6, 0.5f));
 	const Extent2D                 extent{96, 64};
 	const std::array               frames{Frame{{0.0f, 0.0f, 3.0f}, extent, {}},
@@ -697,18 +697,18 @@ RHI_TEST(TransmittanceRendererMatchesTheHardwarePath)
 	{
 		lit += images[0][i] > 20;
 	}
-	RHI_ASSERT(lit > 200);
-	RHI_ASSERT(Difference(images[0], images[1]) <= 3);
-	RHI_ASSERT(Difference(images[0], images[2]) <= 3);
+	ROJO_ASSERT(lit > 200);
+	ROJO_ASSERT(Difference(images[0], images[1]) <= 3);
+	ROJO_ASSERT(Difference(images[0], images[2]) <= 3);
 #endif
 	return true;
 }
 
 // Frames that overlap on the GPU, with the target's size and the technique changing between them.
-RHI_TEST(TransmittanceRendererRunsOverlappingFramesThroughResize)
+ROJO_TEST(TransmittanceRendererRunsOverlappingFramesThroughResize)
 {
 	TestDevice test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const msplat::engine::SplatSoA splats = ToSoA(Cloud(300, 0.8f));
 	const msplat::math::vec3       front(0.0f, 0.0f, 3.0f), side(2.0f, 0.5f, 2.0f);
 	const std::array               frames{Frame{front, {64, 64}, Culling(4, 0.05f)},
@@ -726,7 +726,7 @@ RHI_TEST(TransmittanceRendererRunsOverlappingFramesThroughResize)
 	scene.Destroy(test.device);
 #ifndef MSPLAT_ROJO_NULL
 	// A left-over frame must not pass for the next one
-	RHI_ASSERT(alone[0] != alone[1]);
+	ROJO_ASSERT(alone[0] != alone[1]);
 	for (size_t f = 0; f < frames.size(); ++f)
 	{
 		if (overlapped[f] != alone[f])
@@ -741,10 +741,10 @@ RHI_TEST(TransmittanceRendererRunsOverlappingFramesThroughResize)
 
 // Textures that cannot be made are reported before the frame starts. Nothing is left half made: the next
 // size that can be made draws as before.
-RHI_TEST(TransmittanceReportsAFailedResizeBetweenFrames)
+ROJO_TEST(TransmittanceReportsAFailedResizeBetweenFrames)
 {
 	TestDevice test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device                        &device = test.device;
 	const msplat::engine::SplatSoA splats = ToSoA(Cloud(6, 0.5f));
 	const Frame                    frame{{0.0f, 0.0f, 3.0f}, {96, 64}, Culling(2, 0.05f)};
@@ -754,25 +754,25 @@ RHI_TEST(TransmittanceReportsAFailedResizeBetweenFrames)
 
 	const std::vector<IndexRange> taken   = TakeViews(device);
 	const Result<void>            resized = renderer.Resize(device, {64, 64}, frame.settings);
-	RHI_ASSERT(!resized.has_value());
+	ROJO_ASSERT(!resized.has_value());
 	GiveBackViews(device, taken);
 
 	const Image after = RunFrames(device, renderer, scene, std::span(&frame, 1)).front();
-	RHI_ASSERT(before == after);
+	ROJO_ASSERT(before == after);
 	renderer.Destroy(device);
 	scene.Destroy(device);
 	return true;
 }
 
 // A capture draws with the technique of its options. A threshold above 1 leaves only the nearer half.
-RHI_TEST(TransmittanceCaptureUsesTheOptions)
+ROJO_TEST(TransmittanceCaptureUsesTheOptions)
 {
 	const std::filesystem::path path = std::filesystem::temp_directory_path() / std::format("msplat-rojo-culled-{}.ppm", std::random_device{}());
 	// Left and right of the middle, the right one nearer to the camera
 	const msplat::engine::SplatSoA splats = ToSoA({{{-0.5f, 0.0f, 0.0f}, 0.08f, {1.0f, 1.0f, 1.0f}, 0.99f},
 	                                               {{0.5f, 0.0f, 0.3f}, 0.08f, {1.0f, 1.0f, 1.0f}, 0.99f}});
 	TestDevice                     test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	SplatScene    scene    = SplatScene::Create(test.device, splats).value();
 	SplatRenderer renderer = SplatRenderer::Create(test.device, scene.Count(), kColorFormat).value();
 
@@ -780,7 +780,7 @@ RHI_TEST(TransmittanceCaptureUsesTheOptions)
 	options.size    = {96, 64};
 	options.capture = path;
 	options.splats  = Culling(2, 1.001f);
-	RHI_ASSERT(RunCapture(test.device, renderer, scene, options, {}).has_value());
+	ROJO_ASSERT(RunCapture(test.device, renderer, scene, options, {}).has_value());
 	renderer.Destroy(test.device);
 	scene.Destroy(test.device);
 
@@ -789,7 +789,7 @@ RHI_TEST(TransmittanceCaptureUsesTheOptions)
 	file.close();        // Windows does not remove an open file
 	std::filesystem::remove(path);
 	const std::string header = "P6\n96 64\n255\n";
-	RHI_ASSERT(image.starts_with(header) && image.size() == header.size() + 96 * 64 * 3);
+	ROJO_ASSERT(image.starts_with(header) && image.size() == header.size() + 96 * 64 * 3);
 #ifndef MSPLAT_ROJO_NULL
 	int left = 0, right = 0;
 	for (int y = 0; y < 64; ++y)
@@ -800,8 +800,8 @@ RHI_TEST(TransmittanceCaptureUsesTheOptions)
 			(x < 48 ? left : right) = std::max(x < 48 ? left : right, red);
 		}
 	}
-	RHI_ASSERT(right > 200);
-	RHI_ASSERT_EQ(0, left);
+	ROJO_ASSERT(right > 200);
+	ROJO_ASSERT_EQ(0, left);
 #endif
 	return true;
 }

@@ -6,7 +6,7 @@ add_executable(3dgs-renderer
 )
 
 # Link with RHI, core, engine, app, and imgui libraries
-target_link_libraries(3dgs-renderer PRIVATE RHI core engine app imgui)
+target_link_libraries(3dgs-renderer PRIVATE engine-rhi engine app-rhi app core RHI imgui)
 
 # Set C++ standard
 target_compile_features(3dgs-renderer PRIVATE cxx_std_20)

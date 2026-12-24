@@ -129,7 +129,7 @@ bool MatchesStableSort(std::vector<Pair> pairs, const std::vector<uint32_t> &sor
 		{
 			std::cerr << pairs.size() << " pairs, index " << i << ": ";
 		}
-		RHI_ASSERT_EQ(expected, sorted[i]);
+		ROJO_ASSERT_EQ(expected, sorted[i]);
 	}
 #endif
 	return true;
@@ -139,7 +139,7 @@ bool MatchesStableSort(std::vector<Pair> pairs, const std::vector<uint32_t> &sor
 bool SortsLikeStableSort(const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	bool matches = true;
 	for (const Combination &combination : kCombinations)
 	{
@@ -170,7 +170,7 @@ bool SortsByTheLowHalf(uint32_t count, uint32_t keyMask)
 	const uint32_t capacity = count + 10;        // Past the count, nothing is written
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	bool matches = true;
 	for (const Combination &combination : kCombinations)
 	{
@@ -198,45 +198,45 @@ std::vector<Pair> KeyedPairs(uint32_t size, Key key)
 }        // namespace
 
 // Sizes around one workgroup (256), one scan block (1,024) and the 256-workgroup limit (65,536).
-RHI_TEST(RadixSortHandlesWorkgroupBoundaries)
+ROJO_TEST(RadixSortHandlesWorkgroupBoundaries)
 {
 	for (uint32_t count : {1u, 255u, 256u, 257u, 1023u, 1024u, 1025u, 65535u, 65536u, 65537u})
 	{
-		RHI_ASSERT(SortsLikeStableSort(count, count, 0xFFFFFFFF));
+		ROJO_ASSERT(SortsLikeStableSort(count, count, 0xFFFFFFFF));
 	}
 	return true;
 }
 
-RHI_TEST(RadixSortHandlesManyElements)
+ROJO_TEST(RadixSortHandlesManyElements)
 {
 	return SortsLikeStableSort(1'000'003, 1'000'003, 0xFFFFFFFF);
 }
 
-RHI_TEST(RadixSortKeepsOrderOfEqualKeys)
+ROJO_TEST(RadixSortKeepsOrderOfEqualKeys)
 {
 	return SortsLikeStableSort(100'000, 100'000, 0x07000007);
 }
 
 // 3,000 pairs fit in 12 workgroups; 100,000 give each of the 256 workgroups two blocks.
-RHI_TEST(RadixSortKeepsOrderWhenAllKeysAreEqual)
+ROJO_TEST(RadixSortKeepsOrderWhenAllKeysAreEqual)
 {
 	for (uint32_t count : {3000u, 100'000u})
 	{
-		RHI_ASSERT(SortsLikeStableSort(KeyedPairs(count, [](uint32_t) { return 0xA5A5A5A5u; }), count, count));
+		ROJO_ASSERT(SortsLikeStableSort(KeyedPairs(count, [](uint32_t) { return 0xA5A5A5A5u; }), count, count));
 	}
 	return true;
 }
 
-RHI_TEST(RadixSortOrdersKeysThatDifferInOneByte)
+ROJO_TEST(RadixSortOrdersKeysThatDifferInOneByte)
 {
 	for (uint32_t mask : {0xFF000000u, 0x000000FFu})
 	{
-		RHI_ASSERT(SortsLikeStableSort(100'000, 100'000, mask));
+		ROJO_ASSERT(SortsLikeStableSort(100'000, 100'000, mask));
 	}
 	return true;
 }
 
-RHI_TEST(RadixSortOrdersReversedInput)
+ROJO_TEST(RadixSortOrdersReversedInput)
 {
 	constexpr uint32_t kCount = 100'000;
 	// Distinct descending keys that reach the top byte.
@@ -246,43 +246,43 @@ RHI_TEST(RadixSortOrdersReversedInput)
 
 // The keys differ above 16 bits, which two passes ignore. With the narrow mask many low halves are equal, so
 // their order shows that the sort is stable.
-RHI_TEST(RadixSortOfTwoPassesIgnoresTheHighHalfOfKeys)
+ROJO_TEST(RadixSortOfTwoPassesIgnoresTheHighHalfOfKeys)
 {
 	for (uint32_t count : {0u, 1u, 3000u, 100'000u})
 	{
-		RHI_ASSERT(SortsByTheLowHalf(count, 0xFFFFFFFF));
-		RHI_ASSERT(SortsByTheLowHalf(count, 0xFFFF0307));
+		ROJO_ASSERT(SortsByTheLowHalf(count, 0xFFFFFFFF));
+		ROJO_ASSERT(SortsByTheLowHalf(count, 0xFFFF0307));
 	}
 	return true;
 }
 
-RHI_TEST(RadixSortStopsAtCount)
+ROJO_TEST(RadixSortStopsAtCount)
 {
 	return SortsLikeStableSort(1000, 5000, 0xFFFFFFFF);
 }
 
-RHI_TEST(RadixSortOfNothingWritesNothing)
+ROJO_TEST(RadixSortOfNothingWritesNothing)
 {
 	return SortsLikeStableSort(0, 1000, 0xFFFFFFFF);
 }
 
-RHI_TEST(RadixSortClampsCountToCapacity)
+ROJO_TEST(RadixSortClampsCountToCapacity)
 {
 	for (uint32_t count : {1001u, 0xFFFFFFFFu})
 	{
-		RHI_ASSERT(SortsLikeStableSort(count, 1000, 0xFFFFFFFF));
+		ROJO_ASSERT(SortsLikeStableSort(count, 1000, 0xFFFFFFFF));
 	}
 	return true;
 }
 
 // One sorter records a sort in every frame while an earlier one may still be running.
-RHI_TEST(RadixSortRunsAgainWhileAnEarlierSortIsInFlight)
+ROJO_TEST(RadixSortRunsAgainWhileAnEarlierSortIsInFlight)
 {
 	constexpr uint32_t   kCapacity = 100'000;
 	constexpr std::array counts{100'000u, 257u, 65'537u, 0u, 1u, 70'000u};
 
 	TestDevice test(2);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device  = test.device;
 	bool    matches = true;
 
@@ -323,14 +323,14 @@ RHI_TEST(RadixSortRunsAgainWhileAnEarlierSortIsInFlight)
 }
 
 // The second sort has fewer pairs than the first, so every buffer still holds the first one's data.
-RHI_TEST(RadixSortRunsTwiceInOneList)
+ROJO_TEST(RadixSortRunsTwiceInOneList)
 {
 	constexpr uint32_t      kCapacity = 70'000;
 	const std::vector<Pair> first     = RandomPairs(kCapacity, 1, 0xFFFFFFFF);
 	const std::vector<Pair> second    = RandomPairs(3000, 2, 0x00FF00FF);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device  = test.device;
 	bool    matches = true;
 
@@ -363,14 +363,14 @@ RHI_TEST(RadixSortRunsTwiceInOneList)
 
 // radix_sorter.h asks a caller to order only the buffers it can name. The sorter's own, which the first sort
 // wrote too, are its to order.
-RHI_TEST(RadixSortRunsTwiceWithOnlyBufferBarriers)
+ROJO_TEST(RadixSortRunsTwiceWithOnlyBufferBarriers)
 {
 	constexpr uint32_t      kCapacity = 70'000;
 	const std::vector<Pair> first     = RandomPairs(kCapacity, 1, 0xFFFFFFFF);
 	const std::vector<Pair> second    = RandomPairs(3000, 2, 0x00FF00FF);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device  = test.device;
 	bool    matches = true;
 
@@ -402,7 +402,7 @@ RHI_TEST(RadixSortRunsTwiceWithOnlyBufferBarriers)
 
 // All combinations sort alike, so what was selected shows only in the pipelines: how many there are, and their
 // labels, which are their entry points. With validation, destroyDevice names each one that is still live.
-RHI_TEST(RadixSortUsesTheRequestedMethodAndVariant)
+ROJO_TEST(RadixSortUsesTheRequestedMethodAndVariant)
 {
 	constexpr std::array<std::string_view, 11> kEntries{"writeSortArgs", "histogram", "histogramWaves", "scanBlocks", "scanBlocksWaves", "scanBlockSums",
 	                                                    "scanBlockSumsWaves", "addBlockOffsets", "scatterPairs", "scatterValues", "scatterPairsIntegrated"};
@@ -417,11 +417,11 @@ RHI_TEST(RadixSortUsesTheRequestedMethodAndVariant)
 	for (size_t i = 0; i < kCombinations.size(); ++i)
 	{
 		TestDevice test;
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		const uint64_t before = test.device.counters().pipelinesCreated;
 		// Left for destroyDevice
 		CreateSorter(test.device, kCombinations[i], 1000);
-		RHI_ASSERT_EQ(uint64_t(selected[i].size()), test.device.counters().pipelinesCreated - before);
+		ROJO_ASSERT_EQ(uint64_t(selected[i].size()), test.device.counters().pipelinesCreated - before);
 
 		std::string messages;
 		setMessageCallback([](MessageSeverity, std::string_view message, void *user) { static_cast<std::string *>(user)->append(message); }, &messages);
@@ -447,16 +447,16 @@ RHI_TEST(RadixSortUsesTheRequestedMethodAndVariant)
 }
 
 // The buffers of a sorter without room for anything are still valid, and its sort writes no value.
-RHI_TEST(RadixSortWithACapacityOfZeroSortsNothing)
+ROJO_TEST(RadixSortWithACapacityOfZeroSortsNothing)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	for (const Combination &combination : kCombinations)
 	{
 		Result<RadixSorter> sorter = RadixSorter::Create(device, 0, combination.method, combination.variant);
-		RHI_ASSERT(sorter.has_value());
+		ROJO_ASSERT(sorter.has_value());
 		Fence fence = device.createFence(0, "sorted").value();
 
 		{
@@ -467,7 +467,7 @@ RHI_TEST(RadixSortWithACapacityOfZeroSortsNothing)
 			const Buffer readback = RecordSort(device, list, transfer, *sorter, {}, 0, 1);
 			SubmitAndWait(device, list, fence);
 #ifndef MSPLAT_ROJO_NULL
-			RHI_ASSERT_EQ(kUntouched, transfer.Read<uint32_t>(readback, 1)[0]);
+			ROJO_ASSERT_EQ(kUntouched, transfer.Read<uint32_t>(readback, 1)[0]);
 #endif
 		}
 		device.destroy(fence);
@@ -477,13 +477,13 @@ RHI_TEST(RadixSortWithACapacityOfZeroSortsNothing)
 }
 
 // Record also works on a compute list, which takes no barrier with a graphics stage.
-RHI_TEST(RadixSortRunsOnTheComputeQueue)
+ROJO_TEST(RadixSortRunsOnTheComputeQueue)
 {
 	constexpr uint32_t      kCount = 3000;
 	const std::vector<Pair> pairs  = RandomPairs(kCount, 7, 0xFFFFFFFF);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device  = test.device;
 	bool    matches = true;
 
@@ -520,21 +520,21 @@ RHI_TEST(RadixSortRunsOnTheComputeQueue)
 #ifdef MSPLAT_ROJO_NULL
 // Only the null backend's limit is small enough to reach: it is D3D12's 536,870,911 bytes per Addr,
 // which holds 67,108,863 pairs of 8 bytes.
-RHI_TEST(RadixSortRefusesPairsPastTheReachOfAnAddr)
+ROJO_TEST(RadixSortRefusesPairsPastTheReachOfAnAddr)
 {
 	constexpr uint32_t kLargest = 67'108'863;
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	for (const Combination &combination : kCombinations)
 	{
 		Result<RadixSorter> largest = RadixSorter::Create(test.device, kLargest, combination.method, combination.variant);
-		RHI_ASSERT(largest.has_value());
+		ROJO_ASSERT(largest.has_value());
 		largest->Destroy(test.device);
 
 		Result<RadixSorter> tooLarge = RadixSorter::Create(test.device, kLargest + 1, combination.method, combination.variant);
-		RHI_ASSERT(!tooLarge.has_value());
-		RHI_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
+		ROJO_ASSERT(!tooLarge.has_value());
+		ROJO_ASSERT(tooLarge.error().category == ErrorCategory::Unsupported);
 	}
 	return true;
 }

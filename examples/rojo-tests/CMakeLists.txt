@@ -1,7 +1,7 @@
 # Headless GPU tests for the RojoRHI integration
 
 add_executable(rojo-tests
-    ${CMAKE_SOURCE_DIR}/rhi/tests/main.cpp
+    main.cpp
     test_async_compute.cpp
     test_compute_raster.cpp
     test_cpu_sort.cpp
@@ -28,12 +28,10 @@ add_executable(rojo-tests
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/timings.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ui.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/view.cpp
-    ${CMAKE_SOURCE_DIR}/src/app/camera.cpp
 )
 
-target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/rhi/tests)
 target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/examples/rojo-renderer)
-target_link_libraries(rojo-tests PRIVATE msplat-rojo msplat-rojo-imgui-adapter core)
+target_link_libraries(rojo-tests PRIVATE msplat-rojo msplat-rojo-imgui-adapter app)
 msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares.slang)
 
 if(ROJORHI_BACKEND STREQUAL "null")

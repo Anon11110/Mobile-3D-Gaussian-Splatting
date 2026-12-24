@@ -26,8 +26,6 @@ add_executable(rojo-renderer
     view.cpp
     window.h
     window.cpp
-    # The camera; linking app would bring in Vulkan
-    ${CMAKE_SOURCE_DIR}/src/app/camera.cpp
 )
 
 if(APPLE)
@@ -39,8 +37,8 @@ else()
     message(FATAL_ERROR "rojo-renderer: RojoRHI v1.3.3 presents on macOS and Windows only")
 endif()
 
-target_include_directories(rojo-renderer PRIVATE ${CMAKE_SOURCE_DIR}/rhi/tests)  # debug_failures.h
-target_link_libraries(rojo-renderer PRIVATE msplat-rojo msplat-rojo-imgui-adapter msplat-imgui-rojo core RojoRHI::RojoRHI glfw)
+target_include_directories(rojo-renderer PRIVATE ${CMAKE_SOURCE_DIR}/examples/rojo-tests)  # debug_failures.h
+target_link_libraries(rojo-renderer PRIVATE msplat-rojo msplat-rojo-imgui-adapter msplat-imgui-rojo app RojoRHI::RojoRHI glfw)
 target_compile_definitions(rojo-renderer PRIVATE "MSPLAT_ROJO_BACKEND=\"${ROJORHI_BACKEND}\"")
 rojorhi_d3d12_copy_runtime(rojo-renderer)
 set_target_properties(rojo-renderer PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

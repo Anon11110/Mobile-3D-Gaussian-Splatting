@@ -309,7 +309,7 @@ std::optional<Image> Draw(const SplatSoA &splats, const SplatFrame &frame)
 
 }        // namespace
 
-RHI_TEST(SplatScenePacksSplatsWithoutSh)
+ROJO_TEST(SplatScenePacksSplatsWithoutSh)
 {
 	SplatSoA splats = MakeSplats(3);
 	SetPosition(splats, 0, {1.5f, -2.0f, 3.0f});
@@ -330,28 +330,28 @@ RHI_TEST(SplatScenePacksSplatsWithoutSh)
 
 	const PackedSplats packed = msplat::rojo::PackSplats(splats, glm::translate(math::mat4(1.0f), math::vec3(1.0f, 2.0f, 3.0f)));
 
-	RHI_ASSERT(AllNear(packed.positions, {1.5, -2, 3, 0, 4, 5, -6, 0, 0, 0, 0, 0}, 0.0, "positions"));
+	ROJO_ASSERT(AllNear(packed.positions, {1.5, -2, 3, 0, 4, 5, -6, 0, 0, 0, 0, 0}, 0.0, "positions"));
 	// (M11, M12, M13, 0), (M22, M23, M33, 0). Turning the axes of variances p and q by 45 degrees gives
 	// both (p + q) / 2, and (p - q) / 2 between them, negated when the second axis turns towards the first.
-	RHI_ASSERT(AllNear(packed.covariances,
-	                   {6.5, -2.5, 0, 0, 6.5, 0, 0.25, 0,
-	                    0.25, 0, 0, 0, 6.5, -2.5, 6.5, 0,
-	                    6.5, 0, 2.5, 0, 0.25, 0, 6.5, 0},
-	                   1e-5, "covariances"));
+	ROJO_ASSERT(AllNear(packed.covariances,
+	                    {6.5, -2.5, 0, 0, 6.5, 0, 0.25, 0,
+	                     0.25, 0, 0, 0, 6.5, -2.5, 6.5, 0,
+	                     6.5, 0, 2.5, 0, 0.25, 0, 6.5, 0},
+	                    1e-5, "covariances"));
 	// Half floats, red and blue in the low bits. 0.5 is 3800 and 1 is 3c00. Splat 1's red, 0.5 + 0.2820948,
 	// is 1601.7 / 2048: the old renderer rounds towards zero, to 3a41.
-	RHI_ASSERT(SameWords(packed.colors,
-	                     {0x3c003800, 0x38000000,
-	                      0x38003a41, 0x3c003800,
-	                      0x3c003c00, 0x00003c00},
-	                     "colors"));
-	RHI_ASSERT(packed.shRest.empty());
-	RHI_ASSERT(SameWords(packed.meshIndices, {0, 0, 0}, "meshIndices"));
-	RHI_ASSERT(AllNear(packed.modelMatrices, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1}, 0.0, "modelMatrices"));
+	ROJO_ASSERT(SameWords(packed.colors,
+	                      {0x3c003800, 0x38000000,
+	                       0x38003a41, 0x3c003800,
+	                       0x3c003c00, 0x00003c00},
+	                      "colors"));
+	ROJO_ASSERT(packed.shRest.empty());
+	ROJO_ASSERT(SameWords(packed.meshIndices, {0, 0, 0}, "meshIndices"));
+	ROJO_ASSERT(AllNear(packed.modelMatrices, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1}, 0.0, "modelMatrices"));
 	return true;
 }
 
-RHI_TEST(SplatScenePacksShByCoefficient)
+ROJO_TEST(SplatScenePacksShByCoefficient)
 {
 	// Standard files of degrees 1 to 3. The file holds all red coefficients, then green, then blue.
 	for (const auto &[perChannel, degree] : {std::pair{3u, 1u}, std::pair{8u, 2u}, std::pair{15u, 3u}})
@@ -394,7 +394,7 @@ RHI_TEST(SplatScenePacksShByCoefficient)
 	return true;
 }
 
-RHI_TEST(SplatScenePacksHalfsAsTheOldRendererDoes)
+ROJO_TEST(SplatScenePacksHalfsAsTheOldRendererDoes)
 {
 	SplatSoA splats  = MakeSplats(1, 45);
 	splats.fRest[0]  = 1.0f + 0.75f / 1024.0f;        // Between two halves: rounds towards zero
@@ -402,13 +402,13 @@ RHI_TEST(SplatScenePacksHalfsAsTheOldRendererDoes)
 	splats.fRest[30] = -std::ldexp(1.0f, -15);        // Below the normal range: scene.cpp gives a signed zero
 
 	const PackedSplats packed = msplat::rojo::PackSplats(splats, math::mat4(1.0f));
-	RHI_ASSERT(packed.shRest.size() == 24);
-	RHI_ASSERT_EQ(uint32_t(0x7bff3c00), packed.shRest[0]);
-	RHI_ASSERT_EQ(uint32_t(0x00008000), packed.shRest[1]);
+	ROJO_ASSERT(packed.shRest.size() == 24);
+	ROJO_ASSERT_EQ(uint32_t(0x7bff3c00), packed.shRest[0]);
+	ROJO_ASSERT_EQ(uint32_t(0x00008000), packed.shRest[1]);
 	return true;
 }
 
-RHI_TEST(SplatSceneConvertsAxes)
+ROJO_TEST(SplatSceneConvertsAxes)
 {
 	SplatSoA splats = MakeSplats(2);
 	for (uint32_t i = 0; i < 2; ++i)
@@ -425,12 +425,12 @@ RHI_TEST(SplatSceneConvertsAxes)
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		const std::array values{splats.posX[i], splats.posY[i], splats.posZ[i], splats.rotX[i], splats.rotY[i], splats.rotZ[i], splats.rotW[i]};
-		RHI_ASSERT(AllNear(values, {1, 2, -3, 4, -5, -6, 7}, 0.0, "converted"));
+		ROJO_ASSERT(AllNear(values, {1, 2, -3, 4, -5, -6, 7}, 0.0, "converted"));
 	}
 	return true;
 }
 
-RHI_TEST(SplatSceneLoadsPlyFile)
+ROJO_TEST(SplatSceneLoadsPlyFile)
 {
 	const TempDirectory directory;
 	WritePly(directory.path / "two.ply", 2);
@@ -442,19 +442,19 @@ RHI_TEST(SplatSceneLoadsPlyFile)
 		return false;
 	}
 	const SplatSoA &splats = **loaded;
-	RHI_ASSERT_EQ(uint32_t(2), splats.numSplats);
-	RHI_ASSERT_EQ(uint32_t(3), splats.shDegree);
+	ROJO_ASSERT_EQ(uint32_t(2), splats.numSplats);
+	ROJO_ASSERT_EQ(uint32_t(3), splats.shDegree);
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		const float      n = float(i + 1);
 		const std::array values{splats.posX[i], splats.posY[i], splats.posZ[i], splats.rotX[i], splats.rotY[i], splats.rotZ[i], splats.rotW[i],
 		                        splats.scaleX[i], splats.opacity[i], splats.fDc2[i], splats.fRest[45 * i], splats.fRest[45 * i + 44]};
-		RHI_ASSERT(AllNear(values, {n, 2 * n, -3 * n, 0.5 * n, -0.25 * n, -0.125 * n, 0.0625 * n, -n, 0.75 * n, 0.125 * n, n, 45 * n}, 0.0, "loaded"));
+		ROJO_ASSERT(AllNear(values, {n, 2 * n, -3 * n, 0.5 * n, -0.25 * n, -0.125 * n, 0.0625 * n, -n, 0.75 * n, 0.125 * n, n, 45 * n}, 0.0, "loaded"));
 	}
 	return true;
 }
 
-RHI_TEST(SplatSceneReportsFilesItCannotLoad)
+ROJO_TEST(SplatSceneReportsFilesItCannotLoad)
 {
 	const TempDirectory directory;
 	std::ofstream(directory.path / "empty.ply").close();
@@ -463,23 +463,23 @@ RHI_TEST(SplatSceneReportsFilesItCannotLoad)
 	WritePly(directory.path / "none.ply", 0);
 	std::filesystem::create_directory(directory.path / "folder.ply");
 
-	RHI_ASSERT(LoadFails(directory.path / "missing.ply", "Failed to open PLY file"));
-	RHI_ASSERT(LoadFails(directory.path / "empty.ply", "Failed to open PLY file"));
-	RHI_ASSERT(LoadFails(directory.path / "folder.ply", "Failed to open PLY file"));
-	RHI_ASSERT(LoadFails(directory.path / "text.ply", "Failed to open PLY file"));
-	RHI_ASSERT(LoadFails(directory.path / "scene.obj", "Unsupported file format"));
-	RHI_ASSERT(LoadFails(directory.path / "none.ply", "no vertices"));
+	ROJO_ASSERT(LoadFails(directory.path / "missing.ply", "Failed to open PLY file"));
+	ROJO_ASSERT(LoadFails(directory.path / "empty.ply", "Failed to open PLY file"));
+	ROJO_ASSERT(LoadFails(directory.path / "folder.ply", "Failed to open PLY file"));
+	ROJO_ASSERT(LoadFails(directory.path / "text.ply", "Failed to open PLY file"));
+	ROJO_ASSERT(LoadFails(directory.path / "scene.obj", "Unsupported file format"));
+	ROJO_ASSERT(LoadFails(directory.path / "none.ply", "no vertices"));
 	return true;
 }
 
-RHI_TEST(SplatSceneRejectsWhatItCannotHold)
+ROJO_TEST(SplatSceneRejectsWhatItCannotHold)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 
 	const Result<SplatScene> empty = SplatScene::Create(test.device, SplatSoA{});
-	RHI_ASSERT(!empty);
-	RHI_ASSERT(empty.error().message.find("no splats") != std::string::npos);
+	ROJO_ASSERT(!empty);
+	ROJO_ASSERT(empty.error().message.find("no splats") != std::string::npos);
 
 	// Only the counts are set: the scene must be refused before its arrays are read
 	const uint32_t limit = SplatPrecompute::MaxSplats(test.device, 3);
@@ -489,13 +489,13 @@ RHI_TEST(SplatSceneRejectsWhatItCannotHold)
 	large.shCoeffsPerSplat = 45;
 
 	const Result<SplatScene> refused = SplatScene::Create(test.device, large);
-	RHI_ASSERT(!refused);
-	RHI_ASSERT(refused.error().category == ErrorCategory::Unsupported);
-	RHI_ASSERT(refused.error().message.find(std::to_string(limit)) != std::string::npos);
+	ROJO_ASSERT(!refused);
+	ROJO_ASSERT(refused.error().category == ErrorCategory::Unsupported);
+	ROJO_ASSERT(refused.error().message.find(std::to_string(limit)) != std::string::npos);
 	return true;
 }
 
-RHI_TEST(SplatSceneLeavesNothingBehind)
+ROJO_TEST(SplatSceneLeavesNothingBehind)
 {
 	bool       created  = false;
 	const auto messages = MessagesFrom([&](Device &device) {
@@ -507,12 +507,12 @@ RHI_TEST(SplatSceneLeavesNothingBehind)
 			scene->Destroy(device);
 		}
 	});
-	RHI_ASSERT(messages.empty());
-	RHI_ASSERT(created);
+	ROJO_ASSERT(messages.empty());
+	ROJO_ASSERT(created);
 	return true;
 }
 
-RHI_TEST(SplatRendererLeavesNothingBehind)
+ROJO_TEST(SplatRendererLeavesNothingBehind)
 {
 	bool       created  = false;
 	const auto messages = MessagesFrom([&](Device &device) {
@@ -523,15 +523,15 @@ RHI_TEST(SplatRendererLeavesNothingBehind)
 			renderer->Destroy(device);
 		}
 	});
-	RHI_ASSERT(messages.empty());
-	RHI_ASSERT(created);
+	ROJO_ASSERT(messages.empty());
+	ROJO_ASSERT(created);
 	return true;
 }
 
 // Two splats of SH degree 3 in a mesh with a model matrix, through the scene's buffers, precompute and
 // sort. Positions, covariances, colours, SH and the model matrix show in the records. The mesh indices do
 // not: they are all 0, which a null address also reads as on Metal. So the addresses are checked too.
-RHI_TEST(SplatSceneUploadsEveryInput)
+ROJO_TEST(SplatSceneUploadsEveryInput)
 {
 	SplatSoA splats = MakeSplats(2, 45);
 	SetPosition(splats, 0, {0.25f, 0.5f, 0.0f});         // World (1.5, 0.5, 0): 6 in front of the camera
@@ -553,14 +553,14 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 	const SplatFrame frame  = msplat::rojo::MakeSplatFrame(CameraView(), CameraProjection(), kEye, {640, 640});
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	Result<SplatScene>    scene    = SplatScene::Create(device, splats, model);
 	Result<SplatRenderer> renderer = SplatRenderer::Create(device, 2, Format::RGBA8Unorm);
-	RHI_ASSERT(scene.has_value() && renderer.has_value());
-	RHI_ASSERT_EQ(uint32_t(2), scene->Count());
-	RHI_ASSERT_EQ(uint32_t(3), scene->ShDegree());
+	ROJO_ASSERT(scene.has_value() && renderer.has_value());
+	ROJO_ASSERT_EQ(uint32_t(2), scene->Count());
+	ROJO_ASSERT_EQ(uint32_t(3), scene->ShDegree());
 	uint32_t                 count = 0;
 	std::vector<uint32_t>    order;
 	std::vector<RasterSplat> records;
@@ -573,7 +573,7 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		const msplat::rojo::SplatInputs inputs = scene->Inputs(list);
 		for (Addr address : {inputs.positions, inputs.covariances, inputs.colors, inputs.shRest, inputs.meshIndices, inputs.modelMatrices})
 		{
-			RHI_ASSERT(address.lo != 0 || address.hi != 0);
+			ROJO_ASSERT(address.lo != 0 || address.hi != 0);
 		}
 		renderer->Prepare(device, list, inputs, frame);
 		list.barrier(std::array{kComputeToCopy});
@@ -591,8 +591,8 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 	scene->Destroy(device);
 
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(uint32_t(2), count);
-	RHI_ASSERT(order[0] < 2 && order[1] < 2 && order[0] != order[1]);
+	ROJO_ASSERT_EQ(uint32_t(2), count);
+	ROJO_ASSERT(order[0] < 2 && order[1] < 2 && order[0] != order[1]);
 
 	// 1 / tan(22.5 degrees), and the spherical harmonics' constants as textbooks give them
 	const double cot = 1.0 + std::numbers::sqrt2;
@@ -616,9 +616,9 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		const RasterSplat &record = records[order[i]];
 		const std::string  name   = i == 0 ? "splat b" : "splat a";
 
-		RHI_ASSERT(Near(record.centerClip[0], cot * splat.x, 1e-4, name + " clip x"));
-		RHI_ASSERT(Near(record.centerClip[1], -cot * splat.y, 1e-4, name + " clip y"));
-		RHI_ASSERT(Near(record.centerClip[3], splat.depth, 1e-4, name + " clip w"));
+		ROJO_ASSERT(Near(record.centerClip[0], cot * splat.x, 1e-4, name + " clip x"));
+		ROJO_ASSERT(Near(record.centerClip[1], -cot * splat.y, 1e-4, name + " clip y"));
+		ROJO_ASSERT(Near(record.centerClip[3], splat.depth, 1e-4, name + " clip w"));
 
 		// Screen covariance in pixels. Off the axis, the depth extent shows through x / depth and y / depth,
 		// and the y flip makes the covariance of the two negative.
@@ -640,7 +640,7 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		const std::array            actualBasis{record.ndcBasis1[0], record.ndcBasis1[1], record.ndcBasis2[0], record.ndcBasis2[1]};
 		for (int axis = 0; axis < 4; ++axis)
 		{
-			RHI_ASSERT(Near(actualBasis[axis], basis[axis], 1e-4, std::format("{} basis {}", name, axis)));
+			ROJO_ASSERT(Near(actualBasis[axis], basis[axis], 1e-4, std::format("{} basis {}", name, axis)));
 		}
 
 		// Unit direction from the splat to the camera, which is `depth` away along z
@@ -668,15 +668,15 @@ RHI_TEST(SplatSceneUploadsEveryInput)
 		// The colour is stored in half floats, good to about 1e-3
 		for (int channel = 0; channel < 3; ++channel)
 		{
-			RHI_ASSERT(Near(record.color[channel], color[channel], 1e-3, std::format("{} colour {}", name, channel)));
+			ROJO_ASSERT(Near(record.color[channel], color[channel], 1e-3, std::format("{} colour {}", name, channel)));
 		}
-		RHI_ASSERT(Near(record.color[3], alpha, 1e-3, name + " alpha"));
+		ROJO_ASSERT(Near(record.color[3], alpha, 1e-3, name + " alpha"));
 	}
 #endif
 	return true;
 }
 
-RHI_TEST(SplatFrameHoldsTheRenderersSettings)
+ROJO_TEST(SplatFrameHoldsTheRenderersSettings)
 {
 	const math::vec3 eye(1.0f, 2.0f, 8.0f);
 	const math::mat4 view       = glm::lookAt(eye, math::vec3(0.0f), math::vec3(0.0f, 1.0f, 0.0f));
@@ -685,25 +685,25 @@ RHI_TEST(SplatFrameHoldsTheRenderersSettings)
 
 	const SplatFrame frame = msplat::rojo::MakeSplatFrame(view, projection, eye, {1280, 720});
 
-	RHI_ASSERT(std::memcmp(frame.view, &view[0][0], sizeof(frame.view)) == 0);
-	RHI_ASSERT(std::memcmp(frame.projection, &projection[0][0], sizeof(frame.projection)) == 0);
-	RHI_ASSERT(AllNear(frame.cameraPos, {1, 2, 8, 1}, 0.0, "cameraPos"));
-	RHI_ASSERT(AllNear(frame.viewport, {1280, 720}, 0.0, "viewport"));
+	ROJO_ASSERT(std::memcmp(frame.view, &view[0][0], sizeof(frame.view)) == 0);
+	ROJO_ASSERT(std::memcmp(frame.projection, &projection[0][0], sizeof(frame.projection)) == 0);
+	ROJO_ASSERT(AllNear(frame.cameraPos, {1, 2, 8, 1}, 0.0, "cameraPos"));
+	ROJO_ASSERT(AllNear(frame.viewport, {1280, 720}, 0.0, "viewport"));
 	// Square pixels: both focal lengths are 360 / tan(30 degrees), and y keeps the projection's sign
-	RHI_ASSERT(AllNear(frame.focal, {360.0 * std::numbers::sqrt3, -360.0 * std::numbers::sqrt3}, 1e-3, "focal"));
-	RHI_ASSERT(AllNear(frame.basisViewport, {1.0 / 1280, 1.0 / 720}, 1e-9, "basisViewport"));
-	RHI_ASSERT(AllNear(frame.screenRotation, {1, 0, 0, 1}, 0.0, "screenRotation"));
-	RHI_ASSERT(frame.splatScale == 1.0f);
-	RHI_ASSERT(frame.alphaCullThreshold == 1.0f / 255.0f);
-	RHI_ASSERT(frame.maxSplatRadius == 2048.0f);
-	RHI_ASSERT(frame.inverseFocalAdj == 1.0f);
-	RHI_ASSERT_EQ(uint32_t(1), frame.enableSplatFilter);
-	RHI_ASSERT_EQ(uint32_t(0), frame.sortAscending);
+	ROJO_ASSERT(AllNear(frame.focal, {360.0 * std::numbers::sqrt3, -360.0 * std::numbers::sqrt3}, 1e-3, "focal"));
+	ROJO_ASSERT(AllNear(frame.basisViewport, {1.0 / 1280, 1.0 / 720}, 1e-9, "basisViewport"));
+	ROJO_ASSERT(AllNear(frame.screenRotation, {1, 0, 0, 1}, 0.0, "screenRotation"));
+	ROJO_ASSERT(frame.splatScale == 1.0f);
+	ROJO_ASSERT(frame.alphaCullThreshold == 1.0f / 255.0f);
+	ROJO_ASSERT(frame.maxSplatRadius == 2048.0f);
+	ROJO_ASSERT(frame.inverseFocalAdj == 1.0f);
+	ROJO_ASSERT_EQ(uint32_t(1), frame.enableSplatFilter);
+	ROJO_ASSERT_EQ(uint32_t(0), frame.sortAscending);
 	return true;
 }
 
 // The camera's projection has a negative [1][1], and clip space is +y up, so world +y is down in the image.
-RHI_TEST(SplatRendererPutsWorldUpAtTheBottomWithTheCameraProjection)
+ROJO_TEST(SplatRendererPutsWorldUpAtTheBottomWithTheCameraProjection)
 {
 	SplatSoA splats = MakeSplats(1);
 	SetPosition(splats, 0, {0.0f, 1.5f, 0.0f});
@@ -712,17 +712,17 @@ RHI_TEST(SplatRendererPutsWorldUpAtTheBottomWithTheCameraProjection)
 	splats.opacity[0] = kOpaque;
 
 	const std::optional<Image> image = Draw(splats, msplat::rojo::MakeSplatFrame(CameraView(), CameraProjection(), kEye, {kSize, kSize}));
-	RHI_ASSERT(image.has_value());
+	ROJO_ASSERT(image.has_value());
 #ifndef MSPLAT_ROJO_NULL
 	// NDC y = -(1 + sqrt 2) * 1.5 / 6 = -0.604, which is row (1 + 0.604) / 2 * 64 = 51.3; x = 0 is column 32.
 	// The splat's sigma is 1.3 pixels.
-	RHI_ASSERT(Red(*image, 32, 51) > 150);
-	RHI_ASSERT_EQ(0, Red(*image, 32, 12));        // The mirrored row
+	ROJO_ASSERT(Red(*image, 32, 51) > 150);
+	ROJO_ASSERT_EQ(0, Red(*image, 32, 12));        // The mirrored row
 #endif
 	return true;
 }
 
-RHI_TEST(SplatRendererMirrorsWithTheProjectionsSign)
+ROJO_TEST(SplatRendererMirrorsWithTheProjectionsSign)
 {
 	// Long, thin, turned 30 degrees from +x towards +y, and off the camera's axis
 	SplatSoA splats = MakeSplats(1);
@@ -736,13 +736,13 @@ RHI_TEST(SplatRendererMirrorsWithTheProjectionsSign)
 	upward[1][1] *= -1.0f;        // World +y at the top
 	const std::optional<Image> down = Draw(splats, msplat::rojo::MakeSplatFrame(CameraView(), CameraProjection(), kEye, {kSize, kSize}));
 	const std::optional<Image> up   = Draw(splats, msplat::rojo::MakeSplatFrame(CameraView(), upward, kEye, {kSize, kSize}));
-	RHI_ASSERT(down.has_value() && up.has_value());
+	ROJO_ASSERT(down.has_value() && up.has_value());
 #ifndef MSPLAT_ROJO_NULL
 	// With world +y down, the centre is at column 47.5, row 42.3, and the long axis runs down and to the
 	// right: one sigma along it, 5 pixels, is (4.5, 2.6) from the centre. Above the centre by as much,
 	// there is nothing.
-	RHI_ASSERT(Red(*down, 51, 45) > 60);
-	RHI_ASSERT(Red(*down, 51, 39) < 5);
+	ROJO_ASSERT(Red(*down, 51, 45) > 60);
+	ROJO_ASSERT(Red(*down, 51, 39) < 5);
 	// The two ellipses are exact mirror images, but the second axis is a quarter turn from the first in the
 	// same sense in both, so the mirrored quad takes its corners in another order. Its strip splits along the
 	// other diagonal, and interpolation rounds differently. At the rim of the ellipse that decides whether a

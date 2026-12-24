@@ -331,24 +331,24 @@ int LargestDifference(const std::vector<uint8_t> &a, const std::vector<uint8_t> 
 
 }        // namespace
 
-RHI_TEST(CpuSortPositionsAreInWorldSpaceAndFinite)
+ROJO_TEST(CpuSortPositionsAreInWorldSpaceAndFinite)
 {
 	msplat::engine::SplatSoA splats = Cloud(3);
 	splats.posX[1]                  = std::numeric_limits<float>::quiet_NaN();
 	splats.posY[2]                  = std::numeric_limits<float>::infinity();
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	auto scene = SplatScene::Create(test.device, splats, Model());
-	RHI_ASSERT(scene.has_value());
+	ROJO_ASSERT(scene.has_value());
 	const SplatPositions &positions = scene->Positions();
-	RHI_ASSERT_EQ(size_t(3), positions.size());
+	ROJO_ASSERT_EQ(size_t(3), positions.size());
 
 	// Model() turns by 0.8 about y and moves by (0.2, -0.1, 0.15)
 	const float      c = std::cos(0.8f), s = std::sin(0.8f);
 	const math::vec3 expected(c * splats.posX[0] + s * splats.posZ[0] + 0.2f, splats.posY[0] - 0.1f, -s * splats.posX[0] + c * splats.posZ[0] + 0.15f);
-	RHI_ASSERT(math::Length(positions[0] - expected) < 1e-6f);
-	RHI_ASSERT(positions[1] == math::vec3(0.0f) && positions[2] == math::vec3(0.0f));
+	ROJO_ASSERT(math::Length(positions[0] - expected) < 1e-6f);
+	ROJO_ASSERT(positions[1] == math::vec3(0.0f) && positions[2] == math::vec3(0.0f));
 	scene->Destroy(test.device);
 	return true;
 }
@@ -361,12 +361,12 @@ namespace
 bool TurnsRound(const SplatPositions &positions, const math::mat4 &view, const math::mat4 &turned, const std::vector<uint32_t> &expected)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device  &device = test.device;
 	auto     sort   = msplat::rojo::CpuSort::Create(device, positions);
 	Fence    fence  = device.createFence(0, "huge").value();
 	Transfer transfer(device);
-	RHI_ASSERT(sort.has_value());
+	ROJO_ASSERT(sort.has_value());
 
 	device.beginFrame();
 	CommandList first = device.acquireCommandList(QueueType::Graphics, "first");
@@ -405,54 +405,54 @@ bool TurnsRound(const SplatPositions &positions, const math::mat4 &view, const m
 }        // namespace
 
 // The terms of these depths add up to more than the largest float.
-RHI_TEST(CpuSortChecksTheOrderOfHugePositions)
+ROJO_TEST(CpuSortChecksTheOrderOfHugePositions)
 {
 	// The depth is z, and then -z
 	math::mat4 view   = math::Identity();
 	math::mat4 turned = view;
 	turned[2][2]      = -1.0f;
 	const SplatPositions far{{0.0f, 0.0f, 2e38f}, {0.0f, 0.0f, -2e38f}};
-	RHI_ASSERT(TurnsRound(far, view, turned, {0, 1}));
+	ROJO_ASSERT(TurnsRound(far, view, turned, {0, 1}));
 
 	// Depths of plus and minus infinity: two terms of one sign
 	view[0][2] = view[2][2] = 0.7f;
 	turned                  = view;
 	turned[0][2] = turned[2][2] = -0.7f;
 	const SplatPositions farther{{3e38f, 0.0f, 3e38f}, {0.0f, 0.0f, 0.0f}, {-3e38f, 0.0f, -3e38f}};
-	RHI_ASSERT(TurnsRound(farther, view, turned, {0, 1, 2}));
-	RHI_ASSERT(TurnsRound(farther, turned, view, {2, 1, 0}));
+	ROJO_ASSERT(TurnsRound(farther, view, turned, {0, 1, 2}));
+	ROJO_ASSERT(TurnsRound(farther, turned, view, {2, 1, 0}));
 	return true;
 }
 
 // The frames of the compute rasterizer leave the CPU's order behind, so the first frame back waits for one.
-RHI_TEST(CpuSortWaitsAfterTheComputeRasterizer)
+ROJO_TEST(CpuSortWaitsAfterTheComputeRasterizer)
 {
 	Harness harness(Cloud(3000));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	harness.Draw({kViews[0], kSmall, Cpu(false)});
 	harness.Draw({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster}});
 	const Drawn back = harness.Draw({kViews[3], kSmall, Cpu(false)});
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(IsPermutation(back.order, 3000));
-	RHI_ASSERT_EQ(size_t(0), OutOfOrder(back.order, harness.scene.Positions(), kViews[3]));
+	ROJO_ASSERT(IsPermutation(back.order, 3000));
+	ROJO_ASSERT_EQ(size_t(0), OutOfOrder(back.order, harness.scene.Positions(), kViews[3]));
 #endif
 	return true;
 }
 
 // Counts on both sides of the precompute pass's groups, and of the CPU sorter's threading threshold.
-RHI_TEST(CpuSortDrawsEverySplatFarthestFirst)
+ROJO_TEST(CpuSortDrawsEverySplatFarthestFirst)
 {
 	for (uint32_t count : {1u, 257u, 40000u})
 	{
 		Harness harness(Cloud(count));
-		RHI_ASSERT(harness.valid);
+		ROJO_ASSERT(harness.valid);
 		for (const View &view : {kViews[1], kViews[5], kViews[3]})
 		{
 			const Drawn drawn = harness.Draw({view, kSmall, Cpu()});
 #ifndef MSPLAT_ROJO_NULL
-			RHI_ASSERT_EQ(count, drawn.count);
-			RHI_ASSERT(IsPermutation(drawn.order, count));
-			RHI_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), view));
+			ROJO_ASSERT_EQ(count, drawn.count);
+			ROJO_ASSERT(IsPermutation(drawn.order, count));
+			ROJO_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), view));
 #endif
 		}
 	}
@@ -461,10 +461,10 @@ RHI_TEST(CpuSortDrawsEverySplatFarthestFirst)
 
 // The culling chunks of the CPU sort are over all splats and those of the GPU sort over the visible ones, so
 // a saturated pixel stops at another splat. Each loses less than the threshold of 0.01, under 3 steps of 255.
-RHI_TEST(CpuSortDrawsTheImageOfTheGpuSort)
+ROJO_TEST(CpuSortDrawsTheImageOfTheGpuSort)
 {
 	Harness harness(Cloud(3000));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	for (const auto &[technique, bound] : {std::pair{SplatTechnique::Hardware, 0}, std::pair{SplatTechnique::TransmittanceCulling, 3}})
 	{
 		std::vector<uint8_t> previous;
@@ -474,7 +474,7 @@ RHI_TEST(CpuSortDrawsTheImageOfTheGpuSort)
 			const Drawn   expected = harness.Draw({view, kWide, gpu});
 			const Drawn   actual   = harness.Draw({view, kWide, Cpu(true, technique)});
 #ifndef MSPLAT_ROJO_NULL
-			RHI_ASSERT(expected.image != previous);
+			ROJO_ASSERT(expected.image != previous);
 			const int difference = LargestDifference(expected.image, actual.image);
 			if (difference > bound)
 			{
@@ -489,7 +489,7 @@ RHI_TEST(CpuSortDrawsTheImageOfTheGpuSort)
 }
 
 // Frames that overlap on the queue, while the camera, the size, the sort and the technique change.
-RHI_TEST(CpuSortOverlappingFramesDrawTheirOwnOrder)
+ROJO_TEST(CpuSortOverlappingFramesDrawTheirOwnOrder)
 {
 	const auto technique = [](SplatTechnique t) { return SplatSettings{.technique = t}; };
 
@@ -515,18 +515,18 @@ RHI_TEST(CpuSortOverlappingFramesDrawTheirOwnOrder)
 	for (const Step &step : steps)
 	{
 		Harness harness(cloud);
-		RHI_ASSERT(harness.valid);
+		ROJO_ASSERT(harness.valid);
 		alone.push_back(harness.Draw(step));
 	}
 
 	for (uint32_t framesInFlight : {2u, 3u})
 	{
 		Harness harness(cloud, framesInFlight);
-		RHI_ASSERT(harness.valid);
+		ROJO_ASSERT(harness.valid);
 		std::vector<Harness::Pending> pending;
 		for (const Step &step : steps)
 		{
-			RHI_ASSERT(harness.Resize(step));
+			ROJO_ASSERT(harness.Resize(step));
 			pending.push_back(harness.Submit(step));
 		}
 		harness.Wait();
@@ -535,7 +535,7 @@ RHI_TEST(CpuSortOverlappingFramesDrawTheirOwnOrder)
 		{
 			const Drawn drawn = harness.Collect(pending[i]);
 			// A frame left over from the step before must not pass for this one
-			RHI_ASSERT(i == 0 || alone[i].image != alone[i - 1].image);
+			ROJO_ASSERT(i == 0 || alone[i].image != alone[i - 1].image);
 			const int difference = LargestDifference(alone[i].image, drawn.image);
 			// The GPU sort's indices are of compacted records, whose places differ from run to run
 			const bool order = steps[i].settings.sort == SortDevice::Cpu && steps[i].settings.technique != SplatTechnique::ComputeRaster && drawn.order != alone[i].order;
@@ -552,7 +552,7 @@ RHI_TEST(CpuSortOverlappingFramesDrawTheirOwnOrder)
 
 // The GPU is kept busy while all the frames in flight are recorded, so none has copied its order when the last
 // one writes. Each must still get its own.
-RHI_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
+ROJO_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
 {
 	constexpr uint32_t kBusyBytes  = 64 << 20;
 	constexpr int      kBusyCopies = 300;
@@ -560,7 +560,7 @@ RHI_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
 	for (uint32_t framesInFlight : {2u, 3u})
 	{
 		Harness harness(Cloud(3000), framesInFlight);
-		RHI_ASSERT(harness.valid);
+		ROJO_ASSERT(harness.valid);
 		Device      &device = harness.test.device;
 		const Buffer from   = device.createBuffer({.size = kBusyBytes, .usage = BufferUsage::ShaderWrite, .label = "busy"}).value();
 		const Buffer to     = device.createBuffer({.size = kBusyBytes, .usage = BufferUsage::ShaderWrite, .label = "busy"}).value();
@@ -571,7 +571,7 @@ RHI_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
 		for (uint32_t i = 0; i < framesInFlight; ++i)
 		{
 			const Step step{kViews[i], kSmall, Cpu()};
-			RHI_ASSERT(harness.Resize(step));
+			ROJO_ASSERT(harness.Resize(step));
 			pending.push_back(harness.Submit(step, [&](CommandList &list) {
 				for (int copy = 0; i == 0 && copy < kBusyCopies; ++copy)
 				{
@@ -585,8 +585,8 @@ RHI_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
 		for (uint32_t i = 0; i < framesInFlight; ++i)
 		{
 			const Drawn drawn = harness.Collect(pending[i]);
-			RHI_ASSERT(IsPermutation(drawn.order, 3000));
-			RHI_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), kViews[i]));
+			ROJO_ASSERT(IsPermutation(drawn.order, 3000));
+			ROJO_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), kViews[i]));
 		}
 #endif
 	}
@@ -595,41 +595,41 @@ RHI_TEST(CpuSortKeepsTheOrderOfEveryFrameInFlight)
 
 // The sort asked for by the second frame is still running when the third one is recorded, so the sorter drops
 // the third frame's request and finishes the second's first.
-RHI_TEST(CpuSortWaitsForTheOrderOfItsOwnCamera)
+ROJO_TEST(CpuSortWaitsForTheOrderOfItsOwnCamera)
 {
 	Harness harness(Cloud(200000));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	for (int round = 0; round < 4; ++round)
 	{
 		const Step first{kViews[0], kSmall, Cpu(false)};
 		const Step second{kViews[3], kSmall, Cpu(false)};
 		const Step third{kViews[1 + round % 2], kSmall, Cpu(true)};
-		RHI_ASSERT(harness.Resize(first));
+		ROJO_ASSERT(harness.Resize(first));
 		harness.Submit(first);
-		RHI_ASSERT(harness.Resize(second));
+		ROJO_ASSERT(harness.Resize(second));
 		harness.Submit(second);
 		const Harness::Pending pending = harness.Submit(third);
 		harness.Wait();
 #ifndef MSPLAT_ROJO_NULL
 		const Drawn drawn = harness.Collect(pending);
-		RHI_ASSERT(IsPermutation(drawn.order, 200000));
-		RHI_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), third.view));
+		ROJO_ASSERT(IsPermutation(drawn.order, 200000));
+		ROJO_ASSERT_EQ(size_t(0), OutOfOrder(drawn.order, harness.scene.Positions(), third.view));
 #endif
 	}
 	return true;
 }
 
-RHI_TEST(CpuSortAsyncDrawsAPermutationAndCatchesUp)
+ROJO_TEST(CpuSortAsyncDrawsAPermutationAndCatchesUp)
 {
 	constexpr uint32_t kCount = 100000;
 	Harness            harness(Cloud(kCount));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 
 	// There is no order to draw yet, so the first frame waits
 	const Drawn first = harness.Draw({kViews[0], kSmall, Cpu(false)});
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(IsPermutation(first.order, kCount));
-	RHI_ASSERT_EQ(size_t(0), OutOfOrder(first.order, harness.scene.Positions(), kViews[0]));
+	ROJO_ASSERT(IsPermutation(first.order, kCount));
+	ROJO_ASSERT_EQ(size_t(0), OutOfOrder(first.order, harness.scene.Positions(), kViews[0]));
 #endif
 
 	Step last{kViews[0], kSmall, Cpu(false)};
@@ -638,7 +638,7 @@ RHI_TEST(CpuSortAsyncDrawsAPermutationAndCatchesUp)
 		last.view         = view;
 		const Drawn drawn = harness.Draw(last);
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT(IsPermutation(drawn.order, kCount));
+		ROJO_ASSERT(IsPermutation(drawn.order, kCount));
 #endif
 	}
 
@@ -647,7 +647,7 @@ RHI_TEST(CpuSortAsyncDrawsAPermutationAndCatchesUp)
 #ifndef MSPLAT_ROJO_NULL
 	while (OutOfOrder(harness.Draw(last).order, harness.scene.Positions(), last.view) != 0)
 	{
-		RHI_ASSERT(std::chrono::steady_clock::now() < deadline);
+		ROJO_ASSERT(std::chrono::steady_clock::now() < deadline);
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 #endif
@@ -656,31 +656,31 @@ RHI_TEST(CpuSortAsyncDrawsAPermutationAndCatchesUp)
 	harness.Draw({kViews[4], kSmall, {}});
 	const Drawn back = harness.Draw({kViews[2], kSmall, Cpu(false)});
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(size_t(0), OutOfOrder(back.order, harness.scene.Positions(), kViews[2]));
+	ROJO_ASSERT_EQ(size_t(0), OutOfOrder(back.order, harness.scene.Positions(), kViews[2]));
 #endif
 	return true;
 }
 
-RHI_TEST(CpuSortIsDestroyedWhileSorting)
+ROJO_TEST(CpuSortIsDestroyedWhileSorting)
 {
 	const msplat::engine::SplatSoA cloud = Cloud(200000);
 	for (int round = 0; round < 3; ++round)
 	{
 		Harness harness(cloud);
-		RHI_ASSERT(harness.valid);
+		ROJO_ASSERT(harness.valid);
 		const Step step{kViews[0], kSmall, Cpu(false)};
-		RHI_ASSERT(harness.Resize(step));
+		ROJO_ASSERT(harness.Resize(step));
 		harness.Submit(step);
-		RHI_ASSERT(harness.Resize(step));
+		ROJO_ASSERT(harness.Resize(step));
 		harness.Submit(step);        // Leaves a sort running
 	}
 	return true;
 }
 
-RHI_TEST(CpuSortTakesNoSplats)
+ROJO_TEST(CpuSortTakesNoSplats)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device       &device   = test.device;
 	SplatRenderer renderer = SplatRenderer::Create(device, 16, renderer::kColorFormat).value();
 	Fence         fence    = device.createFence(0, "empty").value();
@@ -691,7 +691,7 @@ RHI_TEST(CpuSortTakesNoSplats)
 	const msplat::rojo::SplatInputs inputs{.positions = device.address(input), .covariances = device.address(input), .colors = device.address(input), .meshIndices = device.address(input), .modelMatrices = device.address(input)};
 	for (uint64_t value = 1; value <= 2; ++value)
 	{
-		RHI_ASSERT(renderer.Resize(device, kSmall, Cpu(value == 1), &positions).has_value());
+		ROJO_ASSERT(renderer.Resize(device, kSmall, Cpu(value == 1), &positions).has_value());
 		device.beginFrame();
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "empty");
 		renderer.Prepare(device, list, inputs, frame, Cpu(value == 1));
@@ -701,7 +701,7 @@ RHI_TEST(CpuSortTakesNoSplats)
 		Submit(device, list, fence, value);
 		device.wait({fence, value}, UINT64_MAX);
 #ifndef MSPLAT_ROJO_NULL
-		RHI_ASSERT_EQ(uint32_t(0), transfer.Read<uint32_t>(count, 1)[0]);
+		ROJO_ASSERT_EQ(uint32_t(0), transfer.Read<uint32_t>(count, 1)[0]);
 #endif
 	}
 	device.destroy(input);
@@ -710,37 +710,37 @@ RHI_TEST(CpuSortTakesNoSplats)
 	return true;
 }
 
-RHI_TEST(CpuSortNeedsThePositions)
+ROJO_TEST(CpuSortNeedsThePositions)
 {
 	Harness harness(Cloud(100));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	Device &device = harness.test.device;
 
 	const Result<void> none = harness.renderer.Resize(device, kSmall, Cpu());
-	RHI_ASSERT(!none.has_value() && none.error().category == ErrorCategory::Unsupported);
+	ROJO_ASSERT(!none.has_value() && none.error().category == ErrorCategory::Unsupported);
 	const SplatPositions tooMany(101, math::vec3(0.0f));
-	RHI_ASSERT(!harness.renderer.Resize(device, kSmall, Cpu(), &tooMany).has_value());
+	ROJO_ASSERT(!harness.renderer.Resize(device, kSmall, Cpu(), &tooMany).has_value());
 	// Not needed by the GPU sort, nor by the compute rasterizer
-	RHI_ASSERT(harness.renderer.Resize(device, kSmall, {}).has_value());
+	ROJO_ASSERT(harness.renderer.Resize(device, kSmall, {}).has_value());
 	SplatSettings compute = Cpu();
 	compute.technique     = SplatTechnique::ComputeRaster;
-	RHI_ASSERT(harness.renderer.Resize(device, kSmall, compute).has_value());
+	ROJO_ASSERT(harness.renderer.Resize(device, kSmall, compute).has_value());
 
 	const Drawn drawn = harness.Draw({kViews[0], kSmall, Cpu()});
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(uint32_t(100), drawn.count);
+	ROJO_ASSERT_EQ(uint32_t(100), drawn.count);
 #endif
 	return true;
 }
 
 // A new method or variant makes a new sorter, and nothing else does.
-RHI_TEST(SortMethodAndVariantTakeEffect)
+ROJO_TEST(SortMethodAndVariantTakeEffect)
 {
 	using Method  = RadixSorter::SortMethod;
 	using Variant = RadixSorter::ShaderVariant;
 
 	Harness harness(Cloud(3000));
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	const Drawn expected = harness.Draw({kViews[1], kSmall, {}});
 
 	// The pipelines a sorter has: 7 with a prescan, 4 with an integrated scan
@@ -762,32 +762,32 @@ RHI_TEST(SortMethodAndVariantTakeEffect)
 #endif
 		return true;
 	};
-	RHI_ASSERT(change({}, 0));
-	RHI_ASSERT(change({.sortMethod = Method::IntegratedScan}, 4));
-	RHI_ASSERT(change({.sortMethod = Method::IntegratedScan}, 0));
-	RHI_ASSERT(change({.sortMethod = Method::IntegratedScan, .sortVariant = Variant::SubgroupOptimized}, 4));
-	RHI_ASSERT(change({.sortVariant = Variant::SubgroupOptimized}, 7));
+	ROJO_ASSERT(change({}, 0));
+	ROJO_ASSERT(change({.sortMethod = Method::IntegratedScan}, 4));
+	ROJO_ASSERT(change({.sortMethod = Method::IntegratedScan}, 0));
+	ROJO_ASSERT(change({.sortMethod = Method::IntegratedScan, .sortVariant = Variant::SubgroupOptimized}, 4));
+	ROJO_ASSERT(change({.sortVariant = Variant::SubgroupOptimized}, 7));
 	// The CPU sort and the compute rasterizer leave the GPU sorter alone. The rasterizer makes its own
 	// pipelines on its first Resize, so that comes before counting.
-	RHI_ASSERT(harness.Resize({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster}}));
+	ROJO_ASSERT(harness.Resize({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster}}));
 	const uint64_t before = harness.test.device.counters().pipelinesCreated;
 	SplatSettings  cpu    = Cpu();
 	cpu.sortMethod        = Method::IntegratedScan;
-	RHI_ASSERT(harness.Resize({kViews[1], kSmall, cpu}));
-	RHI_ASSERT(harness.Resize({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster, .sortMethod = Method::IntegratedScan}}));
-	RHI_ASSERT_EQ(before, harness.test.device.counters().pipelinesCreated);
-	RHI_ASSERT(change({}, 7));
+	ROJO_ASSERT(harness.Resize({kViews[1], kSmall, cpu}));
+	ROJO_ASSERT(harness.Resize({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster, .sortMethod = Method::IntegratedScan}}));
+	ROJO_ASSERT_EQ(before, harness.test.device.counters().pipelinesCreated);
+	ROJO_ASSERT(change({}, 7));
 	return true;
 }
 
 #ifdef MSPLAT_ROJO_NULL
 // Fills the device's buffer table, so that the next buffer cannot be made. Only the null backend's buffers are
 // cheap enough for that.
-RHI_TEST(SortChangesThatFailKeepWhatThereWas)
+ROJO_TEST(SortChangesThatFailKeepWhatThereWas)
 {
 	msplat::engine::SplatSoA cloud = Cloud(100);
 	Harness                  harness(cloud);
-	RHI_ASSERT(harness.valid);
+	ROJO_ASSERT(harness.valid);
 	Device &device = harness.test.device;
 	harness.Draw({kViews[0], kSmall, {}});
 	const Buffer values = harness.renderer.SortedValues();
@@ -804,9 +804,9 @@ RHI_TEST(SortChangesThatFailKeepWhatThereWas)
 	}
 
 	const SplatSettings integrated{.sortMethod = RadixSorter::SortMethod::IntegratedScan};
-	RHI_ASSERT(!harness.renderer.Resize(device, kSmall, integrated, &harness.scene.Positions()).has_value());
-	RHI_ASSERT(!harness.renderer.Resize(device, kSmall, Cpu(), &harness.scene.Positions()).has_value());
-	RHI_ASSERT(harness.renderer.SortedValues() == values);
+	ROJO_ASSERT(!harness.renderer.Resize(device, kSmall, integrated, &harness.scene.Positions()).has_value());
+	ROJO_ASSERT(!harness.renderer.Resize(device, kSmall, Cpu(), &harness.scene.Positions()).has_value());
+	ROJO_ASSERT(harness.renderer.SortedValues() == values);
 
 	for (Buffer buffer : filled)
 	{
@@ -817,8 +817,8 @@ RHI_TEST(SortChangesThatFailKeepWhatThereWas)
 	// The same calls succeed now, and the sorter is replaced after all
 	const uint64_t before = device.counters().pipelinesCreated;
 	harness.Draw({kViews[0], kSmall, integrated});
-	RHI_ASSERT_EQ(before + 4, device.counters().pipelinesCreated);
-	RHI_ASSERT(!(harness.renderer.SortedValues() == values));
+	ROJO_ASSERT_EQ(before + 4, device.counters().pipelinesCreated);
+	ROJO_ASSERT(!(harness.renderer.SortedValues() == values));
 	harness.Draw({kViews[0], kSmall, Cpu()});
 	return true;
 }

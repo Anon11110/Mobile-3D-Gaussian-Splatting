@@ -156,177 +156,177 @@ void Click(PanelTarget &panel, Ui &ui, float x, float y)
 }        // namespace
 
 // The panel is in the top left corner from the first frame on, and nowhere else.
-RHI_TEST(RojoRendererUiDrawsItsPanelFromTheFirstFrame)
+ROJO_TEST(RojoRendererUiDrawsItsPanelFromTheFirstFrame)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {.backend = "Test", .adapter = "Adapter", .splatCount = 12, .shDegree = 3}, true);
-	RHI_ASSERT(ImGui::GetIO().IniFilename == nullptr);        // No imgui.ini in the working directory
+	ROJO_ASSERT(ImGui::GetIO().IniFilename == nullptr);        // No imgui.ini in the working directory
 
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, 10));
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, 10, kHeight));
-	RHI_ASSERT_EQ(0, panel.Changed(420, 0, kWidth, kHeight));
+	ROJO_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, 10));
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, 10, kHeight));
+	ROJO_ASSERT_EQ(0, panel.Changed(420, 0, kWidth, kHeight));
 #endif
 	return true;
 }
 
-RHI_TEST(RojoRendererUiHiddenPanelLeavesTheImage)
+ROJO_TEST(RojoRendererUiHiddenPanelLeavesTheImage)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, false);
 
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, kHeight));
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, kHeight));
 #endif
 	ui.Toggle();
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
+	ROJO_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
 #endif
 	ui.Toggle();
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, kHeight));
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, kHeight));
 #endif
 	return true;
 }
 
 // ImGui moves a window into a display that shrinks past it, and leaves it there when the display grows again.
-RHI_TEST(RojoRendererUiPanelStaysPutThroughATinyWindow)
+ROJO_TEST(RojoRendererUiPanelStaysPutThroughATinyWindow)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, true);
 
 	panel.Draw(ui);
 	panel.Draw(ui, true, {2, 2});
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, 10));
-	RHI_ASSERT_EQ(0, panel.Changed(0, 0, 10, kHeight));
+	ROJO_ASSERT(panel.Changed(10, 10, 300, 200) > 50000);
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, kWidth, 10));
+	ROJO_ASSERT_EQ(0, panel.Changed(0, 0, 10, kHeight));
 #endif
 	return true;
 }
 
-RHI_TEST(RojoRendererUiTellsTheMouseFromTheKeyboard)
+ROJO_TEST(RojoRendererUiTellsTheMouseFromTheKeyboard)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const Ui ui(test.device, nullptr, {}, true);
 
 	ImGuiIO &io            = ImGui::GetIO();
 	io.WantCaptureMouse    = true;
 	io.WantCaptureKeyboard = false;
-	RHI_ASSERT(ui.WantsMouse() && !ui.WantsKeyboard());
+	ROJO_ASSERT(ui.WantsMouse() && !ui.WantsKeyboard());
 	io.WantCaptureMouse    = false;
 	io.WantCaptureKeyboard = true;
-	RHI_ASSERT(!ui.WantsMouse() && ui.WantsKeyboard());
+	ROJO_ASSERT(!ui.WantsMouse() && ui.WantsKeyboard());
 	return true;
 }
 
-RHI_TEST(RojoRendererUiResetsOnlyWhenAllowed)
+ROJO_TEST(RojoRendererUiResetsOnlyWhenAllowed)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, true);
 
-	RHI_ASSERT(!ClickReset(panel, ui, false));
-	RHI_ASSERT(ClickReset(panel, ui, true));        // The same click, so it was on the button
+	ROJO_ASSERT(!ClickReset(panel, ui, false));
+	ROJO_ASSERT(ClickReset(panel, ui, true));        // The same click, so it was on the button
 	return true;
 }
 
 // The three radio buttons switch the technique. The culling sliders, shown only for culling, change its two
 // settings.
-RHI_TEST(RojoRendererUiChoosesTheTechnique)
+ROJO_TEST(RojoRendererUiChoosesTheTechnique)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, true);
 
 	Click(panel, ui, 114.0f, 314.0f);        // "Transmittance"
-	RHI_ASSERT(panel.settings.technique == SplatTechnique::TransmittanceCulling);
+	ROJO_ASSERT(panel.settings.technique == SplatTechnique::TransmittanceCulling);
 	Click(panel, ui, 42.0f, 337.0f);        // The left end of the chunk slider
-	RHI_ASSERT_EQ(uint32_t(1), panel.settings.transmittance.chunkCount);
+	ROJO_ASSERT_EQ(uint32_t(1), panel.settings.transmittance.chunkCount);
 	panel.settings.transmittance.saturationThreshold = 0.5f;
 	Click(panel, ui, 42.0f, 360.0f);        // The left end of the threshold slider, which is its smallest value
-	RHI_ASSERT(std::abs(panel.settings.transmittance.saturationThreshold - 0.001f) < 0.002f);
+	ROJO_ASSERT(std::abs(panel.settings.transmittance.saturationThreshold - 0.001f) < 0.002f);
 
 	Click(panel, ui, 236.0f, 314.0f);        // "Compute"
-	RHI_ASSERT(panel.settings.technique == SplatTechnique::ComputeRaster);
+	ROJO_ASSERT(panel.settings.technique == SplatTechnique::ComputeRaster);
 	// No sliders any more
 	panel.settings.transmittance.chunkCount = 4;
 	Click(panel, ui, 42.0f, 337.0f);
-	RHI_ASSERT_EQ(uint32_t(4), panel.settings.transmittance.chunkCount);
+	ROJO_ASSERT_EQ(uint32_t(4), panel.settings.transmittance.chunkCount);
 
 	Click(panel, ui, 27.0f, 314.0f);        // "Hardware"
-	RHI_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
+	ROJO_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
 	return true;
 }
 
 // The sort's radio buttons, below the technique and its sliders. The GPU sort's method and shaders are offered
 // with the GPU sort only, and none of it with the compute rasterizer. Every click starts from a setting that
 // it would change.
-RHI_TEST(RojoRendererUiChoosesTheSort)
+ROJO_TEST(RojoRendererUiChoosesTheSort)
 {
 	using Method  = RadixSorter::SortMethod;
 	using Variant = RadixSorter::ShaderVariant;
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui ui(test.device, nullptr, {}, true);
 
 	Click(panel, ui, kCpuX, kBackendY);
-	RHI_ASSERT(panel.settings.sort == SortDevice::Cpu);
+	ROJO_ASSERT(panel.settings.sort == SortDevice::Cpu);
 	// No method or shaders to choose now
 	panel.settings.sortMethod = Method::IntegratedScan;
 	Click(panel, ui, kPrescanX, kPrescanY);
-	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
 	Click(panel, ui, kSubgroupX, kVariantY);
-	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+	ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
 
 	Click(panel, ui, kGpuX, kBackendY);
-	RHI_ASSERT(panel.settings.sort == SortDevice::Gpu);
+	ROJO_ASSERT(panel.settings.sort == SortDevice::Gpu);
 	Click(panel, ui, kPrescanX, kPrescanY);
-	RHI_ASSERT(panel.settings.sortMethod == Method::Prescan);
+	ROJO_ASSERT(panel.settings.sortMethod == Method::Prescan);
 	Click(panel, ui, kPrescanX, kIntegratedY);
-	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
 	Click(panel, ui, kSubgroupX, kVariantY);
-	RHI_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
+	ROJO_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
 	Click(panel, ui, kPortableX, kVariantY);
-	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+	ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
 
 	// Below the sliders of the culling technique, two rows further down
 	panel.settings.technique = SplatTechnique::TransmittanceCulling;
 	Click(panel, ui, kCpuX, kBackendY + 2 * kRow);
-	RHI_ASSERT(panel.settings.sort == SortDevice::Cpu);
+	ROJO_ASSERT(panel.settings.sort == SortDevice::Cpu);
 
 	panel.settings.technique = SplatTechnique::ComputeRaster;
 	panel.settings.sort      = SortDevice::Gpu;
 	Click(panel, ui, kCpuX, kBackendY);
-	RHI_ASSERT(panel.settings.sort == SortDevice::Gpu);
+	ROJO_ASSERT(panel.settings.sort == SortDevice::Gpu);
 	panel.settings.sortMethod = Method::IntegratedScan;
 	Click(panel, ui, kPrescanX, kPrescanY);
-	RHI_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+	ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
 	Click(panel, ui, kSubgroupX, kVariantY);
-	RHI_ASSERT(panel.settings.sortVariant == Variant::Portable);
+	ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
 	return true;
 }
 
@@ -418,55 +418,55 @@ bool Placed(const SceneModels &models, size_t model, size_t first)
 }        // namespace
 
 // Load and Remove, offering the files that exist.
-RHI_TEST(RojoRendererUiLoadsAndRemovesModels)
+ROJO_TEST(RojoRendererUiLoadsAndRemovesModels)
 {
 	const ModelDirectory directory;
 	TestDevice           test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui   ui(test.device, nullptr, {}, true);
 	auto models = SceneModels::Create(test.device, {});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 
 	// The first file that exists is offered
 	Click(panel, ui, kLoadX, kLoadY);
-	RHI_ASSERT_EQ(size_t(1), models->Models().size());
-	RHI_ASSERT(models->Models()[0].name == "Garden (7K)");
+	ROJO_ASSERT_EQ(size_t(1), models->Models().size());
+	ROJO_ASSERT(models->Models()[0].name == "Garden (7K)");
 
 	// The list has the two that exist, so its second entry is the kitchen
 	Click(panel, ui, kComboX, kLoadY);
 	Click(panel, ui, kComboX, kLoadY + 36.0f);
-	RHI_ASSERT_EQ(4, models->selected);
+	ROJO_ASSERT_EQ(4, models->selected);
 	Click(panel, ui, kLoadX, kLoadY);
-	RHI_ASSERT_EQ(size_t(2), models->Models().size());
-	RHI_ASSERT(models->Models()[1].name == "Kitchen (7K)");
-	RHI_ASSERT_EQ(uint32_t(3), models->Scene().Count());
+	ROJO_ASSERT_EQ(size_t(2), models->Models().size());
+	ROJO_ASSERT(models->Models()[1].name == "Kitchen (7K)");
+	ROJO_ASSERT_EQ(uint32_t(3), models->Scene().Count());
 
 	Click(panel, ui, kModelNodeX, kFirstModelY);
 	Click(panel, ui, kRemoveX, kRemoveY);
-	RHI_ASSERT_EQ(size_t(1), models->Models().size());
-	RHI_ASSERT(models->Models()[0].name == "Kitchen (7K)");
-	RHI_ASSERT_EQ(uint32_t(2), models->Scene().Count());
+	ROJO_ASSERT_EQ(size_t(1), models->Models().size());
+	ROJO_ASSERT(models->Models()[0].name == "Kitchen (7K)");
+	ROJO_ASSERT_EQ(uint32_t(2), models->Scene().Count());
 	models->Destroy(test.device);
 	return true;
 }
 
 // Each component of position and rotation, the scale and Reset, from values that they have to change.
-RHI_TEST(RojoRendererUiMovesAModel)
+ROJO_TEST(RojoRendererUiMovesAModel)
 {
 	const ModelDirectory directory;
 	TestDevice           test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui         ui(test.device, nullptr, {}, true);
 	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
 	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
-	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	ROJO_ASSERT(garden.has_value() && kitchen.has_value());
 	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 
 	Transform expected{.position = {1.0f, 2.0f, 3.0f}, .rotation = {10.0f, 20.0f, 30.0f}, .scale = 2.0f};
@@ -485,25 +485,25 @@ RHI_TEST(RojoRendererUiMovesAModel)
 		// The other model stays
 		return Placed(*models, 0, 0) && Placed(*models, 1, 1) && models->Models()[1].transform.position == msplat::math::vec3(0.0f);
 	};
-	RHI_ASSERT(matches());
+	ROJO_ASSERT(matches());
 
 	// 0.1 per pixel for the position, 1 degree for the rotation, 0.01 for the scale
 	for (int axis = 0; axis < 3; ++axis)
 	{
 		Drag(panel, ui, kXs[axis], kPositionY, 20.0f);
 		expected.position[axis] += 2.0f;
-		RHI_ASSERT(matches());
+		ROJO_ASSERT(matches());
 		Drag(panel, ui, kXs[axis], kRotationY, -15.0f);
 		expected.rotation[axis] -= 15.0f;
-		RHI_ASSERT(matches());
+		ROJO_ASSERT(matches());
 	}
 	Drag(panel, ui, kScaleX, kScaleY, 30.0f);
 	expected.scale += 0.3f;
-	RHI_ASSERT(matches());
+	ROJO_ASSERT(matches());
 
 	Click(panel, ui, kResetX, kResetY);
 	expected = {};
-	RHI_ASSERT(matches());
+	ROJO_ASSERT(matches());
 
 	// The ends of the current renderer's ranges
 	models->SetTransform(0, {.position = {99.0f, -99.0f, 0.0f}, .rotation = {179.0f, 0.0f, 0.0f}, .scale = 9.9f});
@@ -511,30 +511,30 @@ RHI_TEST(RojoRendererUiMovesAModel)
 	Drag(panel, ui, kXs[0], kPositionY, 50.0f);
 	Drag(panel, ui, kXs[0], kRotationY, 50.0f);
 	Drag(panel, ui, kScaleX, kScaleY, 50.0f);
-	RHI_ASSERT(matches());
+	ROJO_ASSERT(matches());
 	Drag(panel, ui, kXs[1], kPositionY, -60.0f);
 	Drag(panel, ui, kScaleX - 60.0f, kScaleY, -1200.0f);
 	expected.position.y = -100.0f;
 	expected.scale      = 0.01f;
-	RHI_ASSERT(matches());
+	ROJO_ASSERT(matches());
 	models->Destroy(test.device);
 	return true;
 }
 
 // The controls of the second model move, reset and remove it, and leave the first alone.
-RHI_TEST(RojoRendererUiActsOnTheModelItShows)
+ROJO_TEST(RojoRendererUiActsOnTheModelItShows)
 {
 	const ModelDirectory directory;
 	TestDevice           test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui         ui(test.device, nullptr, {}, true);
 	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
 	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
-	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	ROJO_ASSERT(garden.has_value() && kitchen.has_value());
 	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 	const msplat::math::vec3 first(1.0f, 2.0f, 3.0f);
 	models->SetTransform(0, {.position = first});
@@ -544,64 +544,64 @@ RHI_TEST(RojoRendererUiActsOnTheModelItShows)
 	panel.top -= kNodeRow;
 	Click(panel, ui, kModelNodeX, kFirstModelY);
 	Drag(panel, ui, kXs[0], kPositionY, 20.0f);
-	RHI_ASSERT(models->Models()[0].transform.position == first);
-	RHI_ASSERT(std::abs(models->Models()[1].transform.position.x - 2.0f) < 1e-4f);
-	RHI_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
+	ROJO_ASSERT(models->Models()[0].transform.position == first);
+	ROJO_ASSERT(std::abs(models->Models()[1].transform.position.x - 2.0f) < 1e-4f);
+	ROJO_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
 
 	Click(panel, ui, kResetX, kResetY);
-	RHI_ASSERT(models->Models()[0].transform.position == first);
-	RHI_ASSERT(models->Models()[1].transform.position == msplat::math::vec3(0.0f));
-	RHI_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
+	ROJO_ASSERT(models->Models()[0].transform.position == first);
+	ROJO_ASSERT(models->Models()[1].transform.position == msplat::math::vec3(0.0f));
+	ROJO_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
 
 	Click(panel, ui, kRemoveX, kRemoveY);
-	RHI_ASSERT_EQ(size_t(1), models->Models().size());
-	RHI_ASSERT(models->Models()[0].name == "Garden (7K)");
+	ROJO_ASSERT_EQ(size_t(1), models->Models().size());
+	ROJO_ASSERT(models->Models()[0].name == "Garden (7K)");
 	models->Destroy(test.device);
 	return true;
 }
 
 // A model keeps its node closed when the open one before it is removed, though it takes its place.
-RHI_TEST(RojoRendererUiKeepsAModelsNodeAsItWas)
+ROJO_TEST(RojoRendererUiKeepsAModelsNodeAsItWas)
 {
 	const ModelDirectory directory;
 	TestDevice           test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui         ui(test.device, nullptr, {}, true);
 	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
 	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
-	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	ROJO_ASSERT(garden.has_value() && kitchen.has_value());
 	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 
 	Click(panel, ui, kModelNodeX, kFirstModelY);
 	Click(panel, ui, kRemoveX, kRemoveY);
-	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	ROJO_ASSERT_EQ(size_t(1), models->Models().size());
 	// A closed node has no button here
 	Click(panel, ui, kRemoveX, kRemoveY);
-	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	ROJO_ASSERT_EQ(size_t(1), models->Models().size());
 	// Once opened it has
 	Click(panel, ui, kModelNodeX, kFirstModelY);
 	Click(panel, ui, kRemoveX, kRemoveY);
-	RHI_ASSERT(models->Models().empty());
+	ROJO_ASSERT(models->Models().empty());
 	models->Destroy(test.device);
 	return true;
 }
 
 // A file that cannot be loaded leaves the models, and the panel says why, in red.
-RHI_TEST(RojoRendererUiShowsWhyALoadFailed)
+ROJO_TEST(RojoRendererUiShowsWhyALoadFailed)
 {
 	const ModelDirectory directory;
 	std::ofstream("assets/splats/garden/garden-7k.splat", std::ios::binary) << "not splats";
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	PanelTarget panel(test.device);
-	RHI_ASSERT(panel.valid);
+	ROJO_ASSERT(panel.valid);
 	Ui   ui(test.device, nullptr, {}, true);
 	auto models = SceneModels::Create(test.device, {});
-	RHI_ASSERT(models.has_value());
+	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 
 	const auto red = [&] {
@@ -615,14 +615,14 @@ RHI_TEST(RojoRendererUiShowsWhyALoadFailed)
 	};
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT_EQ(0, red());
+	ROJO_ASSERT_EQ(0, red());
 #endif
 	Click(panel, ui, kLoadX, kLoadY);
-	RHI_ASSERT(models->Models().empty());
-	RHI_ASSERT(models->Message().find("garden-7k.splat") != std::string::npos);
+	ROJO_ASSERT(models->Models().empty());
+	ROJO_ASSERT(models->Message().find("garden-7k.splat") != std::string::npos);
 	panel.Draw(ui);
 #ifndef MSPLAT_ROJO_NULL
-	RHI_ASSERT(red() > 100);
+	ROJO_ASSERT(red() > 100);
 #endif
 	models->Destroy(test.device);
 	return true;

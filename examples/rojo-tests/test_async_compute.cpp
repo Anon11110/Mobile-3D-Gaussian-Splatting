@@ -195,7 +195,7 @@ bool Check(std::vector<Shown> sequence)
 	bool     same = true;
 	{
 		TestDevice test(2);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device            &device = test.device;
 		Scenes             scenes(device);
 		std::vector<Frame> frames, synchronous;
@@ -243,7 +243,7 @@ bool Check(std::vector<Shown> sequence)
 }        // namespace
 
 // Six frames that overlap after the first two, with a moving camera, for each technique.
-RHI_TEST(AsyncComputeShowsTheFrameBefore)
+ROJO_TEST(AsyncComputeShowsTheFrameBefore)
 {
 	std::vector<Shown> sequence;
 	for (SplatTechnique technique : {SplatTechnique::Hardware, SplatTechnique::TransmittanceCulling})
@@ -258,7 +258,7 @@ RHI_TEST(AsyncComputeShowsTheFrameBefore)
 }
 
 // A frame that cannot show what the one before found draws itself.
-RHI_TEST(AsyncComputeFallsBackWhereTheLastResultDoesNotFit)
+ROJO_TEST(AsyncComputeFallsBackWhereTheLastResultDoesNotFit)
 {
 	const SplatSettings on        = Async();
 	const SplatSettings culling   = Async(SplatTechnique::TransmittanceCulling, 4);
@@ -305,12 +305,12 @@ RHI_TEST(AsyncComputeFallsBackWhereTheLastResultDoesNotFit)
 }
 
 // The second set of what the draw reads is made when the setting is first on, and only then.
-RHI_TEST(AsyncComputeMakesItsBuffersWhenFirstOn)
+ROJO_TEST(AsyncComputeMakesItsBuffersWhenFirstOn)
 {
 	Messages messages;
 	{
 		TestDevice test(2);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device       &device   = test.device;
 		SplatRenderer renderer = SplatRenderer::Create(device, 100, kColorFormat).value();
 		const auto    made     = [&](const SplatSettings &settings) {
@@ -324,24 +324,24 @@ RHI_TEST(AsyncComputeMakesItsBuffersWhenFirstOn)
 		made(Async(SplatTechnique::ComputeRaster));        // Its textures; the setting has no effect
 		const uint64_t first = made(Async());
 		const uint64_t again = made(Async());
-		RHI_ASSERT_EQ(uint64_t(0), synchronous);
+		ROJO_ASSERT_EQ(uint64_t(0), synchronous);
 		// Records, draw arguments, count, sorted indices and chunk draw arguments
-		RHI_ASSERT_EQ(uint64_t(5), first);
-		RHI_ASSERT_EQ(uint64_t(0), again);
+		ROJO_ASSERT_EQ(uint64_t(5), first);
+		ROJO_ASSERT_EQ(uint64_t(0), again);
 		renderer.Destroy(device);
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return true;
 }
 
 #ifdef MSPLAT_ROJO_NULL
 // A buffer of the second set cannot be made: the buffer table is full, with room for `room` more.
-RHI_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
+ROJO_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
 {
 	Messages messages;
 	{
 		TestDevice test(2, false, false);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device &device = test.device;
 		Scenes  scenes(device);
 
@@ -351,18 +351,18 @@ RHI_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
 		for (size_t room = 0; room < 5; ++room)
 		{
 			table.GiveBack(room);
-			RHI_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
+			ROJO_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
 			// What the failed call made is gone again
 			GiveBackViews(device);
-			RHI_ASSERT_EQ(room, table.Fill());
+			ROJO_ASSERT_EQ(room, table.Fill());
 		}
 		// A sorter that is to be replaced stays too: it needs 7 buffers and 2 more, after the other 3
 		SplatSettings other = Async();
 		other.sortMethod    = RadixSorter::SortMethod::IntegratedScan;
 		table.GiveBack(11);
-		RHI_ASSERT(!renderer.Resize(device, kSmall, other).has_value());
+		ROJO_ASSERT(!renderer.Resize(device, kSmall, other).has_value());
 		GiveBackViews(device);
-		RHI_ASSERT_EQ(size_t(11), table.Fill());
+		ROJO_ASSERT_EQ(size_t(11), table.Fill());
 
 		table.GiveBack(table.Size());
 		const std::array frames{Frame{.settings = Async()}, Frame{.settings = Async()}, Frame{.settings = other}, Frame{.settings = other}};
@@ -370,17 +370,17 @@ RHI_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
 		renderer.Destroy(device);
 		scenes.Destroy(device);
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return true;
 }
 #endif
 
 // The passes are timed on the queue they run on: the first frame on the graphics queue, and later ones on the
 // compute queue.
-RHI_TEST(AsyncComputeTimesPrecomputeAndSortOnTheComputeQueue)
+ROJO_TEST(AsyncComputeTimesPrecomputeAndSortOnTheComputeQueue)
 {
 	TestDevice test(2, true);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device       &device = test.device;
 	Scenes        scenes(device);
 	SplatRenderer renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
@@ -409,18 +409,18 @@ RHI_TEST(AsyncComputeTimesPrecomputeAndSortOnTheComputeQueue)
 		}
 		std::cerr << std::endl;
 	}
-	RHI_ASSERT(names == expected);
+	ROJO_ASSERT(names == expected);
 	return true;
 }
 
 // A capture shows its own camera: it draws one frame more, which shows the last one. The extra frame also
 // runs the compute queue.
-RHI_TEST(AsyncComputeCaptureShowsItsOwnCamera)
+ROJO_TEST(AsyncComputeCaptureShowsItsOwnCamera)
 {
 	Messages messages;
 	{
 		TestDevice test(2, true);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device       &device = test.device;
 		Scenes        scenes(device);
 		SplatRenderer renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
@@ -448,36 +448,36 @@ RHI_TEST(AsyncComputeCaptureShowsItsOwnCamera)
 			std::string       syncOut, asyncOut;
 			const std::string expected = capture(frames, false, syncOut);
 			const std::string actual   = capture(frames, true, asyncOut);
-			RHI_ASSERT(!expected.empty());
+			ROJO_ASSERT(!expected.empty());
 #ifndef MSPLAT_ROJO_NULL
-			RHI_ASSERT(expected == actual);
+			ROJO_ASSERT(expected == actual);
 #endif
-			RHI_ASSERT(syncOut.find("(compute)") == std::string::npos);
-			RHI_ASSERT(asyncOut.find("\nsort (compute) ") != std::string::npos);
-			RHI_ASSERT(asyncOut.find(std::format("frame {} of {},", frames, frames)) != std::string::npos);
+			ROJO_ASSERT(syncOut.find("(compute)") == std::string::npos);
+			ROJO_ASSERT(asyncOut.find("\nsort (compute) ") != std::string::npos);
+			ROJO_ASSERT(asyncOut.find(std::format("frame {} of {},", frames, frames)) != std::string::npos);
 		}
 		renderer.Destroy(device);
 		scenes.Destroy(device);
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return true;
 }
 
-RHI_TEST(AsyncComputeOptionIsRead)
+ROJO_TEST(AsyncComputeOptionIsRead)
 {
 	const std::array arguments{"--async", "--frames", "3"};
 	const auto       options = ParseOptions(arguments);
-	RHI_ASSERT(options.has_value() && options->splats.asyncCompute && options->frames == 3);
-	RHI_ASSERT(!ParseOptions({})->splats.asyncCompute);
-	RHI_ASSERT(kUsage.find("--async") != std::string_view::npos);
+	ROJO_ASSERT(options.has_value() && options->splats.asyncCompute && options->frames == 3);
+	ROJO_ASSERT(!ParseOptions({})->splats.asyncCompute);
+	ROJO_ASSERT(kUsage.find("--async") != std::string_view::npos);
 	return true;
 }
 
 // The checkbox is below the sort's shaders, and offered with the GPU sort of the sorting techniques only.
-RHI_TEST(AsyncComputeCheckbox)
+ROJO_TEST(AsyncComputeCheckbox)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device       &device = test.device;
 	SplatSettings settings;
 	Ui            ui(device, nullptr, {}, true);
@@ -499,12 +499,12 @@ RHI_TEST(AsyncComputeCheckbox)
 	constexpr float kY = 337.0f + 4 * kRow;        // Two rows of technique sliders lower with transmittance
 
 	click(kX, kY);
-	RHI_ASSERT(settings.asyncCompute);
+	ROJO_ASSERT(settings.asyncCompute);
 	click(kX, kY);
-	RHI_ASSERT(!settings.asyncCompute);
+	ROJO_ASSERT(!settings.asyncCompute);
 	settings.technique = SplatTechnique::TransmittanceCulling;
 	click(kX, kY + 2 * kRow);
-	RHI_ASSERT(settings.asyncCompute);
+	ROJO_ASSERT(settings.asyncCompute);
 
 	// Every row where it could be
 	for (const auto &[technique, sort] : {std::pair{SplatTechnique::Hardware, SortDevice::Cpu}, std::pair{SplatTechnique::ComputeRaster, SortDevice::Gpu}})
@@ -513,52 +513,52 @@ RHI_TEST(AsyncComputeCheckbox)
 		{
 			settings = {.technique = technique, .sort = sort};
 			click(kX, 337.0f + row * kRow);
-			RHI_ASSERT(!settings.asyncCompute);
+			ROJO_ASSERT(!settings.asyncCompute);
 		}
 	}
 	return true;
 }
 
 // A capture with --async draws one frame more than it was asked for, which has to be countable.
-RHI_TEST(AsyncComputeLeavesRoomForTheExtraFrame)
+ROJO_TEST(AsyncComputeLeavesRoomForTheExtraFrame)
 {
 	const std::array most{"--frames", "4294967294"};
 	const std::array tooMany{"--frames", "4294967295"};
 	const auto       options = ParseOptions(most);
-	RHI_ASSERT(options.has_value() && options->frames == UINT32_MAX - 1);
-	RHI_ASSERT(!ParseOptions(tooMany).has_value());
+	ROJO_ASSERT(options.has_value() && options->frames == UINT32_MAX - 1);
+	ROJO_ASSERT(!ParseOptions(tooMany).has_value());
 	return true;
 }
 
 // A second AddSlot makes nothing, unless RemoveSlot took the slot away in between.
-RHI_TEST(AsyncComputeSecondSlotIsAddedOnce)
+ROJO_TEST(AsyncComputeSecondSlotIsAddedOnce)
 {
 	Messages messages;
 	{
 		TestDevice test(2);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device    &device        = test.device;
 		auto       precompute    = msplat::rojo::SplatPrecompute::Create(device, 100).value();
 		auto       transmittance = msplat::rojo::TransmittanceRaster::Create(device, kColorFormat).value();
 		const auto made          = [&](auto &pass) {
 			const uint64_t before = device.counters().gpuAllocations;
-			RHI_ASSERT(pass.AddSlot(device).has_value());
+			ROJO_ASSERT(pass.AddSlot(device).has_value());
 			const uint64_t first = device.counters().gpuAllocations - before;
-			RHI_ASSERT(pass.AddSlot(device).has_value());
-			RHI_ASSERT(first > 0);
-			RHI_ASSERT_EQ(first, device.counters().gpuAllocations - before);
+			ROJO_ASSERT(pass.AddSlot(device).has_value());
+			ROJO_ASSERT(first > 0);
+			ROJO_ASSERT_EQ(first, device.counters().gpuAllocations - before);
 			// A removed slot can be made anew
 			pass.RemoveSlot(device);
-			RHI_ASSERT(pass.AddSlot(device).has_value());
-			RHI_ASSERT_EQ(2 * first, device.counters().gpuAllocations - before);
+			ROJO_ASSERT(pass.AddSlot(device).has_value());
+			ROJO_ASSERT_EQ(2 * first, device.counters().gpuAllocations - before);
 			return true;
 		};
 		const bool once = made(precompute) && made(transmittance);
 		precompute.Destroy(device);
 		transmittance.Destroy(device);
-		RHI_ASSERT(once);
+		ROJO_ASSERT(once);
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return true;
 }
 
@@ -636,13 +636,13 @@ Image SecondImage(Device &device, const std::array<Prepared, 2> &frames, bool as
 }        // namespace
 
 // Each change alone makes the last result unfit: the frame after it draws itself, as a synchronous one does.
-RHI_TEST(AsyncComputeDrawsItsOwnFrameAfterEachKindOfChange)
+ROJO_TEST(AsyncComputeDrawsItsOwnFrameAfterEachKindOfChange)
 {
 	Messages messages;
 	bool     same = true;
 	{
 		TestDevice test(2);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device                                                &device = test.device;
 		Scenes                                                 scenes(device);
 		const msplat::engine::SplatSoA                         splats = Cloud(200, 4);        // As many as in `scenes.scene`
@@ -666,24 +666,24 @@ RHI_TEST(AsyncComputeDrawsItsOwnFrameAfterEachKindOfChange)
 		}
 #ifndef MSPLAT_ROJO_NULL
 		// Without a change the second frame shows the first, so the comparison can tell
-		RHI_ASSERT(SecondImage(device, {first, first}, true) != SecondImage(device, {first, first}, false));
+		ROJO_ASSERT(SecondImage(device, {first, first}, true) != SecondImage(device, {first, first}, false));
 #endif
 		alike.Destroy(device);
 		scenes.Destroy(device);
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return same;
 }
 
 #ifdef MSPLAT_ROJO_NULL
 // A fence of the second slot cannot be made: the fence table is full, with room for none or one. The null
 // backend's fences hold no memory, so the table can be filled; the validation tracker is off, as for buffers.
-RHI_TEST(AsyncComputeKeepsNothingWhenItsFencesCannotBeMade)
+ROJO_TEST(AsyncComputeKeepsNothingWhenItsFencesCannotBeMade)
 {
 	Messages messages;
 	{
 		TestDevice test(2, false, false);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Device       &device = test.device;
 		Scenes        scenes(device);
 		SplatRenderer renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
@@ -710,16 +710,16 @@ RHI_TEST(AsyncComputeKeepsNothingWhenItsFencesCannotBeMade)
 		for (size_t room = 0; room < 2; ++room)
 		{
 			giveBack(room);
-			RHI_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
+			ROJO_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
 			GiveBackViews(device);
-			RHI_ASSERT_EQ(room, fill());
+			ROJO_ASSERT_EQ(room, fill());
 		}
 
 		giveBack(2);
 		const uint64_t before = device.counters().gpuAllocations;
-		RHI_ASSERT(renderer.Resize(device, kSmall, Async()).has_value());
+		ROJO_ASSERT(renderer.Resize(device, kSmall, Async()).has_value());
 		// The whole second slot is made, so the failed calls left no part of it
-		RHI_ASSERT_EQ(uint64_t(5), device.counters().gpuAllocations - before);
+		ROJO_ASSERT_EQ(uint64_t(5), device.counters().gpuAllocations - before);
 		const std::array frames{Frame{.settings = Async()}, Frame{.settings = Async()}};
 		giveBack(1);        // For RunFrames' own fence
 		RunFrames(device, renderer, scenes, frames);
@@ -727,7 +727,7 @@ RHI_TEST(AsyncComputeKeepsNothingWhenItsFencesCannotBeMade)
 		scenes.Destroy(device);
 		giveBack(fillers.size());
 	}
-	RHI_ASSERT(messages.all.empty());
+	ROJO_ASSERT(messages.all.empty());
 	return true;
 }
 #endif

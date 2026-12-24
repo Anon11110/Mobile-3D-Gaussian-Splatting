@@ -18,25 +18,25 @@ static_assert(sizeof(SquaresRoot) == 16);
 
 }        // namespace
 
-RHI_TEST(ComputeShaderWritesBuffer)
+ROJO_TEST(ComputeShaderWritesBuffer)
 {
 	constexpr uint32_t kCount = 1000;
 	constexpr uint64_t kBytes = kCount * sizeof(uint32_t);
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	auto library = device.loadShaderLibrary(embedded::kTestSquaresLibrary, "squares");
-	RHI_ASSERT(library.has_value());
+	ROJO_ASSERT(library.has_value());
 	auto pipeline = device.createPipeline(ComputePipelineDesc{.compute = {*library, "squares"}, .label = "squares"});
-	RHI_ASSERT(pipeline.has_value());
+	ROJO_ASSERT(pipeline.has_value());
 	auto values = device.createBuffer({.size = kBytes, .usage = BufferUsage::ShaderWrite, .label = "values"});
-	RHI_ASSERT(values.has_value());
+	ROJO_ASSERT(values.has_value());
 	auto readback = device.createBuffer({.size = kBytes, .memory = Memory::Readback, .label = "readback"});
-	RHI_ASSERT(readback.has_value());
+	ROJO_ASSERT(readback.has_value());
 	auto fence = device.createFence(0, "done");
-	RHI_ASSERT(fence.has_value());
+	ROJO_ASSERT(fence.has_value());
 
 	device.beginFrame();
 	CommandList list = device.acquireCommandList(QueueType::Graphics, "squares");
@@ -53,7 +53,7 @@ RHI_TEST(ComputeShaderWritesBuffer)
 	std::memcpy(output.data(), device.cpuPointer(*readback), kBytes);
 	for (uint32_t i = 0; i < kCount; ++i)
 	{
-		RHI_ASSERT_EQ(i * i, output[i]);
+		ROJO_ASSERT_EQ(i * i, output[i]);
 	}
 #endif
 
@@ -65,21 +65,21 @@ RHI_TEST(ComputeShaderWritesBuffer)
 	return true;
 }
 
-RHI_TEST(RenderPassClearsTexture)
+ROJO_TEST(RenderPassClearsTexture)
 {
 	constexpr uint32_t kSize     = 64;        // 256-byte rows, the copy pitch alignment
 	constexpr uint32_t kRowPitch = kSize * 4;
 
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Device &device = test.device;
 
 	auto target = device.createTexture({.format = Format::RGBA8Unorm, .extent = {kSize, kSize, 1}, .usage = TextureUsage::RenderTarget, .label = "target"});
-	RHI_ASSERT(target.has_value());
+	ROJO_ASSERT(target.has_value());
 	auto readback = device.createBuffer({.size = kRowPitch * kSize, .memory = Memory::Readback, .label = "readback"});
-	RHI_ASSERT(readback.has_value());
+	ROJO_ASSERT(readback.has_value());
 	auto fence = device.createFence(0, "done");
-	RHI_ASSERT(fence.has_value());
+	ROJO_ASSERT(fence.has_value());
 
 	device.beginFrame();
 	CommandList      list = device.acquireCommandList(QueueType::Graphics, "clear");
@@ -97,10 +97,10 @@ RHI_TEST(RenderPassClearsTexture)
 	const auto *pixels = reinterpret_cast<const uint8_t *>(device.cpuPointer(*readback));
 	for (uint32_t i = 0; i < kSize * kSize; ++i)
 	{
-		RHI_ASSERT_EQ(255, int(pixels[i * 4 + 0]));
-		RHI_ASSERT_EQ(0, int(pixels[i * 4 + 1]));
-		RHI_ASSERT_EQ(51, int(pixels[i * 4 + 2]));
-		RHI_ASSERT_EQ(255, int(pixels[i * 4 + 3]));
+		ROJO_ASSERT_EQ(255, int(pixels[i * 4 + 0]));
+		ROJO_ASSERT_EQ(0, int(pixels[i * 4 + 1]));
+		ROJO_ASSERT_EQ(51, int(pixels[i * 4 + 2]));
+		ROJO_ASSERT_EQ(255, int(pixels[i * 4 + 3]));
 	}
 #endif
 

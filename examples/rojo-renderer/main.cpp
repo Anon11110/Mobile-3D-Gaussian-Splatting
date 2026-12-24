@@ -79,7 +79,7 @@ void Run(const Options &options, std::vector<Model> loaded)
 
 int main(int argc, char **argv)
 {
-	rhi::test::disable_failure_dialogs();
+	msplat::test::disable_failure_dialogs();
 
 	const std::expected<Options, std::string> options = ParseOptions({argv + 1, argv + argc});
 	if (!options)

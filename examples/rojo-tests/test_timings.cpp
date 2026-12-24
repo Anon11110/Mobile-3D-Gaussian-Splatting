@@ -171,7 +171,7 @@ bool RenderOne(TestDevice &test, SplatRenderer &renderer, const SplatScene &scen
 }        // namespace
 
 // Outermost scopes in the order given. A scope's share begins where those before it end.
-RHI_TEST(TimingsShareOverlapOnce)
+ROJO_TEST(TimingsShareOverlapOnce)
 {
 	const std::array scopes{
 	    Scope("a", 10, 4),                 // 10..14: 4
@@ -181,94 +181,94 @@ RHI_TEST(TimingsShareOverlapOnce)
 	    Scope("d", 18, 1)};                // 18..19: 1
 	QueueEnds ends{};
 	// The queue's span is 10..19
-	RHI_ASSERT(Same({{"a", 4}, {"b", 3}, {"c", 0}, {"d", 1}, {"total", 9}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"a", 4}, {"b", 3}, {"c", 0}, {"d", 1}, {"total", 9}}, AttributeScopes(scopes, ends)));
 
 	// The next frame has other scopes, and begins before d ended at 19
 	const std::array next{Scope("x", 18, 3),         // 18..21, of which 19..21 is new: 2
 	                      Scope("y", 25, 2)};        // 2
 	// The span of this frame is 18..27
-	RHI_ASSERT(Same({{"x", 2}, {"y", 2}, {"total", 9}}, AttributeScopes(next, ends)));
+	ROJO_ASSERT(Same({{"x", 2}, {"y", 2}, {"total", 9}}, AttributeScopes(next, ends)));
 	return true;
 }
 
-RHI_TEST(TimingsNestedScopesStayInTheirParent)
+ROJO_TEST(TimingsNestedScopesStayInTheirParent)
 {
 	const std::array scopes{Scope("culling", 10, 10), Scope("chunk", 10, 3, 1), Scope("mark", 14, 2, 1), Scope("chunk", 17, 3, 1), Scope("splats", 20, 5)};
 	QueueEnds        ends{};
-	RHI_ASSERT(Same({{"culling", 10}, {"splats", 5}, {"total", 15}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"culling", 10}, {"splats", 5}, {"total", 15}}, AttributeScopes(scopes, ends)));
 	return true;
 }
 
 // A scope that ends before one ahead of it moves neither the latest end nor the end of the span back.
-RHI_TEST(TimingsKeepTheLatestEnd)
+ROJO_TEST(TimingsKeepTheLatestEnd)
 {
 	// c ends before b does, so d adds only 17..18
 	const std::array scopes{Scope("b", 12, 5), Scope("c", 13, 3), Scope("d", 16, 2)};
 	QueueEnds        ends{};
-	RHI_ASSERT(Same({{"b", 5}, {"c", 0}, {"d", 1}, {"total", 6}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"b", 5}, {"c", 0}, {"d", 1}, {"total", 6}}, AttributeScopes(scopes, ends)));
 
 	const std::array overlapped{Scope("a", 10, 10), Scope("b", 12, 3)};
 	ends = {};
-	RHI_ASSERT(Same({{"a", 10}, {"b", 0}, {"total", 10}}, AttributeScopes(overlapped, ends)));
+	ROJO_ASSERT(Same({{"a", 10}, {"b", 0}, {"total", 10}}, AttributeScopes(overlapped, ends)));
 
 	const std::array nested{Scope("a", 10, 10), Scope("child", 12, 3, 1)};
 	ends = {};
-	RHI_ASSERT(Same({{"a", 10}, {"total", 10}}, AttributeScopes(nested, ends)));
+	ROJO_ASSERT(Same({{"a", 10}, {"total", 10}}, AttributeScopes(nested, ends)));
 	return true;
 }
 
-RHI_TEST(TimingsAddUpOneLabel)
+ROJO_TEST(TimingsAddUpOneLabel)
 {
 	const std::array scopes{Scope("sort", 10, 1), Scope("other", 11, 1), Scope("sort", 12, 2)};
 	QueueEnds        ends{};
-	RHI_ASSERT(Same({{"sort", 3}, {"other", 1}, {"total", 4}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"sort", 3}, {"other", 1}, {"total", 4}}, AttributeScopes(scopes, ends)));
 	return true;
 }
 
 // A scope without a time reports zero in both fields, and counts for nothing. An empty pass has a begin.
-RHI_TEST(TimingsScopesThatReportZero)
+ROJO_TEST(TimingsScopesThatReportZero)
 {
 	const std::array scopes{Scope("untimed", 0, 0), Scope("work", 10, 2), Scope("empty pass", 15, 0)};
 	QueueEnds        ends{};
-	RHI_ASSERT(Same({{"untimed", 0}, {"work", 2}, {"empty pass", 0}, {"total", 5}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"untimed", 0}, {"work", 2}, {"empty pass", 0}, {"total", 5}}, AttributeScopes(scopes, ends)));
 
 	const std::array none{Scope("precompute", 0, 0), Scope("sort", 0, 0)};
-	RHI_ASSERT(Same({{"precompute", 0}, {"sort", 0}, {"total", 0}}, AttributeScopes(none, ends)));
+	ROJO_ASSERT(Same({{"precompute", 0}, {"sort", 0}, {"total", 0}}, AttributeScopes(none, ends)));
 	return true;
 }
 
-RHI_TEST(TimingsOfAnEmptySpan)
+ROJO_TEST(TimingsOfAnEmptySpan)
 {
 	QueueEnds ends{5.0, 0.0, 0.0};
-	RHI_ASSERT(AttributeScopes({}, ends).empty());
-	RHI_ASSERT_EQ(5.0, ends[0]);
+	ROJO_ASSERT(AttributeScopes({}, ends).empty());
+	ROJO_ASSERT_EQ(5.0, ends[0]);
 	return true;
 }
 
 // Each queue has its own clock.
-RHI_TEST(TimingsKeepQueuesApart)
+ROJO_TEST(TimingsKeepQueuesApart)
 {
 	const std::array scopes{Scope("a", 100, 4), Scope("b", 1, 10, 0, QueueType::Compute), Scope("c", 2, 12, 0, QueueType::Compute)};
 	QueueEnds        ends{};
-	RHI_ASSERT(Same({{"a", 4}, {"b (compute)", 10}, {"c (compute)", 3}, {"total", 4}, {"total (compute)", 13}}, AttributeScopes(scopes, ends)));
+	ROJO_ASSERT(Same({{"a", 4}, {"b (compute)", 10}, {"c (compute)", 3}, {"total", 4}, {"total (compute)", 13}}, AttributeScopes(scopes, ends)));
 	return true;
 }
 
-RHI_TEST(TimingsAverageOverHalfASecond)
+ROJO_TEST(TimingsAverageOverHalfASecond)
 {
 	TimingAverage average;
-	RHI_ASSERT(Same({{"a", 2}}, average.Add({{"a", 2}}, 0.125)));
+	ROJO_ASSERT(Same({{"a", 2}}, average.Add({{"a", 2}}, 0.125)));
 	// A quarter of a second is half the way
-	RHI_ASSERT(Same({{"a", 4}}, average.Add({{"a", 6}}, 0.25)));
+	ROJO_ASSERT(Same({{"a", 4}}, average.Add({{"a", 6}}, 0.25)));
 	// Half a second or more is all of it
-	RHI_ASSERT(Same({{"a", 1}}, average.Add({{"a", 1}}, 3.0)));
+	ROJO_ASSERT(Same({{"a", 1}}, average.Add({{"a", 1}}, 3.0)));
 	// Other scopes start over
-	RHI_ASSERT(Same({{"a", 9}, {"b", 9}}, average.Add({{"a", 9}, {"b", 9}}, 0.01)));
-	RHI_ASSERT(Same({{"b", 5}, {"a", 5}}, average.Add({{"b", 5}, {"a", 5}}, 0.01)));
+	ROJO_ASSERT(Same({{"a", 9}, {"b", 9}}, average.Add({{"a", 9}, {"b", 9}}, 0.01)));
+	ROJO_ASSERT(Same({{"b", 5}, {"a", 5}}, average.Add({{"b", 5}, {"a", 5}}, 0.01)));
 	return true;
 }
 
-RHI_TEST(TimingsReportMediansAfterTheWarmUp)
+ROJO_TEST(TimingsReportMediansAfterTheWarmUp)
 {
 	std::vector<std::vector<TimeLine>> frames(kWarmUpFrames, {{"a", 100}, {"total", 100}});
 	frames.push_back({{"a", 1}, {"total", 2}});
@@ -287,30 +287,30 @@ RHI_TEST(TimingsReportMediansAfterTheWarmUp)
 	}
 	// A run of no more than the warm-up keeps every frame; the median of two is their mean
 	const std::vector<std::vector<TimeLine>> two{{{"a", 1}}, {{"a", 4}}};
-	RHI_ASSERT(MedianReport(two) == "GPU times, median ms of 2 frames after 0 left out\n" + FormatLine({"a", 2.5}) + "\n");
-	RHI_ASSERT(MedianReport({}) == "GPU times: no frame reported any\n");
+	ROJO_ASSERT(MedianReport(two) == "GPU times, median ms of 2 frames after 0 left out\n" + FormatLine({"a", 2.5}) + "\n");
+	ROJO_ASSERT(MedianReport({}) == "GPU times: no frame reported any\n");
 	// As many frames as the warm-up are all kept
 	const std::vector<std::vector<TimeLine>> warmUp(kWarmUpFrames, {{"a", 4}});
-	RHI_ASSERT(MedianReport(warmUp) == "GPU times, median ms of 10 frames after 0 left out\n" + FormatLine({"a", 4}) + "\n");
-	RHI_ASSERT(FormatLine({"sort", 1.5}) == "sort                       1.500 ms");
+	ROJO_ASSERT(MedianReport(warmUp) == "GPU times, median ms of 10 frames after 0 left out\n" + FormatLine({"a", 4}) + "\n");
+	ROJO_ASSERT(FormatLine({"sort", 1.5}) == "sort                       1.500 ms");
 	return true;
 }
 
-RHI_TEST(TimingsOptionIsRead)
+ROJO_TEST(TimingsOptionIsRead)
 {
 	const std::array arguments{"--timings", "--frames", "3"};
 	const auto       options = ParseOptions(arguments);
-	RHI_ASSERT(options.has_value() && options->timings && options->frames == 3);
-	RHI_ASSERT(!ParseOptions({})->timings);
-	RHI_ASSERT(kUsage.find("--timings") != std::string_view::npos);
+	ROJO_ASSERT(options.has_value() && options->timings && options->frames == 3);
+	ROJO_ASSERT(!ParseOptions({})->timings);
+	ROJO_ASSERT(kUsage.find("--timings") != std::string_view::npos);
 	return true;
 }
 
 // Every technique and sort records its passes, once each.
-RHI_TEST(TimingsNameThePassesOfEveryTechnique)
+ROJO_TEST(TimingsNameThePassesOfEveryTechnique)
 {
 	TestDevice test(2, true);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const msplat::engine::SplatSoA splats   = Splats(3000);
 	SplatScene                     scene    = SplatScene::Create(test.device, splats).value();
 	SplatRenderer                  renderer = SplatRenderer::Create(test.device, splats.numSplats, kColorFormat).value();
@@ -362,10 +362,10 @@ RHI_TEST(TimingsNameThePassesOfEveryTechnique)
 	return ok;
 }
 
-RHI_TEST(TimingsAreEmptyWithoutScopeTimings)
+ROJO_TEST(TimingsAreEmptyWithoutScopeTimings)
 {
 	TestDevice test(2, false);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const msplat::engine::SplatSoA splats   = Splats(100);
 	SplatScene                     scene    = SplatScene::Create(test.device, splats).value();
 	SplatRenderer                  renderer = SplatRenderer::Create(test.device, splats.numSplats, kColorFormat).value();
@@ -373,7 +373,7 @@ RHI_TEST(TimingsAreEmptyWithoutScopeTimings)
 	const bool                     rendered = RenderOne(test, renderer, scene, {}, run);
 	renderer.Destroy(test.device);
 	scene.Destroy(test.device);
-	RHI_ASSERT(rendered && run.scopes.empty() && run.lines.empty());
+	ROJO_ASSERT(rendered && run.scopes.empty() && run.lines.empty());
 	return true;
 }
 
@@ -425,13 +425,13 @@ bool Has(const std::string &text, std::string_view part)
 }        // namespace
 
 // A capture reads every frame, the ones in flight at its end too, and prints every pass and the panel's.
-RHI_TEST(TimingsOfACaptureArePrinted)
+ROJO_TEST(TimingsOfACaptureArePrinted)
 {
 	const msplat::engine::SplatSoA splats = Splats(3000);
 	for (uint32_t framesInFlight : {2u, 3u})
 	{
 		TestDevice test(framesInFlight, true);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		Options options;
 		options.timings          = true;
 		options.ui               = true;
@@ -439,44 +439,44 @@ RHI_TEST(TimingsOfACaptureArePrinted)
 		options.splats.technique = SplatTechnique::ComputeRaster;
 
 		const Captured captured = Capture(test, splats, options);
-		RHI_ASSERT(captured.drawn);
+		ROJO_ASSERT(captured.drawn);
 		const std::string &text = captured.printed;
-		RHI_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
+		ROJO_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
 		for (const char *label : {"precompute ", "depth sort ", "tile sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
 		{
-			RHI_ASSERT(Has(text, std::string("\n") + label));
+			ROJO_ASSERT(Has(text, std::string("\n") + label));
 		}
 		// Every frame had every pass, and the CPU sorted nothing
-		RHI_ASSERT(text.find("(in ") == std::string::npos);
-		RHI_ASSERT(text.find("CPU") == std::string::npos);
+		ROJO_ASSERT(text.find("(in ") == std::string::npos);
+		ROJO_ASSERT(text.find("CPU") == std::string::npos);
 	}
 	return true;
 }
 
 // The CPU's times are those of the frames recorded, so one frame is enough for them.
-RHI_TEST(TimingsOfACaptureWithTheCpuSortArePrinted)
+ROJO_TEST(TimingsOfACaptureWithTheCpuSortArePrinted)
 {
 	TestDevice test(2, true);
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	Options options;
 	options.timings     = true;
 	options.frames      = 1;
 	options.splats.sort = SortDevice::Cpu;
 
 	const Captured captured = Capture(test, Splats(3000), options);
-	RHI_ASSERT(captured.drawn);
+	ROJO_ASSERT(captured.drawn);
 	const std::string &text = captured.printed;
-	RHI_ASSERT(Has(text, "GPU times, median ms of 1 frames after 0 left out"));
-	RHI_ASSERT(Has(text, "CPU sort times, median ms of 1 frames after 0 left out"));
-	RHI_ASSERT(Has(text, "\nCPU sort, worker "));
-	RHI_ASSERT(Has(text, "\nCPU sort, copy "));
-	RHI_ASSERT(text.find("\ntotal ") < text.find("\nCPU sort, worker "));
+	ROJO_ASSERT(Has(text, "GPU times, median ms of 1 frames after 0 left out"));
+	ROJO_ASSERT(Has(text, "CPU sort times, median ms of 1 frames after 0 left out"));
+	ROJO_ASSERT(Has(text, "\nCPU sort, worker "));
+	ROJO_ASSERT(Has(text, "\nCPU sort, copy "));
+	ROJO_ASSERT(text.find("\ntotal ") < text.find("\nCPU sort, worker "));
 	return true;
 }
 
 // The image of a capture with --ui and --timings on a device that times its scopes has lines that the image
 // from a device that does not has not.
-RHI_TEST(TimingsOfACaptureAreInItsPanel)
+ROJO_TEST(TimingsOfACaptureAreInItsPanel)
 {
 	const msplat::engine::SplatSoA splats = Splats(100);
 	Options                        options;
@@ -488,11 +488,11 @@ RHI_TEST(TimingsOfACaptureAreInItsPanel)
 	for (bool timed : {false, true})
 	{
 		TestDevice test(2, timed);
-		RHI_ASSERT(test.valid);
+		ROJO_ASSERT(test.valid);
 		captured[timed] = Capture(test, splats, options);
-		RHI_ASSERT(captured[timed].drawn);
+		ROJO_ASSERT(captured[timed].drawn);
 	}
-	RHI_ASSERT_EQ(captured[0].image.size(), captured[1].image.size());
+	ROJO_ASSERT_EQ(captured[0].image.size(), captured[1].image.size());
 #ifndef MSPLAT_ROJO_NULL
 	// Text is far from what is under it; the splats of two runs differ by a level at most
 	size_t changed = 0;
@@ -500,17 +500,17 @@ RHI_TEST(TimingsOfACaptureAreInItsPanel)
 	{
 		changed += std::abs(int(uint8_t(captured[0].image[i])) - int(uint8_t(captured[1].image[i]))) > 32;
 	}
-	RHI_ASSERT(changed > 200);
+	ROJO_ASSERT(changed > 200);
 #endif
 	return true;
 }
 
 // The CPU's times are samples of their own: the panel has them while the last recorded frame used the CPU sort,
 // and the report counts them by themselves.
-RHI_TEST(TimingsOfTheCpuSortAreSamplesOfTheirOwn)
+ROJO_TEST(TimingsOfTheCpuSortAreSamplesOfTheirOwn)
 {
 	TestDevice test;        // Without scope timings, so there are no GPU lines
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	const auto lines = [](double sort, double copy) { return std::vector<TimeLine>{{"CPU sort, worker", sort}, {"CPU sort, copy", copy}}; };
 
 	FrameTimings timings(true);
@@ -521,21 +521,21 @@ RHI_TEST(TimingsOfTheCpuSortAreSamplesOfTheirOwn)
 		test.device.endFrame();
 	};
 	frame(msplat::rojo::CpuSortTimes{.sortMs = 3, .copyMs = 1});
-	RHI_ASSERT(Same(lines(3, 1), timings.Shown()));
+	ROJO_ASSERT(Same(lines(3, 1), timings.Shown()));
 	// Half the way, as the GPU's
 	frame(msplat::rojo::CpuSortTimes{.sortMs = 5, .copyMs = 2});
-	RHI_ASSERT(Same(lines(4, 1.5), timings.Shown()));
+	ROJO_ASSERT(Same(lines(4, 1.5), timings.Shown()));
 	// The time of a frame that recorded nothing counts for the next one, which makes it the whole way
 	test.device.beginFrame();
 	timings.Collect(test.device, 0.25);
 	test.device.endFrame();
 	frame(msplat::rojo::CpuSortTimes{.sortMs = 8, .copyMs = 4});
-	RHI_ASSERT(Same(lines(8, 4), timings.Shown()));
+	ROJO_ASSERT(Same(lines(8, 4), timings.Shown()));
 	frame(std::nullopt);
-	RHI_ASSERT(timings.Shown().empty());
+	ROJO_ASSERT(timings.Shown().empty());
 	// Starts over
 	frame(msplat::rojo::CpuSortTimes{.sortMs = 9, .copyMs = 7});
-	RHI_ASSERT(Same(lines(9, 7), timings.Shown()));
+	ROJO_ASSERT(Same(lines(9, 7), timings.Shown()));
 	for (size_t i = 4; i < kWarmUpFrames + 1; ++i)
 	{
 		frame(msplat::rojo::CpuSortTimes{.sortMs = 6, .copyMs = 2});
@@ -557,10 +557,10 @@ RHI_TEST(TimingsOfTheCpuSortAreSamplesOfTheirOwn)
 }
 
 // The panel grows by a line for each, and scrolls once it is taller than its window.
-RHI_TEST(TimingsShowInThePanel)
+ROJO_TEST(TimingsShowInThePanel)
 {
 	TestDevice test;
-	RHI_ASSERT(test.valid);
+	ROJO_ASSERT(test.valid);
 	SplatSettings settings;
 	Ui            ui(test.device, nullptr, {}, true);
 	const auto    frame = [&]() -> const ImGuiWindow    &{
@@ -574,12 +574,12 @@ RHI_TEST(TimingsShowInThePanel)
 	ui.SetTimings({{"precompute", 1}, {"sort", 2}, {"total", 3}});
 	const float three = frame().ContentSize.y;
 	const float line  = ImGui::GetTextLineHeightWithSpacing();
-	RHI_ASSERT(std::abs(three - without - 3 * line) < 0.5f);
+	ROJO_ASSERT(std::abs(three - without - 3 * line) < 0.5f);
 	ui.SetTimings(std::vector<TimeLine>(30, {"pass", 1}));
 	const ImGuiWindow &window = frame();
-	RHI_ASSERT(std::abs(window.ContentSize.y - without - 30 * line) < 0.5f);
-	RHI_ASSERT(window.ScrollbarY);
+	ROJO_ASSERT(std::abs(window.ContentSize.y - without - 30 * line) < 0.5f);
+	ROJO_ASSERT(window.ScrollbarY);
 	ui.SetTimings({});
-	RHI_ASSERT(std::abs(frame().ContentSize.y - without) < 0.5f);
+	ROJO_ASSERT(std::abs(frame().ContentSize.y - without) < 0.5f);
 	return true;
 }
