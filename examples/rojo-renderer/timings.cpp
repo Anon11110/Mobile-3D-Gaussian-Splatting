@@ -32,13 +32,6 @@ double Median(std::vector<double> &values)
 	return values.size() % 2 != 0 ? values[middle] : 0.5 * (values[middle - 1] + values[middle]);
 }
 
-// Passes first, then totals, then what the CPU measured
-int Rank(const std::string &label)
-{
-	return label.starts_with("total") ? 1 : label.starts_with("CPU ") ? 2 :
-	                                                                    0;
-}
-
 }        // namespace
 
 std::vector<TimeLine> AttributeScopes(std::span<const ScopeTiming> scopes, QueueEnds &latestEnds)
@@ -112,11 +105,11 @@ const std::vector<TimeLine> &TimingAverage::Add(const std::vector<TimeLine> &sam
 	return m_lines;
 }
 
-std::string MedianReport(std::span<const std::vector<TimeLine>> frames)
+std::string MedianReport(std::span<const std::vector<TimeLine>> frames, std::string_view what)
 {
 	if (frames.empty())
 	{
-		return "GPU times: no frame reported any\n";
+		return std::format("{}: no frame reported any\n", what);
 	}
 	const size_t skipped = frames.size() > kWarmUpFrames ? kWarmUpFrames : 0;
 	const auto   used    = frames.subspan(skipped);
@@ -129,9 +122,10 @@ std::string MedianReport(std::span<const std::vector<TimeLine>> frames)
 			TimeOf(labels, line.label);
 		}
 	}
-	std::ranges::stable_sort(labels, {}, [](const TimeLine &line) { return Rank(line.label); });
+	// Passes first, then totals
+	std::ranges::stable_sort(labels, {}, [](const TimeLine &line) { return line.label.starts_with("total"); });
 
-	std::string report = std::format("GPU times, median ms of {} frames after {} left out\n", used.size(), skipped);
+	std::string report = std::format("{}, median ms of {} frames after {} left out\n", what, used.size(), skipped);
 	for (TimeLine &line : labels)
 	{
 		std::vector<double> values;
@@ -154,25 +148,42 @@ std::string MedianReport(std::span<const std::vector<TimeLine>> frames)
 	return report;
 }
 
-void FrameTimings::Collect(Device &device, const std::optional<CpuSortTimes> &cpuSort, double seconds)
+void FrameTimings::Collect(Device &device, double seconds)
 {
-	m_cpuSort = cpuSort;
+	m_frameSeconds += seconds;
 	m_seconds += seconds;
 	std::vector<TimeLine> lines = AttributeScopes(device.scopeTimings(), m_latestEnds);
 	if (lines.empty())
 	{
 		return;
 	}
-	if (cpuSort)
-	{
-		lines.push_back({"CPU sort, worker", cpuSort->sortMs});
-		lines.push_back({"CPU sort, copy", cpuSort->copyMs});
-	}
 	m_shown = m_average.Add(lines, std::exchange(m_seconds, 0.0));
 	if (m_keep)
 	{
 		m_frames.push_back(std::move(lines));
 	}
+}
+
+void FrameTimings::Recorded(const std::optional<CpuSortTimes> &cpuSort)
+{
+	std::vector<TimeLine> lines;
+	if (cpuSort)
+	{
+		lines = {{"CPU sort, worker", cpuSort->sortMs}, {"CPU sort, copy", cpuSort->copyMs}};
+	}
+	// No lines start the average over
+	m_cpuShown = m_cpuAverage.Add(lines, std::exchange(m_frameSeconds, 0.0));
+	if (m_keep && cpuSort)
+	{
+		m_cpuFrames.push_back(std::move(lines));
+	}
+}
+
+std::vector<TimeLine> FrameTimings::Shown() const
+{
+	std::vector<TimeLine> shown = m_shown;
+	shown.insert(shown.end(), m_cpuShown.begin(), m_cpuShown.end());
+	return shown;
 }
 
 std::string FrameTimings::Finish(Device &device)
@@ -182,10 +193,15 @@ std::string FrameTimings::Finish(Device &device)
 	for (int i = 0; i < kMaxFramesInFlight; ++i)
 	{
 		device.beginFrame();
-		Collect(device, m_cpuSort, 0.0);
+		Collect(device, 0.0);
 		device.endFrame();
 	}
-	return MedianReport(m_frames);
+	std::string report = MedianReport(m_frames);
+	if (!m_cpuFrames.empty())
+	{
+		report += MedianReport(m_cpuFrames, "CPU sort times");
+	}
+	return report;
 }
 
 }        // namespace msplat::rojo::renderer

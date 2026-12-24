@@ -156,6 +156,10 @@ Result<void> SplatPrecompute::CreateOutputs(Device &device, uint32_t slot)
 
 Result<void> SplatPrecompute::AddSlot(Device &device)
 {
+	if (m_rasterSplats[1].bits != 0)
+	{
+		return {};
+	}
 	return CreateOutputs(device, 1);
 }
 

@@ -250,7 +250,8 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		}
 		else
 		{
-			const std::optional<uint32_t> frames = ParseCount(value, UINT32_MAX);
+			// A capture may draw one frame more than it was asked for
+			const std::optional<uint32_t> frames = ParseCount(value, UINT32_MAX - 1);
 			valid                                = frames.has_value();
 			options.frames                       = frames.value_or(0);
 		}

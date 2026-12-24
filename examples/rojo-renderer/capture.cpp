@@ -62,9 +62,10 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 			break;
 		}
 		device.beginFrame();
-		timings.Collect(device, renderer.CpuTimes(), 1.0 / 60.0);
+		timings.Collect(device, 1.0 / 60.0);
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "capture");
 		RecordSplats(device, list, renderer, scene, camera, target, extent, settings);
+		timings.Recorded(renderer.CpuTimes());
 		if (ui)
 		{
 			ui->Record(list, target, extent);

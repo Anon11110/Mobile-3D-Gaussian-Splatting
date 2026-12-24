@@ -198,7 +198,10 @@ struct Frames
 		list.barrier({}, {}, toCopy);
 		list.copyTextureToBuffer(targets.back(), {.extent = {kExtent.width, kExtent.height, 1}}, images.back(), {.rowPitch = kRowPitch});
 		recorded();
-		Submit(device, list, fence, ++frame);
+		list.end();
+		device.queue(QueueType::Graphics).submit(std::array{list}, {}, std::array{FenceValue{fence, ++frame}});
+		splats.JoinCompute(device);        // Nothing without asyncCompute
+		device.endFrame();
 		return images.size() - 1;
 	}
 	size_t Draw(SplatRenderer &splats, const SplatScene &scene, const SplatSettings &settings)
@@ -311,6 +314,32 @@ struct TempDirectory
 			file.write(reinterpret_cast<const char *>(bytes), sizeof(bytes));
 		}
 		return path / name;
+	}
+};
+
+// Collects the warnings and errors of the devices that exist while this does. With validation on,
+// destroyDevice warns about every object still alive.
+struct Warnings
+{
+	std::vector<std::string> all;
+
+	Warnings()
+	{
+		setMessageCallback(
+		    [](MessageSeverity severity, std::string_view message, void *user) {
+			    if (severity != MessageSeverity::Info)
+			    {
+				    std::cerr << message << std::endl;
+				    static_cast<std::vector<std::string> *>(user)->emplace_back(message);
+			    }
+		    },
+		    &all);
+	}
+	Warnings(const Warnings &)            = delete;
+	Warnings &operator=(const Warnings &) = delete;
+	~Warnings()
+	{
+		setMessageCallback(nullptr, nullptr);
 	}
 };
 
@@ -429,6 +458,47 @@ RHI_TEST(RojoModelsLimitTheSumOfTheirSplats)
 	const auto scene = SplatScene::Create(test.device, models);
 	RHI_ASSERT(!scene.has_value());
 	RHI_ASSERT(scene.error().message.find(std::to_string(16ull * splats.numSplats)) != std::string::npos);
+	return true;
+}
+
+// The models' counts are added up without wrapping, against the limit of the highest SH degree among them. The
+// models claim splats and hold none: the limit is checked before any is read.
+RHI_TEST(RojoModelsCheckTheLimitBeforeReadingAnySplat)
+{
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	const auto claim = [](uint32_t count, uint32_t shDegree) {
+		SplatSoA splats;
+		splats.numSplats = count;
+		splats.shDegree  = shDegree;
+		return splats;
+	};
+	const auto refused = [&](std::span<const SplatModel> models, uint64_t total, uint32_t shDegree) {
+		const auto scene = SplatScene::Create(test.device, models);
+		RHI_ASSERT(!scene.has_value());
+		const std::string &message = scene.error().message;
+		if (message.find(std::format("{} splats", total)) == std::string::npos || message.find(std::format("SH degree {}", shDegree)) == std::string::npos)
+		{
+			std::cerr << message << std::endl;
+			return false;
+		}
+		return true;
+	};
+
+	// 2 to the 32 in all
+	const SplatSoA                quarter = claim(1u << 30, 0);
+	const std::vector<SplatModel> four(4, SplatModel{&quarter});
+	RHI_ASSERT(refused(four, 1ull << 32, 0));
+
+	// One more than the limit of degree 3, the first model being of degree 0
+	const uint32_t low = SplatPrecompute::MaxSplats(test.device, 3);
+	// Where the two limits are one, the degree makes no difference to what is refused
+	if (low < SplatPrecompute::MaxSplats(test.device, 0))
+	{
+		const SplatSoA                first = claim(1, 0), second = claim(low, 3);
+		const std::vector<SplatModel> two{{&first}, {&second}};
+		RHI_ASSERT(refused(two, uint64_t(low) + 1, 3));
+	}
 	return true;
 }
 
@@ -695,5 +765,131 @@ RHI_TEST(RojoModelsStayWhenAChangeFails)
 	RHI_ASSERT(models->Apply(device, kExtent, settings));
 	RHI_ASSERT(models->Message().empty() && models->Scene().Count() == 800);
 	models->Destroy(device);
+	return true;
+}
+
+// Loading, removing and a change that fails: every object is destroyed by the time the device is.
+RHI_TEST(RojoModelsLeakNothing)
+{
+	const TempDirectory directory;
+	const auto          fileB = directory.Splats("b.splat", 50, 2);
+	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 30, 1));
+	RHI_ASSERT(a.has_value());
+	const SplatSettings settings{.technique = SplatTechnique::ComputeRaster};        // Its textures need views
+
+	Warnings warnings;
+	{
+		TestDevice test;
+		RHI_ASSERT(test.valid);
+		Device &device = test.device;
+		auto    models = SceneModels::Create(device, {*a});
+		RHI_ASSERT(models.has_value());
+		models->RequestLoad(fileB);
+		RHI_ASSERT(models->Apply(device, kExtent, settings));
+		models->RequestRemove(0);
+		RHI_ASSERT(models->Apply(device, kExtent, settings));
+
+		const std::vector<IndexRange> taken = TakeViews(device);
+		models->RequestLoad(fileB);
+		const bool replaced = models->Apply(device, kExtent, settings);
+		GiveBackViews(device, taken);
+		RHI_ASSERT(!replaced);
+		models->Destroy(device);
+	}
+	RHI_ASSERT(warnings.all.empty());
+	return true;
+}
+
+#ifdef MSPLAT_ROJO_NULL
+// A change that fails for want of buffers, wherever it does, gives back those it made. The buffer table is
+// filled but for `room` slots, which only the null backend's buffers are cheap enough for, with the validation
+// tracker off.
+RHI_TEST(RojoModelsGiveBackWhatAFailedChangeMade)
+{
+	const TempDirectory directory;
+	const auto          fileB = directory.Splats("b.splat", 50, 2);
+	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 30, 1));
+	RHI_ASSERT(a.has_value());
+	const SplatSettings settings{.sort = SortDevice::Cpu};        // The new renderer's Resize makes buffers too
+
+	TestDevice test(2, false, false);
+	RHI_ASSERT(test.valid);
+	Device &device = test.device;
+	auto    models = SceneModels::Create(device, {*a});
+	RHI_ASSERT(models.has_value());
+
+	BufferTable table(device);
+	table.Fill();
+	size_t room     = 0;
+	bool   replaced = false;
+	for (; !replaced && room < 100; ++room)
+	{
+		table.GiveBack(room);
+		models->RequestLoad(fileB);
+		replaced = models->Apply(device, kExtent, settings);
+		GiveBackViews(device);
+		if (!replaced)
+		{
+			RHI_ASSERT_EQ(room, table.Fill());
+		}
+	}
+	// Room for a scene, a renderer and the CPU sort, and no less: the failures were at every step
+	RHI_ASSERT(replaced && room > 10);
+	table.GiveBack(table.Size());
+	models->Destroy(device);
+	return true;
+}
+#endif
+
+// The scene and the renderer are replaced while frames of the old ones are on both queues.
+RHI_TEST(RojoModelsAreReplacedWithComputeFramesInFlight)
+{
+	const TempDirectory directory;
+	const auto          fileB = directory.Splats("b.splat", 500, 2);
+	const auto          a     = renderer::LoadModel(directory.Splats("a.splat", 300, 1));
+	const auto          b     = renderer::LoadModel(fileB);
+	RHI_ASSERT(a.has_value() && b.has_value());
+
+	for (SplatTechnique technique : {SplatTechnique::Hardware, SplatTechnique::TransmittanceCulling})
+	{
+		const SplatSettings        async{.technique = technique, .asyncCompute = true};
+		const SplatSettings        synchronous{.technique = technique};
+		const std::vector<uint8_t> before = DrawAlone(std::vector<SplatModel>{{a->splats.get()}}, synchronous);
+		const std::vector<uint8_t> after  = DrawAlone(std::vector<SplatModel>{{a->splats.get()}, {b->splats.get()}}, synchronous);
+
+		Warnings warnings;
+		{
+			Frames frames;
+			RHI_ASSERT(frames.test.valid);
+			Device &device = frames.test.device;
+			auto    models = SceneModels::Create(device, {*a});
+			RHI_ASSERT(models.has_value());
+
+			std::vector<size_t> images;
+			for (int frame = 0; frame < 8; ++frame)
+			{
+				if (frame == 4)
+				{
+					models->RequestLoad(fileB);
+				}
+				if (!models->Apply(device, kExtent, async))
+				{
+					RHI_ASSERT(models->Renderer().Resize(device, kExtent, async).has_value());
+				}
+				images.push_back(frames.Draw(models->Renderer(), models->Scene(), async));
+			}
+			frames.Wait();
+			RHI_ASSERT_EQ(uint32_t(800), models->Scene().Count());
+#ifndef MSPLAT_ROJO_NULL
+			RHI_ASSERT(Difference(before, after).second > 1000);
+			for (size_t frame = 0; frame < images.size(); ++frame)
+			{
+				RHI_ASSERT(Difference(frames.Image(images[frame]), frame < 4 ? before : after).first == 0);
+			}
+#endif
+			models->Destroy(device);
+		}
+		RHI_ASSERT(warnings.all.empty());
+	}
 	return true;
 }

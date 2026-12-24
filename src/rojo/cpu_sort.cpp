@@ -29,17 +29,20 @@ constexpr uint32_t kRingSize = 3;
 // Whether the depths under `view` never go down along `order`, so that it is farthest first. The sorter computes
 // them with the same function. The tolerance covers a compiler that rounds the two differently: such an error
 // grows with the terms that add up to the depth, which can be much larger than the depth itself.
+// Terms of one sign can add up past float's range. Such an infinite depth counts as the largest float, so that the
+// tolerance holds there too, and the terms' magnitudes are added in double, so that it stays finite.
 bool IsFarthestFirst(std::span<const uint32_t> order, const SplatPositions &positions, const math::mat4 &view)
 {
-	constexpr float kTolerance = 1e-6f;
+	constexpr double kTolerance = 1e-6;
+	constexpr float  kLargest   = std::numeric_limits<float>::max();
 
-	float previous          = std::numeric_limits<float>::lowest();
-	float previousMagnitude = 0.0f;
+	double previous          = -kLargest;
+	double previousMagnitude = 0.0;
 	for (uint32_t index : order)
 	{
 		const math::vec3 &position  = positions[index];
-		const float       depth     = engine::ComputeViewSpaceDepth(position, view);
-		const float       magnitude = std::abs(view[0][2] * position.x) + std::abs(view[1][2] * position.y) + std::abs(view[2][2] * position.z);
+		const float       depth     = std::clamp(engine::ComputeViewSpaceDepth(position, view), -kLargest, kLargest);
+		const double      magnitude = std::abs(double(view[0][2]) * position.x) + std::abs(double(view[1][2]) * position.y) + std::abs(double(view[2][2]) * position.z);
 		if (depth < previous - kTolerance * (magnitude + previousMagnitude))
 		{
 			return false;

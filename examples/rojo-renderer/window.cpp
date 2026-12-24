@@ -75,13 +75,14 @@ bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer,
                   const SplatSettings &settings, FrameTimings &timings, double seconds)
 {
 	device.beginFrame();
-	timings.Collect(device, renderer.CpuTimes(), seconds);
+	timings.Collect(device, seconds);
 	const Texture image    = swapchain.acquire();
 	const bool    acquired = image.bits != 0;
 	if (acquired)
 	{
 		CommandList list = device.acquireCommandList(QueueType::Graphics, "frame");
 		RecordSplats(device, list, renderer, scene, camera, image, extent, settings);
+		timings.Recorded(renderer.CpuTimes());
 		ui.Record(list, image, extent);
 
 		const std::array toPresent{TextureBarrier{.texture = image, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::Present}};

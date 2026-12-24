@@ -53,6 +53,7 @@ struct PanelTarget
 
 	SplatSettings settings;                // What the panel shows and changes
 	SceneModels  *models = nullptr;        // Likewise, if any; changed as in the window
+	float         top    = -100.0f;        // Of the window, with models
 
 	explicit PanelTarget(Device &device) :
 	    device(device)
@@ -84,8 +85,8 @@ struct PanelTarget
 		if (models)
 		{
 			// Room for a model's controls, which the panel at its first size scrolls to
-			ImGui::SetWindowSize("3DGS Renderer Controls", ImVec2(400.0f, 600.0f));
-			ImGui::SetWindowPos("3DGS Renderer Controls", ImVec2(10.0f, -100.0f));
+			ImGui::SetWindowSize("3DGS Renderer Controls", ImVec2(400.0f, kHeight - top));
+			ImGui::SetWindowPos("3DGS Renderer Controls", ImVec2(10.0f, top));
 		}
 		const bool reset = ui.NewFrame(msplat::app::Camera{}, display, canReset, settings, models);
 		device.beginFrame();
@@ -339,6 +340,7 @@ constexpr float kLoadY       = 453.0f + kShift;
 constexpr float kComboX      = 138.0f;
 constexpr float kFirstModelY = 473.0f + kShift;
 constexpr float kRemoveY     = 490.0f + kShift;
+constexpr float kNodeRow     = kRemoveY - kFirstModelY;        // From a closed model's node to the next's
 constexpr float kPositionY   = 509.0f + kShift;
 constexpr float kRotationY   = 532.0f + kShift;
 constexpr float kScaleY      = 555.0f + kShift;
@@ -515,6 +517,75 @@ RHI_TEST(RojoRendererUiMovesAModel)
 	expected.position.y = -100.0f;
 	expected.scale      = 0.01f;
 	RHI_ASSERT(matches());
+	models->Destroy(test.device);
+	return true;
+}
+
+// The controls of the second model move, reset and remove it, and leave the first alone.
+RHI_TEST(RojoRendererUiActsOnTheModelItShows)
+{
+	const ModelDirectory directory;
+	TestDevice           test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui         ui(test.device, nullptr, {}, true);
+	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
+	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
+	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
+	RHI_ASSERT(models.has_value());
+	panel.models = &*models;
+	const msplat::math::vec3 first(1.0f, 2.0f, 3.0f);
+	models->SetTransform(0, {.position = first});
+
+	// The first stays closed, so the second is a row below it. With the window a row higher, the second's node and
+	// controls are where the first's usually are.
+	panel.top -= kNodeRow;
+	Click(panel, ui, kModelNodeX, kFirstModelY);
+	Drag(panel, ui, kXs[0], kPositionY, 20.0f);
+	RHI_ASSERT(models->Models()[0].transform.position == first);
+	RHI_ASSERT(std::abs(models->Models()[1].transform.position.x - 2.0f) < 1e-4f);
+	RHI_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
+
+	Click(panel, ui, kResetX, kResetY);
+	RHI_ASSERT(models->Models()[0].transform.position == first);
+	RHI_ASSERT(models->Models()[1].transform.position == msplat::math::vec3(0.0f));
+	RHI_ASSERT(Placed(*models, 0, 0) && Placed(*models, 1, 1));
+
+	Click(panel, ui, kRemoveX, kRemoveY);
+	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	RHI_ASSERT(models->Models()[0].name == "Garden (7K)");
+	models->Destroy(test.device);
+	return true;
+}
+
+// A model keeps its node closed when the open one before it is removed, though it takes its place.
+RHI_TEST(RojoRendererUiKeepsAModelsNodeAsItWas)
+{
+	const ModelDirectory directory;
+	TestDevice           test;
+	RHI_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	RHI_ASSERT(panel.valid);
+	Ui         ui(test.device, nullptr, {}, true);
+	const auto garden  = LoadModel("assets/splats/garden/garden-7k.splat");
+	const auto kitchen = LoadModel("assets/splats/kitchen/kitchen-7k.splat");
+	RHI_ASSERT(garden.has_value() && kitchen.has_value());
+	auto models = SceneModels::Create(test.device, {*garden, *kitchen});
+	RHI_ASSERT(models.has_value());
+	panel.models = &*models;
+
+	Click(panel, ui, kModelNodeX, kFirstModelY);
+	Click(panel, ui, kRemoveX, kRemoveY);
+	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	// A closed node has no button here
+	Click(panel, ui, kRemoveX, kRemoveY);
+	RHI_ASSERT_EQ(size_t(1), models->Models().size());
+	// Once opened it has
+	Click(panel, ui, kModelNodeX, kFirstModelY);
+	Click(panel, ui, kRemoveX, kRemoveY);
+	RHI_ASSERT(models->Models().empty());
 	models->Destroy(test.device);
 	return true;
 }

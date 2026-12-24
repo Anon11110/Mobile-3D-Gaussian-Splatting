@@ -475,8 +475,24 @@ bool Near(const char *what, size_t splat, double expected, double actual, double
 	{
 		return true;
 	}
-	std::cerr << what << " of splat " << splat << " in key order: expected " << expected << " but got " << actual << std::endl;
+	std::cerr << what << " at place " << splat << ": expected " << expected << " but got " << actual << std::endl;
 	return false;
+}
+
+// Whether record `s` draws `e`. `place` is for the message.
+bool RecordMatches(size_t place, const Expected &e, const RasterSplat &s)
+{
+	for (int k = 0; k < 4; ++k)
+	{
+		RHI_ASSERT(Near("centre", place, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
+		RHI_ASSERT(Near("color", place, e.color[k], s.color[k], kTolerance));
+	}
+	for (int k = 0; k < 2; ++k)
+	{
+		RHI_ASSERT(Near("basis 1", place, e.basis1[k], s.ndcBasis1[k], kTolerance * glm::length(e.basis1)));
+		RHI_ASSERT(Near("basis 2", place, e.basis2[k], s.ndcBasis2[k], kTolerance * glm::length(e.basis2)));
+	}
+	return true;
 }
 
 // Compaction order is unspecified, so splats are matched in the order of their depth keys.
@@ -495,19 +511,9 @@ bool Matches(const Output &output, std::vector<Expected> expected, uint32_t sort
 		RHI_ASSERT(index < output.count && !used[index]);
 		used[index] = true;
 
-		const Expected    &e = expected[i];
-		const RasterSplat &s = output.splats[index];
+		const Expected &e = expected[i];
 		RHI_ASSERT(Near("depth", i, e.depth, KeyDepth(pairs[i].x, sortAscending), 1e-5 * e.depth));
-		for (int k = 0; k < 4; ++k)
-		{
-			RHI_ASSERT(Near("centre", i, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
-			RHI_ASSERT(Near("color", i, e.color[k], s.color[k], kTolerance));
-		}
-		for (int k = 0; k < 2; ++k)
-		{
-			RHI_ASSERT(Near("basis 1", i, e.basis1[k], s.ndcBasis1[k], kTolerance * glm::length(e.basis1)));
-			RHI_ASSERT(Near("basis 2", i, e.basis2[k], s.ndcBasis2[k], kTolerance * glm::length(e.basis2)));
-		}
+		RHI_ASSERT(RecordMatches(i, e, output.splats[index]));
 	}
 
 	// Nothing is written past the visible splats
@@ -940,9 +946,10 @@ RHI_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 				{
 					const RasterSplat &record = output.splats[i];
 					const auto         is     = [&](const RasterSplat &other) { return std::memcmp(&record, &other, sizeof(RasterSplat)) == 0; };
-					if (Project(scene, frame, i, degree))
+					if (const std::optional<Expected> expected = Project(scene, frame, i, degree))
 					{
 						++visible;
+						RHI_ASSERT(RecordMatches(i, *expected, record));
 						const auto last = compacted.splats.begin() + compacted.count;
 						RHI_ASSERT(std::find_if(compacted.splats.begin(), last, is) != last);
 					}

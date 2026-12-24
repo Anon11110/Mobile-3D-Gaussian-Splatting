@@ -353,6 +353,92 @@ RHI_TEST(CpuSortPositionsAreInWorldSpaceAndFinite)
 	return true;
 }
 
+namespace
+{
+
+// Whether a waiting frame of `turned` leaves `expected` in the order buffer, after a frame of `view` that left a
+// sort of `view` running.
+bool TurnsRound(const SplatPositions &positions, const math::mat4 &view, const math::mat4 &turned, const std::vector<uint32_t> &expected)
+{
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	Device  &device = test.device;
+	auto     sort   = msplat::rojo::CpuSort::Create(device, positions);
+	Fence    fence  = device.createFence(0, "huge").value();
+	Transfer transfer(device);
+	RHI_ASSERT(sort.has_value());
+
+	device.beginFrame();
+	CommandList first = device.acquireCommandList(QueueType::Graphics, "first");
+	sort->Record(device, first, view, false);
+	Submit(device, first, fence, 1);
+	device.wait({fence, 1}, UINT64_MAX);
+	// Long enough for that sort to be done, so that its result is the next one there is
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+	device.beginFrame();
+	CommandList second = device.acquireCommandList(QueueType::Graphics, "second");
+	second.barrier(std::array{GlobalBarrier{.srcStage = Stage::Copy, .srcAccess = Access::CopyRead | Access::CopyWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyWrite}});
+	sort->Record(device, second, turned, true);
+	const Buffer order = transfer.Readback(second, sort->Order(), positions.size() * sizeof(uint32_t));
+	Submit(device, second, fence, 2);
+	device.wait({fence, 2}, UINT64_MAX);
+	bool ok = true;
+#ifndef MSPLAT_ROJO_NULL
+	const std::vector<uint32_t> actual = transfer.Read<uint32_t>(order, positions.size());
+	ok                                 = actual == expected;
+	if (!ok)
+	{
+		std::cerr << "order:";
+		for (uint32_t index : actual)
+		{
+			std::cerr << " " << index;
+		}
+		std::cerr << std::endl;
+	}
+#endif
+	sort->Destroy(device);
+	device.destroy(fence);
+	return ok;
+}
+
+}        // namespace
+
+// The terms of these depths add up to more than the largest float.
+RHI_TEST(CpuSortChecksTheOrderOfHugePositions)
+{
+	// The depth is z, and then -z
+	math::mat4 view   = math::Identity();
+	math::mat4 turned = view;
+	turned[2][2]      = -1.0f;
+	const SplatPositions far{{0.0f, 0.0f, 2e38f}, {0.0f, 0.0f, -2e38f}};
+	RHI_ASSERT(TurnsRound(far, view, turned, {0, 1}));
+
+	// Depths of plus and minus infinity: two terms of one sign
+	view[0][2] = view[2][2] = 0.7f;
+	turned                  = view;
+	turned[0][2] = turned[2][2] = -0.7f;
+	const SplatPositions farther{{3e38f, 0.0f, 3e38f}, {0.0f, 0.0f, 0.0f}, {-3e38f, 0.0f, -3e38f}};
+	RHI_ASSERT(TurnsRound(farther, view, turned, {0, 1, 2}));
+	RHI_ASSERT(TurnsRound(farther, turned, view, {2, 1, 0}));
+	return true;
+}
+
+// The frames of the compute rasterizer leave the CPU's order behind, so the first frame back waits for one.
+RHI_TEST(CpuSortWaitsAfterTheComputeRasterizer)
+{
+	Harness harness(Cloud(3000));
+	RHI_ASSERT(harness.valid);
+	harness.Draw({kViews[0], kSmall, Cpu(false)});
+	harness.Draw({kViews[1], kSmall, {.technique = SplatTechnique::ComputeRaster}});
+	const Drawn back = harness.Draw({kViews[3], kSmall, Cpu(false)});
+#ifndef MSPLAT_ROJO_NULL
+	RHI_ASSERT(IsPermutation(back.order, 3000));
+	RHI_ASSERT_EQ(size_t(0), OutOfOrder(back.order, harness.scene.Positions(), kViews[3]));
+#endif
+	return true;
+}
+
 // Counts on both sides of the precompute pass's groups, and of the CPU sorter's threading threshold.
 RHI_TEST(CpuSortDrawsEverySplatFarthestFirst)
 {

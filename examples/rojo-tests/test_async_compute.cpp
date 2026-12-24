@@ -25,6 +25,7 @@ using namespace rojoRHI;
 using namespace msplat::rojo::test;
 using msplat::rojo::RadixSorter;
 using msplat::rojo::SortDevice;
+using msplat::rojo::SplatInputs;
 using msplat::rojo::SplatRenderer;
 using msplat::rojo::SplatScene;
 using msplat::rojo::SplatSettings;
@@ -517,3 +518,216 @@ RHI_TEST(AsyncComputeCheckbox)
 	}
 	return true;
 }
+
+// A capture with --async draws one frame more than it was asked for, which has to be countable.
+RHI_TEST(AsyncComputeLeavesRoomForTheExtraFrame)
+{
+	const std::array most{"--frames", "4294967294"};
+	const std::array tooMany{"--frames", "4294967295"};
+	const auto       options = ParseOptions(most);
+	RHI_ASSERT(options.has_value() && options->frames == UINT32_MAX - 1);
+	RHI_ASSERT(!ParseOptions(tooMany).has_value());
+	return true;
+}
+
+// A second AddSlot makes nothing, unless RemoveSlot took the slot away in between.
+RHI_TEST(AsyncComputeSecondSlotIsAddedOnce)
+{
+	Messages messages;
+	{
+		TestDevice test(2);
+		RHI_ASSERT(test.valid);
+		Device    &device        = test.device;
+		auto       precompute    = msplat::rojo::SplatPrecompute::Create(device, 100).value();
+		auto       transmittance = msplat::rojo::TransmittanceRaster::Create(device, kColorFormat).value();
+		const auto made          = [&](auto &pass) {
+			const uint64_t before = device.counters().gpuAllocations;
+			RHI_ASSERT(pass.AddSlot(device).has_value());
+			const uint64_t first = device.counters().gpuAllocations - before;
+			RHI_ASSERT(pass.AddSlot(device).has_value());
+			RHI_ASSERT(first > 0);
+			RHI_ASSERT_EQ(first, device.counters().gpuAllocations - before);
+			// A removed slot can be made anew
+			pass.RemoveSlot(device);
+			RHI_ASSERT(pass.AddSlot(device).has_value());
+			RHI_ASSERT_EQ(2 * first, device.counters().gpuAllocations - before);
+			return true;
+		};
+		const bool once = made(precompute) && made(transmittance);
+		precompute.Destroy(device);
+		transmittance.Destroy(device);
+		RHI_ASSERT(once);
+	}
+	RHI_ASSERT(messages.all.empty());
+	return true;
+}
+
+namespace
+{
+
+// What a frame prepares: the first `count` splats of a scene, for a target of `extent` pixels.
+struct Prepared
+{
+	const SplatScene *scene;
+	uint32_t          count;
+	Extent2D          extent = kSmall;
+};
+
+// The image of the second of two frames on a new renderer, with the camera moved in between.
+Image SecondImage(Device &device, const std::array<Prepared, 2> &frames, bool async)
+{
+	SplatSettings settings        = Async();
+	settings.asyncCompute         = async;
+	SplatRenderer        renderer = SplatRenderer::Create(device, 200, kColorFormat).value();
+	const Fence          fence    = device.createFence(0, "frames").value();
+	uint32_t             rowPitch = 0;
+	Buffer               readback{};
+	std::vector<Texture> targets;
+	for (size_t f = 0; f < frames.size(); ++f)
+	{
+		const Extent2D extent = frames[f].extent;
+		targets.push_back(device.createTexture({.format = kColorFormat, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::RenderTarget, .label = "frame"}).value());
+		rowPitch = (extent.width * 4 + 255) / 256 * 256;
+		renderer.Resize(device, extent, settings).value();
+		device.beginFrame();
+		CommandList list   = device.acquireCommandList(QueueType::Graphics, "frame");
+		SplatInputs inputs = frames[f].scene->Inputs(list);
+		inputs.count       = frames[f].count;
+		const auto camera  = CameraOf({.extent = extent, .camera = static_cast<int>(f)});
+		renderer.Prepare(device, list, inputs, msplat::rojo::MakeSplatFrame(camera.GetViewMatrix(), camera.GetProjectionMatrix(), camera.GetPosition(), extent), settings);
+		const std::array toTarget{TextureBarrier{.texture = targets.back(), .srcStage = Stage::ColorAttachment, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};
+		list.barrier({}, {}, toTarget);
+		const std::array colors{ColorAttachment{.texture = targets.back(), .load = LoadOp::Clear, .clear = {0.0f, 0.0f, 0.0f, 1.0f}}};
+		list.beginRenderPass({.colors = colors, .area = {0, 0, extent.width, extent.height}, .label = "splats"});
+		list.setViewport({.width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height)});
+		list.setScissor({0, 0, extent.width, extent.height});
+		renderer.Draw(device, list);
+		list.endRenderPass();
+		if (f + 1 == frames.size())
+		{
+			readback = device.createBuffer({.size = uint64_t(rowPitch) * extent.height, .memory = Memory::Readback, .label = "frame"}).value();
+			const std::array toCopy{TextureBarrier{.texture = targets.back(), .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .dstStage = Stage::Copy, .dstAccess = Access::CopyRead, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::CopySrc}};
+			list.barrier({}, {}, toCopy);
+			list.copyTextureToBuffer(targets.back(), {.extent = {extent.width, extent.height, 1}}, readback, {.rowPitch = rowPitch});
+		}
+		list.end();
+		device.queue(QueueType::Graphics).submit(std::array{list}, {}, std::array{FenceValue{fence, f + 1}});
+		renderer.JoinCompute(device);
+		device.endFrame();
+	}
+	device.wait({fence, frames.size()}, UINT64_MAX);
+	const auto *bytes = reinterpret_cast<const uint8_t *>(device.cpuPointer(readback));
+	Image       image;
+	for (uint32_t row = 0; row < frames.back().extent.height; ++row)
+	{
+		// What is past the pixels of a row is undefined
+		image.insert(image.end(), bytes + size_t(rowPitch) * row, bytes + size_t(rowPitch) * row + size_t(frames.back().extent.width) * 4);
+	}
+	device.destroy(readback);
+	for (Texture target : targets)
+	{
+		device.destroy(target);
+	}
+	device.destroy(fence);
+	renderer.Destroy(device);
+	return image;
+}
+
+}        // namespace
+
+// Each change alone makes the last result unfit: the frame after it draws itself, as a synchronous one does.
+RHI_TEST(AsyncComputeDrawsItsOwnFrameAfterEachKindOfChange)
+{
+	Messages messages;
+	bool     same = true;
+	{
+		TestDevice test(2);
+		RHI_ASSERT(test.valid);
+		Device                                                &device = test.device;
+		Scenes                                                 scenes(device);
+		const msplat::engine::SplatSoA                         splats = Cloud(200, 4);        // As many as in `scenes.scene`
+		SplatScene                                             alike  = SplatScene::Create(device, splats).value();
+		const Prepared                                         first{&scenes.scene, 200};
+		const std::array<std::pair<const char *, Prepared>, 4> changes{{{"scene", {&alike, 200}},
+		                                                                {"count", {&scenes.scene, 120}},
+		                                                                {"width", {&scenes.scene, 200, {80, 64}}},
+		                                                                {"height", {&scenes.scene, 200, {64, 80}}}}};
+		for (const auto &[name, second] : changes)
+		{
+			const Image actual = SecondImage(device, {first, second}, true);
+			const Image own    = SecondImage(device, {first, second}, false);
+#ifndef MSPLAT_ROJO_NULL
+			if (actual != own)
+			{
+				std::cerr << "after another " << name << " the frame is not its own" << std::endl;
+				same = false;
+			}
+#endif
+		}
+#ifndef MSPLAT_ROJO_NULL
+		// Without a change the second frame shows the first, so the comparison can tell
+		RHI_ASSERT(SecondImage(device, {first, first}, true) != SecondImage(device, {first, first}, false));
+#endif
+		alike.Destroy(device);
+		scenes.Destroy(device);
+	}
+	RHI_ASSERT(messages.all.empty());
+	return same;
+}
+
+#ifdef MSPLAT_ROJO_NULL
+// A fence of the second slot cannot be made: the fence table is full, with room for none or one. The null
+// backend's fences hold no memory, so the table can be filled; the validation tracker is off, as for buffers.
+RHI_TEST(AsyncComputeKeepsNothingWhenItsFencesCannotBeMade)
+{
+	Messages messages;
+	{
+		TestDevice test(2, false, false);
+		RHI_ASSERT(test.valid);
+		Device       &device = test.device;
+		Scenes        scenes(device);
+		SplatRenderer renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
+
+		std::vector<Fence> fillers;
+		const auto         fill = [&] {
+			size_t made = 0;
+			while (auto fence = device.createFence(0, "filler"))
+			{
+				fillers.push_back(*fence);
+				++made;
+			}
+			return made;
+		};
+		const auto giveBack = [&](size_t count) {
+			for (size_t i = 0; i < count; ++i)
+			{
+				device.destroy(fillers.back());
+				fillers.pop_back();
+			}
+			GiveBackViews(device);        // Runs the frames that free the slots
+		};
+		fill();
+		for (size_t room = 0; room < 2; ++room)
+		{
+			giveBack(room);
+			RHI_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
+			GiveBackViews(device);
+			RHI_ASSERT_EQ(room, fill());
+		}
+
+		giveBack(2);
+		const uint64_t before = device.counters().gpuAllocations;
+		RHI_ASSERT(renderer.Resize(device, kSmall, Async()).has_value());
+		// The whole second slot is made, so the failed calls left no part of it
+		RHI_ASSERT_EQ(uint64_t(5), device.counters().gpuAllocations - before);
+		const std::array frames{Frame{.settings = Async()}, Frame{.settings = Async()}};
+		giveBack(1);        // For RunFrames' own fence
+		RunFrames(device, renderer, scenes, frames);
+		renderer.Destroy(device);
+		scenes.Destroy(device);
+		giveBack(fillers.size());
+	}
+	RHI_ASSERT(messages.all.empty());
+	return true;
+}
+#endif

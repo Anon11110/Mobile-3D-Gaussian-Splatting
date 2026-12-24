@@ -11,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <iostream>
@@ -198,6 +199,24 @@ RHI_TEST(TimingsNestedScopesStayInTheirParent)
 	return true;
 }
 
+// A scope that ends before one ahead of it moves neither the latest end nor the end of the span back.
+RHI_TEST(TimingsKeepTheLatestEnd)
+{
+	// c ends before b does, so d adds only 17..18
+	const std::array scopes{Scope("b", 12, 5), Scope("c", 13, 3), Scope("d", 16, 2)};
+	QueueEnds        ends{};
+	RHI_ASSERT(Same({{"b", 5}, {"c", 0}, {"d", 1}, {"total", 6}}, AttributeScopes(scopes, ends)));
+
+	const std::array overlapped{Scope("a", 10, 10), Scope("b", 12, 3)};
+	ends = {};
+	RHI_ASSERT(Same({{"a", 10}, {"b", 0}, {"total", 10}}, AttributeScopes(overlapped, ends)));
+
+	const std::array nested{Scope("a", 10, 10), Scope("child", 12, 3, 1)};
+	ends = {};
+	RHI_ASSERT(Same({{"a", 10}, {"total", 10}}, AttributeScopes(nested, ends)));
+	return true;
+}
+
 RHI_TEST(TimingsAddUpOneLabel)
 {
 	const std::array scopes{Scope("sort", 10, 1), Scope("other", 11, 1), Scope("sort", 12, 2)};
@@ -270,6 +289,9 @@ RHI_TEST(TimingsReportMediansAfterTheWarmUp)
 	const std::vector<std::vector<TimeLine>> two{{{"a", 1}}, {{"a", 4}}};
 	RHI_ASSERT(MedianReport(two) == "GPU times, median ms of 2 frames after 0 left out\n" + FormatLine({"a", 2.5}) + "\n");
 	RHI_ASSERT(MedianReport({}) == "GPU times: no frame reported any\n");
+	// As many frames as the warm-up are all kept
+	const std::vector<std::vector<TimeLine>> warmUp(kWarmUpFrames, {{"a", 4}});
+	RHI_ASSERT(MedianReport(warmUp) == "GPU times, median ms of 10 frames after 0 left out\n" + FormatLine({"a", 4}) + "\n");
 	RHI_ASSERT(FormatLine({"sort", 1.5}) == "sort                       1.500 ms");
 	return true;
 }
@@ -355,46 +377,183 @@ RHI_TEST(TimingsAreEmptyWithoutScopeTimings)
 	return true;
 }
 
-// A capture reads every frame, the ones in flight at its end too, and prints every pass and the panel's.
-RHI_TEST(TimingsOfACaptureArePrinted)
+namespace
 {
-	TestDevice test(2, true);
-	RHI_ASSERT(test.valid);
-	const msplat::engine::SplatSoA splats   = Splats(3000);
-	SplatScene                     scene    = SplatScene::Create(test.device, splats).value();
-	SplatRenderer                  renderer = SplatRenderer::Create(test.device, splats.numSplats, kColorFormat).value();
-	const std::filesystem::path    path     = std::filesystem::temp_directory_path() / std::format("msplat-timings-{}.ppm", std::random_device{}());
 
-	Options options;
-	options.size             = kExtent;
-	options.capture          = path;
-	options.timings          = true;
-	options.ui               = true;
-	options.frames           = 4;
-	options.splats.technique = SplatTechnique::ComputeRaster;
+struct Captured
+{
+	bool        drawn = false;
+	std::string printed;
+	std::string image;        // The file's bytes
+};
 
+// A capture of `splats` on `test`, into a file that is removed again.
+Captured Capture(TestDevice &test, const msplat::engine::SplatSoA &splats, Options options)
+{
+	SplatScene                  scene    = SplatScene::Create(test.device, splats).value();
+	SplatRenderer               renderer = SplatRenderer::Create(test.device, splats.numSplats, kColorFormat).value();
+	const std::filesystem::path path     = std::filesystem::temp_directory_path() / std::format("msplat-timings-{}.ppm", std::random_device{}());
+	options.size                         = kExtent;
+	options.capture                      = path;
+
+	Captured              captured;
 	std::ostringstream    printed;
 	std::streambuf *const before = std::cout.rdbuf(printed.rdbuf());
-	const bool            drawn  = RunCapture(test.device, renderer, scene, options, {}).has_value();
+	captured.drawn               = RunCapture(test.device, renderer, scene, options, {}).has_value();
 	std::cout.rdbuf(before);
+	captured.printed = printed.str();
+	std::ostringstream bytes;
+	bytes << std::ifstream(path, std::ios::binary).rdbuf();
+	captured.image = bytes.str();
 	std::filesystem::remove(path);
 	renderer.Destroy(test.device);
 	scene.Destroy(test.device);
+	return captured;
+}
 
-	RHI_ASSERT(drawn);
-	const std::string text = printed.str();
-	bool              ok   = text.find("median ms of 4 frames after 0 left out") != std::string::npos;
-	for (const char *label : {"precompute ", "depth sort ", "tile sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
+bool Has(const std::string &text, std::string_view part)
+{
+	if (text.find(part) != std::string::npos)
 	{
-		ok = ok && text.find(std::string("\n") + label) != std::string::npos;
+		return true;
 	}
-	// Every frame had every pass
-	ok = ok && text.find("(in ") == std::string::npos;
-	if (!ok)
+	std::cerr << "no \"" << part << "\" in:\n"
+	          << text;
+	return false;
+}
+
+}        // namespace
+
+// A capture reads every frame, the ones in flight at its end too, and prints every pass and the panel's.
+RHI_TEST(TimingsOfACaptureArePrinted)
+{
+	const msplat::engine::SplatSoA splats = Splats(3000);
+	for (uint32_t framesInFlight : {2u, 3u})
 	{
-		std::cerr << text;
+		TestDevice test(framesInFlight, true);
+		RHI_ASSERT(test.valid);
+		Options options;
+		options.timings          = true;
+		options.ui               = true;
+		options.frames           = 4;
+		options.splats.technique = SplatTechnique::ComputeRaster;
+
+		const Captured captured = Capture(test, splats, options);
+		RHI_ASSERT(captured.drawn);
+		const std::string &text = captured.printed;
+		RHI_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
+		for (const char *label : {"precompute ", "depth sort ", "tile sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
+		{
+			RHI_ASSERT(Has(text, std::string("\n") + label));
+		}
+		// Every frame had every pass, and the CPU sorted nothing
+		RHI_ASSERT(text.find("(in ") == std::string::npos);
+		RHI_ASSERT(text.find("CPU") == std::string::npos);
 	}
-	return ok;
+	return true;
+}
+
+// The CPU's times are those of the frames recorded, so one frame is enough for them.
+RHI_TEST(TimingsOfACaptureWithTheCpuSortArePrinted)
+{
+	TestDevice test(2, true);
+	RHI_ASSERT(test.valid);
+	Options options;
+	options.timings     = true;
+	options.frames      = 1;
+	options.splats.sort = SortDevice::Cpu;
+
+	const Captured captured = Capture(test, Splats(3000), options);
+	RHI_ASSERT(captured.drawn);
+	const std::string &text = captured.printed;
+	RHI_ASSERT(Has(text, "GPU times, median ms of 1 frames after 0 left out"));
+	RHI_ASSERT(Has(text, "CPU sort times, median ms of 1 frames after 0 left out"));
+	RHI_ASSERT(Has(text, "\nCPU sort, worker "));
+	RHI_ASSERT(Has(text, "\nCPU sort, copy "));
+	RHI_ASSERT(text.find("\ntotal ") < text.find("\nCPU sort, worker "));
+	return true;
+}
+
+// The image of a capture with --ui and --timings on a device that times its scopes has lines that the image
+// from a device that does not has not.
+RHI_TEST(TimingsOfACaptureAreInItsPanel)
+{
+	const msplat::engine::SplatSoA splats = Splats(100);
+	Options                        options;
+	options.timings = true;
+	options.ui      = true;
+	options.frames  = 4;
+
+	std::array<Captured, 2> captured;
+	for (bool timed : {false, true})
+	{
+		TestDevice test(2, timed);
+		RHI_ASSERT(test.valid);
+		captured[timed] = Capture(test, splats, options);
+		RHI_ASSERT(captured[timed].drawn);
+	}
+	RHI_ASSERT_EQ(captured[0].image.size(), captured[1].image.size());
+#ifndef MSPLAT_ROJO_NULL
+	// Text is far from what is under it; the splats of two runs differ by a level at most
+	size_t changed = 0;
+	for (size_t i = 0; i < captured[0].image.size(); ++i)
+	{
+		changed += std::abs(int(uint8_t(captured[0].image[i])) - int(uint8_t(captured[1].image[i]))) > 32;
+	}
+	RHI_ASSERT(changed > 200);
+#endif
+	return true;
+}
+
+// The CPU's times are samples of their own: the panel has them while the last recorded frame used the CPU sort,
+// and the report counts them by themselves.
+RHI_TEST(TimingsOfTheCpuSortAreSamplesOfTheirOwn)
+{
+	TestDevice test;        // Without scope timings, so there are no GPU lines
+	RHI_ASSERT(test.valid);
+	const auto lines = [](double sort, double copy) { return std::vector<TimeLine>{{"CPU sort, worker", sort}, {"CPU sort, copy", copy}}; };
+
+	FrameTimings timings(true);
+	const auto   frame = [&](const std::optional<msplat::rojo::CpuSortTimes> &cpu) {
+		test.device.beginFrame();
+		timings.Collect(test.device, 0.25);
+		timings.Recorded(cpu);
+		test.device.endFrame();
+	};
+	frame(msplat::rojo::CpuSortTimes{.sortMs = 3, .copyMs = 1});
+	RHI_ASSERT(Same(lines(3, 1), timings.Shown()));
+	// Half the way, as the GPU's
+	frame(msplat::rojo::CpuSortTimes{.sortMs = 5, .copyMs = 2});
+	RHI_ASSERT(Same(lines(4, 1.5), timings.Shown()));
+	// The time of a frame that recorded nothing counts for the next one, which makes it the whole way
+	test.device.beginFrame();
+	timings.Collect(test.device, 0.25);
+	test.device.endFrame();
+	frame(msplat::rojo::CpuSortTimes{.sortMs = 8, .copyMs = 4});
+	RHI_ASSERT(Same(lines(8, 4), timings.Shown()));
+	frame(std::nullopt);
+	RHI_ASSERT(timings.Shown().empty());
+	// Starts over
+	frame(msplat::rojo::CpuSortTimes{.sortMs = 9, .copyMs = 7});
+	RHI_ASSERT(Same(lines(9, 7), timings.Shown()));
+	for (size_t i = 4; i < kWarmUpFrames + 1; ++i)
+	{
+		frame(msplat::rojo::CpuSortTimes{.sortMs = 6, .copyMs = 2});
+		frame(std::nullopt);
+	}
+
+	// 11 samples, so the first 10 are left out
+	const std::string report   = timings.Finish(test.device);
+	const std::string expected = "GPU times: no frame reported any\nCPU sort times, median ms of 1 frames after 10 left out\n" +
+	                             FormatLine({"CPU sort, worker", 6}) + "\n" + FormatLine({"CPU sort, copy", 2}) + "\n";
+	if (report != expected)
+	{
+		std::cerr << "expected:\n"
+		          << expected << "got:\n"
+		          << report;
+		return false;
+	}
+	return true;
 }
 
 // The panel grows by a line for each, and scrolls once it is taller than its window.

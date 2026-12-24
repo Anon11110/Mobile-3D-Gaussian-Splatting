@@ -6,6 +6,7 @@
 #include <rojoRHI/RHI.h>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace msplat::rojo::renderer
@@ -45,40 +46,45 @@ class TimingAverage
 // The frames that --timings leaves out at the start of a longer run
 inline constexpr size_t kWarmUpFrames = 10;
 
-// The median of each line over the frames, those of the first kWarmUpFrames left out if there are more.
-std::string MedianReport(std::span<const std::vector<TimeLine>> frames);
+// The median of each line over the frames, those of the first kWarmUpFrames left out if there are more, under a
+// heading that begins with `what`.
+std::string MedianReport(std::span<const std::vector<TimeLine>> frames, std::string_view what = "GPU times");
 
-// Follows the retired frames of a run.
+// Follows the times of a run: those of the GPU, from the retired frames, and those of the CPU sort, from the
+// frames as they are recorded.
 class FrameTimings
 {
   public:
-	// With `keep`, every frame is kept for Report.
+	// With `keep`, every sample is kept for Finish.
 	explicit FrameTimings(bool keep) :
 	    m_keep(keep)
 	{}
 
-	// Call after every Device::beginFrame. `cpuSort` is that of the last frame recorded with the CPU sort, and
-	// `seconds` the time since the call before.
-	void Collect(rojoRHI::Device &device, const std::optional<CpuSortTimes> &cpuSort, double seconds);
+	// Call after every Device::beginFrame. `seconds` is the time since the call before.
+	void Collect(rojoRHI::Device &device, double seconds);
 
-	// The smoothed lines; none before a frame with scopes has retired.
-	const std::vector<TimeLine> &Shown() const
-	{
-		return m_shown;
-	}
+	// Call after a frame is recorded, with the CPU sort's times if it used that sort.
+	void Recorded(const std::optional<CpuSortTimes> &cpuSort);
+
+	// The smoothed lines: the GPU's, none before a frame with scopes has retired, then the CPU sort's if the last
+	// recorded frame used it.
+	std::vector<TimeLine> Shown() const;
 
 	// Runs empty frames to read the frames still in flight, and returns the MedianReport of all kept. Call with
 	// no device frame open.
 	std::string Finish(rojoRHI::Device &device);
 
   private:
-	bool                               m_keep    = false;
-	double                             m_seconds = 0.0;        // Since the last frame with scopes
-	std::optional<CpuSortTimes>        m_cpuSort;
+	bool                               m_keep         = false;
+	double                             m_seconds      = 0.0;        // Since the last frame with scopes
+	double                             m_frameSeconds = 0.0;        // Since the last Recorded
 	QueueEnds                          m_latestEnds{};
 	TimingAverage                      m_average;
+	TimingAverage                      m_cpuAverage;
 	std::vector<TimeLine>              m_shown;
+	std::vector<TimeLine>              m_cpuShown;
 	std::vector<std::vector<TimeLine>> m_frames;
+	std::vector<std::vector<TimeLine>> m_cpuFrames;
 };
 
 }        // namespace msplat::rojo::renderer

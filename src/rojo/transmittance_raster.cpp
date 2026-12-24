@@ -164,6 +164,10 @@ Result<void> TransmittanceRaster::CreateDrawArgs(Device &device, uint32_t slot)
 
 Result<void> TransmittanceRaster::AddSlot(Device &device)
 {
+	if (m_drawArgs[1].bits != 0)
+	{
+		return {};
+	}
 	return CreateDrawArgs(device, 1);
 }
 
