@@ -152,7 +152,7 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 - CMake 3.22.4 or newer. Visual Studio 2026 needs CMake 4.2 or newer, such as the one that ships with it; with an older CMake first on the `PATH`, the configure script uses an older installed Visual Studio that it supports, or stops and says what to do
 - Python 3
 - Network access on the first configure, when CMake fetches the Slang compiler and the backend dependencies (on Windows DXC too)
-- [Ninja](https://ninja-build.org), only for the plain CMake commands below
+- [Ninja](https://ninja-build.org), for the plain CMake commands below and for `--generator Ninja`
 
 ## Build and Run
 
