@@ -16,6 +16,7 @@
 #include <optional>
 #include <rojoRHI/RHI.h>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,7 +49,10 @@ void Run(const Options &options, std::vector<Model> loaded)
 	{
 		window.emplace(options.size);
 	}
-	Device device = Check(createDevice({.validation = kValidation, .scopeTimings = window.has_value() || options.timings, .framesInFlight = 2, .label = "rojo-renderer"}), "createDevice");
+	// While pipelines are recorded, Metal keeps the compiled shaders out of the system's cache, and every start
+	// compiles them again. Nothing here saves the recorded ones. Direct3D 12 uses them when passes are rebuilt.
+	constexpr bool kRecordPipelines = std::string_view(MSPLAT_ROJO_BACKEND) != "metal4";
+	Device         device           = Check(createDevice({.validation = kValidation, .scopeTimings = window.has_value() || options.timings, .framesInFlight = 2, .label = "rojo-renderer", .pipelineCacheData = kRecordPipelines}), "createDevice");
 
 	const std::string_view backend = BackendName(MSPLAT_ROJO_BACKEND);
 	const std::string_view adapter = device.capabilities().adapterName;
