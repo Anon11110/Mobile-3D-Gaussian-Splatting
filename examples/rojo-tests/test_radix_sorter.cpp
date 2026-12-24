@@ -57,7 +57,7 @@ std::vector<Pair> RandomPairs(uint32_t size, uint32_t seed, uint32_t keyMask)
 }
 
 // Records the upload of the inputs, the sort, and a copy of all `capacity` output values to the returned buffer.
-Buffer RecordSort(Device &device, CommandList &list, Transfer &transfer, RadixSorter &sorter, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
+Buffer RecordSort(Device &device, CommandList &list, Transfer &transfer, RadixSorter &sorter, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity, uint32_t passes = 4)
 {
 	const std::array toCompute{kCopyToCompute};
 	const std::array toCopy{kComputeToCopy};
@@ -66,7 +66,7 @@ Buffer RecordSort(Device &device, CommandList &list, Transfer &transfer, RadixSo
 	transfer.Upload(list, std::span<const uint32_t>(&count, 1), sorter.Count());
 	list.fillBuffer(sorter.SortedValues(), 0, capacity * sizeof(uint32_t), kUntouched);
 	list.barrier(toCompute);
-	sorter.Record(device, list);
+	sorter.Record(device, list, passes);
 	list.barrier(toCopy);
 	return transfer.Readback(list, sorter.SortedValues(), capacity * sizeof(uint32_t));
 }
@@ -98,7 +98,7 @@ Buffer RecordSortWithBufferBarriers(Device &device, CommandList &list, Transfer 
 }
 
 // Sorts on the GPU with a sorter of the given capacity and returns all `capacity` output values.
-std::vector<uint32_t> SortOnGpu(Device &device, const Combination &combination, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity)
+std::vector<uint32_t> SortOnGpu(Device &device, const Combination &combination, const std::vector<Pair> &pairs, uint32_t count, uint32_t capacity, uint32_t passes = 4)
 {
 	RadixSorter sorter = CreateSorter(device, combination, capacity);
 	Fence       fence  = device.createFence(0, "sorted").value();
@@ -108,7 +108,7 @@ std::vector<uint32_t> SortOnGpu(Device &device, const Combination &combination, 
 		Transfer transfer(device);
 		device.beginFrame();
 		CommandList list     = device.acquireCommandList(QueueType::Graphics, "sort");
-		Buffer      readback = RecordSort(device, list, transfer, sorter, pairs, count, capacity);
+		Buffer      readback = RecordSort(device, list, transfer, sorter, pairs, count, capacity, passes);
 		SubmitAndWait(device, list, fence);
 		sorted = transfer.Read<uint32_t>(readback, capacity);
 	}
@@ -156,6 +156,31 @@ bool SortsLikeStableSort(uint32_t count, uint32_t capacity, uint32_t keyMask)
 {
 	// A count above the capacity sorts only the pairs that fit.
 	return SortsLikeStableSort(RandomPairs(std::min(count, capacity), count + keyMask, keyMask), count, capacity);
+}
+
+// Sorts with two passes, which look at the low 16 bits of a key, with every combination.
+bool SortsByTheLowHalf(uint32_t count, uint32_t keyMask)
+{
+	const std::vector<Pair> pairs = RandomPairs(count, count + 1, keyMask);
+	std::vector<Pair>       low   = pairs;
+	for (Pair &pair : low)
+	{
+		pair.key &= 0xFFFF;
+	}
+	const uint32_t capacity = count + 10;        // Past the count, nothing is written
+
+	TestDevice test;
+	RHI_ASSERT(test.valid);
+	bool matches = true;
+	for (const Combination &combination : kCombinations)
+	{
+		if (!MatchesStableSort(low, SortOnGpu(test.device, combination, pairs, count, capacity, 2)))
+		{
+			std::cerr << "with " << combination.name << std::endl;
+			matches = false;
+		}
+	}
+	return matches;
 }
 
 // Pairs whose key is `key` of their index.
@@ -217,6 +242,18 @@ RHI_TEST(RadixSortOrdersReversedInput)
 	// Distinct descending keys that reach the top byte.
 	const std::vector<Pair> pairs = KeyedPairs(kCount, [](uint32_t i) { return (kCount - 1 - i) * 42'949u; });
 	return SortsLikeStableSort(pairs, kCount, kCount);
+}
+
+// The keys differ above 16 bits, which two passes ignore. With the narrow mask many low halves are equal, so
+// their order shows that the sort is stable.
+RHI_TEST(RadixSortOfTwoPassesIgnoresTheHighHalfOfKeys)
+{
+	for (uint32_t count : {0u, 1u, 3000u, 100'000u})
+	{
+		RHI_ASSERT(SortsByTheLowHalf(count, 0xFFFFFFFF));
+		RHI_ASSERT(SortsByTheLowHalf(count, 0xFFFF0307));
+	}
+	return true;
 }
 
 RHI_TEST(RadixSortStopsAtCount)

@@ -7,6 +7,11 @@ import SplatProjection;
 
 static const uint GROUP_SIZE = 256;
 static const uint TILE_SIZE = 16;
+// Splats add no instances once the counter is this far, so that it does not wrap. Threads that read it at the same
+// moment still add RESERVE_SIZE each at most, for which 3 * 2^30 is left: that of 786,432 threads. The same number
+// as ComputeRaster::kMaxTileInstances.
+static const uint INSTANCE_LIMIT = 1u << 30;
+static const uint RESERVE_SIZE = 4096;
 
 // Matches Gaussian2D in src/rojo/compute_raster.h: one splat in pixels, y down.
 struct Gaussian2D
@@ -68,13 +73,20 @@ PrecomputeRoot sharedSettings(PreprocessRoot root)
     return settings;
 }
 
+// Looks at the bits: fast math lets the compiler assume that there are no NaNs or infinities, and rewrite a
+// comparison so that they pass it.
+bool isFiniteBits(float value)
+{
+    return (asuint(value) & 0x7f800000u) != 0x7f800000u;
+}
+
 // False when the splat is culled, which leaves `result` as it was.
 bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inout Gaussian2D result)
 {
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
     float4 baseColor = float4(halfLo(colorPacked.x), halfHi(colorPacked.x), halfLo(colorPacked.y), halfHi(colorPacked.y));
     float opacity = baseColor.a;
-    if (opacity < root.alphaCullThreshold)
+    if (!(opacity >= root.alphaCullThreshold))
     {
         return false;
     }
@@ -92,7 +104,7 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     float4 viewPos4 = mul(view, float4(center, 1.0));
     float3 viewPos = viewPos4.xyz;
     float linearDepth = -viewPos.z;
-    if (linearDepth < 0.1)
+    if (!(linearDepth >= 0.1))
     {
         return false;
     }
@@ -101,7 +113,7 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
     float4 clipPos = mul(projection, viewPos4);
     float2 ndcPos = clipPos.xy / clipPos.w;
-    if (any(ndcPos < float2(-1.5, -1.5)) || any(ndcPos > float2(1.5, 1.5)))
+    if (!(all(ndcPos >= float2(-1.5, -1.5)) && all(ndcPos <= float2(1.5, 1.5))))
     {
         return false;
     }
@@ -126,7 +138,8 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
         c += 1e-6;
         det = a * c - b * b;
     }
-    if (det <= 0.0)
+    // A covariance that is huge on screen overflows here, and would give a conic of zeros or NaNs
+    if (!(det > 0.0) || !isFiniteBits(det))
     {
         return false;
     }
@@ -139,7 +152,12 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     float discriminant = max(0.1, mid * mid - det);
     float lambda1 = mid + sqrt(discriminant);
     float lambda2 = mid - sqrt(discriminant);
-    if (lambda2 <= 0.0)
+    if (!(lambda2 > 0.0))
+    {
+        return false;
+    }
+    // A NaN that the comparisons above let through ends up in one of these
+    if (!isFiniteBits(opacity) || !isFiniteBits(linearDepth) || !isFiniteBits(screenPos.x) || !isFiniteBits(screenPos.y))
     {
         return false;
     }
@@ -156,7 +174,7 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     return true;
 }
 
-// One instance for every tile the splat's box touches. The instances of a splat are next to each other.
+// One instance for every tile the splat's box touches, row by row. Up to RESERVE_SIZE of them are next to each other.
 void emitInstances(PreprocessRoot root, uint splatIndex, Gaussian2D gaussian)
 {
     int2 first = max(int2(floor((gaussian.screenPos - gaussian.radius) / float(TILE_SIZE))), int2(0, 0));
@@ -167,19 +185,29 @@ void emitInstances(PreprocessRoot root, uint splatIndex, Gaussian2D gaussian)
     }
 
     uint count = uint(last.x - first.x + 1) * uint(last.y - first.y + 1);
-    uint instance = rojoRHI::atomicAdd(root.counter, 0, count);
     uint depthKey = floatToSortableUint(gaussian.depth, 1); // Nearest first
-    for (int y = first.y; y <= last.y; ++y)
+    int2 tile = first;
+    for (uint begin = 0; begin < count; begin += RESERVE_SIZE)
     {
-        for (int x = first.x; x <= last.x; ++x)
+        // An addition of 0 reads the counter: an ordinary load would race with the additions of other threads
+        if (rojoRHI::atomicAdd(root.counter, 0, 0) >= INSTANCE_LIMIT)
         {
-            if (instance < root.capacity)
+            return;
+        }
+        uint reserved = min(count - begin, RESERVE_SIZE);
+        uint instance = rojoRHI::atomicAdd(root.counter, 0, reserved);
+        // Those that do not fit are counted all the same, which is how the CPU learns of the room to make. After
+        // one of them no other fits, as the counter only grows.
+        uint end = min(instance + reserved, root.capacity);
+        for (; instance < end; ++instance)
+        {
+            rojoRHI::store<uint2>(root.pairs, instance, uint2(depthKey, instance));
+            rojoRHI::store<uint>(root.tiles, instance, uint(tile.y) * root.tileCount.x + uint(tile.x));
+            rojoRHI::store<uint>(root.splats, instance, splatIndex);
+            if (++tile.x > last.x)
             {
-                rojoRHI::store<uint2>(root.pairs, instance, uint2(depthKey, instance));
-                rojoRHI::store<uint>(root.tiles, instance, uint(y) * root.tileCount.x + uint(x));
-                rojoRHI::store<uint>(root.splats, instance, splatIndex);
+                tile = int2(first.x, tile.y + 1);
             }
-            ++instance;
         }
     }
 }

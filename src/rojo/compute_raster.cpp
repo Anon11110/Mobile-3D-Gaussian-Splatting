@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <format>
 
 namespace msplat::rojo
 {
@@ -169,18 +170,24 @@ void DestroyIfMade(Device &device, Handle &handle)
 
 }        // namespace
 
-uint32_t ComputeRaster::MaxTileInstances(const Device &device)
+uint32_t ComputeRaster::MaxTileInstances(const Limits &limits)
 {
-	const Limits &limits = device.capabilities().limits;
 	// One group of the instance passes takes kGroupSize of them, and the sorter's pairs are the largest
 	// buffer per instance, reached through one address.
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * kGroupSize;
 	const uint64_t addressed  = std::min(limits.maxAddrOffset, limits.maxBufferSize) / (2 * sizeof(uint32_t));
-	return static_cast<uint32_t>(std::min<uint64_t>({dispatched, addressed, UINT32_MAX}));
+	return static_cast<uint32_t>(std::min<uint64_t>({dispatched, addressed, kMaxTileInstances}));
 }
 
 Result<ComputeRaster> ComputeRaster::Create(Device &device, Format targetFormat, uint32_t maxSplats, const ComputeRasterSettings &settings)
 {
+	// The projected splats are no larger per splat than what SplatPrecompute reaches at degree 0
+	const uint32_t limit = SplatPrecompute::MaxSplats(device, 0);
+	if (maxSplats > limit)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("compute raster: {} splats exceed the device's limit of {}", maxSplats, limit)});
+	}
+
 	ComputeRaster raster;
 	raster.m_maxSplats = maxSplats;
 	raster.m_settings  = settings;
@@ -432,7 +439,7 @@ Result<void> ComputeRaster::Resize(Device &device, Extent2D extent)
 		}
 	}
 
-	const uint32_t limit  = std::max(std::min(m_settings.maxTileInstances, MaxTileInstances(device)), 1u);
+	const uint32_t limit  = std::max(std::min(m_settings.maxTileInstances, MaxTileInstances(device.capabilities().limits)), 1u);
 	uint64_t       wanted = m_capacity;
 	if (m_capacity == 0)
 	{
@@ -548,7 +555,7 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.dispatchIndirect(device.address(m_groups));
 	list.barrier(std::array{kComputeToCompute});
 
-	m_sorter.Record(device, list);
+	m_sorter.Record(device, list, TileSortPasses(tilesX * tilesY));
 	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
 

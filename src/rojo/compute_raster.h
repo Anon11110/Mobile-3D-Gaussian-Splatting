@@ -26,11 +26,13 @@ static_assert(offsetof(Gaussian2D, screenPos) == 32);
 // touches. All buffers need BufferUsage::ShaderWrite.
 struct TileInstances
 {
-	rojoRHI::Buffer gaussians;           // A Gaussian2D per splat
-	rojoRHI::Buffer pairs;               // uint2(depth key, instance index) per instance
-	rojoRHI::Buffer tiles;               // uint per instance: its tile, row by row from the top left
-	rojoRHI::Buffer splats;              // uint per instance: its splat
-	rojoRHI::Buffer counter;             // One uint: the instances of the frame, which can exceed `capacity`
+	rojoRHI::Buffer gaussians;        // A Gaussian2D per splat
+	rojoRHI::Buffer pairs;            // uint2(depth key, instance index) per instance
+	rojoRHI::Buffer tiles;            // uint per instance: its tile, row by row from the top left
+	rojoRHI::Buffer splats;           // uint per instance: its splat
+	// One uint: the instances of the frame, which can exceed `capacity`. Splats stop adding to it at
+	// ComputeRaster::kMaxTileInstances.
+	rojoRHI::Buffer counter;
 	uint32_t        capacity = 0;        // Instances from this one on are dropped
 };
 
@@ -44,18 +46,30 @@ struct ComputeRasterSettings
 
 // Draws splats with compute shaders: one instance per 16x16 tile a splat touches, sorted by depth and then by
 // tile, and one thread group per tile that blends its instances nearest first into a texture.
+// Unlike the original path, both sorts are always the portable prescan, whatever sort method and shader variant
+// are set, and there are no transmittance statistics.
 class ComputeRaster
 {
   public:
 	static constexpr uint32_t kTileSize = 16;
+	// The most tile instances of a frame on any device. Splats stop adding to the counter from there on, so that
+	// it cannot wrap. The same number as INSTANCE_LIMIT in shaders/slang/ComputeRaster.slang.
+	static constexpr uint32_t kMaxTileInstances = 1u << 30;
 
 	// Creates the pipelines. `targetFormat` is that of Composite's target; `maxSplats` is as for SplatPrecompute.
 	static rojoRHI::Result<ComputeRaster> Create(rojoRHI::Device &device, rojoRHI::Format targetFormat, uint32_t maxSplats,
 	                                             const ComputeRasterSettings &settings = {});
 	void                                  Destroy(rojoRHI::Device &device);
 
-	// The most tile instances the device allows: what one dispatch covers and what the sorter takes.
-	static uint32_t MaxTileInstances(const rojoRHI::Device &device);
+	// The most tile instances a device with these limits allows: what one dispatch covers and what the sorter
+	// takes, up to kMaxTileInstances.
+	static uint32_t MaxTileInstances(const rojoRHI::Limits &limits);
+
+	// The passes of the sort by tile. A tile's index has 16 bits up to 65,536 tiles.
+	static constexpr uint32_t TileSortPasses(uint32_t tileCount)
+	{
+		return tileCount <= 0x10000 ? 2 : 4;
+	}
 
 	// Makes the buffers on the first call, the textures for `extent`, neither side 0, and more room for tile
 	// instances when an earlier frame ran out. Call at most once per device frame, before Rasterize, either
@@ -92,6 +106,11 @@ class ComputeRaster
 	TileInstances Instances() const
 	{
 		return {m_gaussians, m_sorter.Pairs(), m_tiles, m_splats, m_counter, m_capacity};
+	}
+	// The buffer the next Resize reads: the counter of an earlier frame.
+	rojoRHI::Buffer CountReadback() const
+	{
+		return m_readbacks[m_readback];
 	}
 	// int2(first, end) per tile into SortedInstances; (-1, -1) for a tile without instances.
 	rojoRHI::Buffer TileRanges() const

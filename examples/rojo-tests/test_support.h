@@ -146,6 +146,48 @@ inline std::vector<rojoRHI::IndexRange> TakeViews(rojoRHI::Device &device)
 	return taken;
 }
 
+// Fills the buffer table, so that the next Device::createBuffer fails. For the null backend, whose buffers on the
+// GPU hold no memory. The table holds 4 million, too many for the validation tracker to follow quickly, so the
+// device should be without it.
+class BufferTable
+{
+  public:
+	explicit BufferTable(rojoRHI::Device &device) :
+	    m_device(device)
+	{}
+
+	// Returns how many it made.
+	size_t Fill()
+	{
+		size_t made = 0;
+		while (auto buffer = m_device.createBuffer({.size = 4, .usage = rojoRHI::BufferUsage::ShaderWrite, .label = "filler"}))
+		{
+			m_fillers.push_back(*buffer);
+			++made;
+		}
+		return made;
+	}
+
+	void GiveBack(size_t count)
+	{
+		for (size_t i = 0; i < count; ++i)
+		{
+			m_device.destroy(m_fillers.back());
+			m_fillers.pop_back();
+		}
+		GiveBackViews(m_device);        // Runs the frames that free the slots
+	}
+
+	size_t Size() const
+	{
+		return m_fillers.size();
+	}
+
+  private:
+	rojoRHI::Device             &m_device;
+	std::vector<rojoRHI::Buffer> m_fillers;
+};
+
 inline constexpr rojoRHI::GlobalBarrier kCopyToCompute{
     .srcStage = rojoRHI::Stage::Copy, .srcAccess = rojoRHI::Access::CopyWrite, .dstStage = rojoRHI::Stage::ComputeShader, .dstAccess = rojoRHI::Access::ShaderRead | rojoRHI::Access::ShaderWrite};
 inline constexpr rojoRHI::GlobalBarrier kComputeToCopy{

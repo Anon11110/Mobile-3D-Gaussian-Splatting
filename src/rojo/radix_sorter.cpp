@@ -1,6 +1,7 @@
 #include "radix_sorter.h"
 #include "RojoShaders.h"
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <format>
 #include <vector>
@@ -19,7 +20,6 @@ constexpr uint32_t kRadixSortBins     = 256;
 constexpr uint32_t kMaxSortWorkgroups = 256;
 constexpr uint32_t kScanBlockSize     = 1024;
 constexpr uint32_t kBitsPerPass       = 8;
-constexpr uint32_t kPasses            = 4;
 
 // Matches RadixSortRoot in the shader.
 struct alignas(16) RadixSortRoot
@@ -247,8 +247,10 @@ void RadixSorter::RemoveSlot(Device &device)
 	m_slot = 0;
 }
 
-void RadixSorter::Record(Device &device, CommandList &list)
+void RadixSorter::Record(Device &device, CommandList &list, uint32_t passes)
 {
+	assert(passes == 2 || passes == 4);
+
 	RadixSortRoot root{
 	    .args        = device.address(m_args),
 	    .count       = device.address(Count()),
@@ -277,9 +279,9 @@ void RadixSorter::Record(Device &device, CommandList &list)
 	list.dispatch(1, 1, 1);
 	barrier(kArgsToSort);
 
-	for (uint32_t pass = 0; pass < kPasses; ++pass)
+	for (uint32_t pass = 0; pass < passes; ++pass)
 	{
-		const bool isLastPass = pass == kPasses - 1;
+		const bool isLastPass = pass == passes - 1;
 
 		const Buffer input  = m_pairs[pass % 2];
 		const Buffer output = isLastPass ? SortedValues() : m_pairs[(pass + 1) % 2];

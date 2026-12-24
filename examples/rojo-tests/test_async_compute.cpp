@@ -334,9 +334,7 @@ RHI_TEST(AsyncComputeMakesItsBuffersWhenFirstOn)
 }
 
 #ifdef MSPLAT_ROJO_NULL
-// A buffer of the second set cannot be made: the buffer table is full, with room for `room` more. The null
-// backend's buffers on the GPU hold no memory, so the table can be filled. It holds 4 million, too many for the
-// validation tracker to follow quickly, so it is off here.
+// A buffer of the second set cannot be made: the buffer table is full, with room for `room` more.
 RHI_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
 {
 	Messages messages;
@@ -346,43 +344,26 @@ RHI_TEST(AsyncComputeKeepsWhatThereWasWhenItsBuffersCannotBeMade)
 		Device &device = test.device;
 		Scenes  scenes(device);
 
-		SplatRenderer       renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
-		std::vector<Buffer> fillers;
-		const auto          fill = [&] {
-			size_t made = 0;
-			while (auto buffer = device.createBuffer({.size = 4, .usage = BufferUsage::ShaderWrite, .label = "filler"}))
-			{
-				fillers.push_back(*buffer);
-				++made;
-			}
-			return made;
-		};
-		const auto giveBack = [&](size_t count) {
-			for (size_t i = 0; i < count; ++i)
-			{
-				device.destroy(fillers.back());
-				fillers.pop_back();
-			}
-			GiveBackViews(device);        // Runs the frames that free the slots
-		};
-		fill();
+		SplatRenderer renderer = SplatRenderer::Create(device, scenes.scene.Count(), kColorFormat).value();
+		BufferTable   table(device);
+		table.Fill();
 		for (size_t room = 0; room < 5; ++room)
 		{
-			giveBack(room);
+			table.GiveBack(room);
 			RHI_ASSERT(!renderer.Resize(device, kSmall, Async()).has_value());
 			// What the failed call made is gone again
 			GiveBackViews(device);
-			RHI_ASSERT_EQ(room, fill());
+			RHI_ASSERT_EQ(room, table.Fill());
 		}
 		// A sorter that is to be replaced stays too: it needs 7 buffers and 2 more, after the other 3
 		SplatSettings other = Async();
 		other.sortMethod    = RadixSorter::SortMethod::IntegratedScan;
-		giveBack(11);
+		table.GiveBack(11);
 		RHI_ASSERT(!renderer.Resize(device, kSmall, other).has_value());
 		GiveBackViews(device);
-		RHI_ASSERT_EQ(size_t(11), fill());
+		RHI_ASSERT_EQ(size_t(11), table.Fill());
 
-		giveBack(fillers.size());
+		table.GiveBack(table.Size());
 		const std::array frames{Frame{.settings = Async()}, Frame{.settings = Async()}, Frame{.settings = other}, Frame{.settings = other}};
 		RunFrames(device, renderer, scenes, frames);
 		renderer.Destroy(device);

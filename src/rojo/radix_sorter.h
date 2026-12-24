@@ -61,8 +61,9 @@ class RadixSorter
 		return m_sortedValues[m_slot];
 	}
 
-	// Records the sort on a graphics or compute list, outside a render pass.
-	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list);
+	// Records the sort on a graphics or compute list, outside a render pass. It sorts by the low 8 * passes bits
+	// of the keys, and by the whole key with 4 passes. `passes` is 2 or 4.
+	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, uint32_t passes = 4);
 
   private:
 	// Creates every buffer and pipeline, stopping at the first failure.
