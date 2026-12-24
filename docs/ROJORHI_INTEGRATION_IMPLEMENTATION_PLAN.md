@@ -169,14 +169,13 @@ with the current renderer apply the projection correction to it (see Known diffe
   `flowers_1` plus a moved, turned and scaled train matches the current renderer to 71 to 73 dB with
   hardware drawing. The other techniques were not compared with it for two models.
 - Async compute is off by default, as in the current renderer. Frame times without and with it, in
-  Release at 1280x720, offscreen, median of 3. These results are unconfirmed: the timing runs never read the
-  picture back, and some frames may have finished without the full work. A check that read every picture
-  found them complete, so there is no sign of a drawing error.
+  Release at 1280x720, offscreen, median of 5 runs of 300 frames. The camera changed position every frame,
+  and every picture was read back and compared with the reference for its position; none was wrong.
 
-  | Technique             | `flowers_1` (ms, unconfirmed) | train (ms, unconfirmed) |
-  |-----------------------|-------------------------------|-------------------------|
-  | Hardware              | 5.0 to 3.2                    | 5.9 to 3.9              |
-  | Transmittance culling | 3.9 to 3.2                    | 4.7 to 3.9              |
+  | Technique             | `flowers_1` (ms) | train (ms) |
+  |-----------------------|------------------|------------|
+  | Hardware              | 5.1 to 3.4       | 6.0 to 4.5 |
+  | Transmittance culling | 3.9 to 3.2       | 4.7 to 3.8 |
 
   The picture is then one frame behind the camera and about 30 to 90 MB more memory is used. It has no
   effect with compute raster or the CPU sort. In a window most cases sit at the display's 120 Hz limit
