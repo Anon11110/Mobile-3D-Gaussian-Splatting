@@ -22,8 +22,6 @@
 #	endif
 #elif defined(__ANDROID__)
 #	define MSPLAT_PLATFORM_MOBILE 1
-#elif defined(__linux__)
-#	define MSPLAT_PLATFORM_DESKTOP 1
 #else
 #	define MSPLAT_PLATFORM_DESKTOP 1
 #endif

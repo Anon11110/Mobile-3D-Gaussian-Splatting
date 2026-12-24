@@ -1,15 +1,9 @@
-[submodule "rhi/third-party/Vulkan-Headers"]
-	path = rhi/third-party/Vulkan-Headers
-	url = https://github.com/KhronosGroup/Vulkan-Headers.git
 [submodule "third-party/glfw"]
 	path = third-party/glfw
 	url = https://github.com/glfw/glfw.git
 [submodule "third-party/imgui"]
 	path = third-party/imgui
 	url = https://github.com/ocornut/imgui.git
-[submodule "rhi/third-party/VMA"]
-	path = rhi/third-party/VMA
-	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
 [submodule "third-party/glm"]
 	path = third-party/glm
 	url = https://github.com/g-truc/glm.git
@@ -25,10 +19,6 @@
 [submodule "third-party/mimalloc"]
 	path = third-party/mimalloc
 	url = https://github.com/microsoft/mimalloc.git
-[submodule "rhi/third-party/metal-cpp"]
-	path = rhi/third-party/metal-cpp
-	url = https://github.com/bkaradzic/metal-cpp.git
-	branch = metal-cpp_26
 [submodule "rojo-rhi"]
 	path = rojo-rhi
 	url = https://github.com/AmanThuL/rojo-rhi.git

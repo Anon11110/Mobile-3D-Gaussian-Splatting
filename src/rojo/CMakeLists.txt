@@ -22,11 +22,11 @@ add_library(msplat-rojo STATIC
 target_include_directories(msplat-rojo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(msplat-rojo PUBLIC RojoRHI::RojoRHI engine core)
 msplat_add_rojo_shaders(msplat-rojo
-    ${MSPLAT_ROOT}/shaders/slang/ComputeRaster.slang
-    ${MSPLAT_ROOT}/shaders/slang/ComputeRasterComposite.slang
-    ${MSPLAT_ROOT}/shaders/slang/RadixSort.slang
-    ${MSPLAT_ROOT}/shaders/slang/RadixSortWaves.slang
-    ${MSPLAT_ROOT}/shaders/slang/SplatPrecompute.slang
-    ${MSPLAT_ROOT}/shaders/slang/SplatRaster.slang
-    ${MSPLAT_ROOT}/shaders/slang/TransmittanceRaster.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRaster.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterComposite.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSort.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSortWaves.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/SplatPrecompute.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/SplatRaster.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/TransmittanceRaster.slang
 )

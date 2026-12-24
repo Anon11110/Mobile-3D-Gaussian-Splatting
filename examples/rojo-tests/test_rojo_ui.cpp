@@ -505,7 +505,7 @@ ROJO_TEST(RojoRendererUiMovesAModel)
 	expected = {};
 	ROJO_ASSERT(matches());
 
-	// The ends of the current renderer's ranges
+	// The ends of the panel's ranges
 	models->SetTransform(0, {.position = {99.0f, -99.0f, 0.0f}, .rotation = {179.0f, 0.0f, 0.0f}, .scale = 9.9f});
 	expected = {.position = {100.0f, -99.0f, 0.0f}, .rotation = {180.0f, 0.0f, 0.0f}, .scale = 10.0f};
 	Drag(panel, ui, kXs[0], kPositionY, 50.0f);

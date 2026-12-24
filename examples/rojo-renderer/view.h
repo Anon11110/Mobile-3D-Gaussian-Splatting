@@ -8,10 +8,10 @@
 namespace msplat::rojo::renderer
 {
 
-// The camera of the command line, with the settings of the current renderer, for a target of options.size.
+// The camera of the command line, for a target of options.size.
 app::Camera MakeCamera(const Options &options);
 
-// The current renderer's projection for a target of `extent` pixels, neither side 0.
+// The renderer's projection for a target of `extent` pixels, neither side 0.
 void SetAspect(app::Camera &camera, rojoRHI::Extent2D extent);
 
 // The longest step Camera::Update moves by, so that a held key does not throw the camera after a stall.

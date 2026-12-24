@@ -6,8 +6,8 @@
 using namespace rojoRHI;
 using namespace msplat::rojo::test;
 
-// third-party/imgui, which the current renderer uses, is older than this.
-static_assert(IMGUI_VERSION_NUM >= 19280, "these are not the Dear ImGui headers of msplat-imgui-rojo");
+// The version RojoRHI's ImGui adapter is tested with, or a later one.
+static_assert(IMGUI_VERSION_NUM >= 19280, "third-party/imgui is older than the adapter is tested with");
 
 namespace
 {

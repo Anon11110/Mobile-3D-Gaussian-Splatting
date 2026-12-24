@@ -7,7 +7,7 @@
 namespace msplat::rojo
 {
 
-// Per-splat inputs, laid out as Scene::UploadAttributeData writes them (src/engine/scene/scene.cpp).
+// Per-splat inputs, the buffers that SplatScene fills.
 struct SplatInputs
 {
 	rojoRHI::Addr positions;            // float4 per splat
@@ -20,10 +20,10 @@ struct SplatInputs
 	uint32_t      shDegree = 0;        // 0 to 3; higher values count as 3
 };
 
-// Camera and splat settings, the fields of FrameUBO (shaders/shaderio.h). Matrices are in glm order.
+// Camera and splat settings, laid out as the shader reads them. Matrices are in glm order.
 // Clip space is +y up, and focal is projection[0][0] * viewport[0] / 2 and projection[1][1] * viewport[1] / 2
 // with their signs. projection[1][1] may have either sign. A negative one puts world +y at the bottom of the
-// image, as the current renderer does (see MakeSplatFrame).
+// image, as app::Camera's does (see MakeSplatFrame).
 struct SplatFrame
 {
 	float    view[16];

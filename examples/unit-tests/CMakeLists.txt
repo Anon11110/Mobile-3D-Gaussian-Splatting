@@ -11,17 +11,13 @@ add_executable(unit-tests
     test_custom_vector.cpp
     test_hash.cpp
     test_string.cpp
-    test_async_buffer_upload.cpp
-    test_scene.cpp
     test_splat_loader.cpp
 )
 
-# Link with core library, engine, and RHI
+# Link with core and engine libraries
 target_link_libraries(unit-tests PRIVATE
-    engine-rhi
     engine
     core
-    RHI
     Threads::Threads
 )
 

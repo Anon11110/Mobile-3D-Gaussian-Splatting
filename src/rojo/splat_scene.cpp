@@ -22,8 +22,7 @@ namespace
 constexpr uint32_t kShCoeffsPerChannel = 15;
 constexpr uint32_t kShWordsPerSplat    = 24;
 
-// FloatToHalf and PackHalf2x16 give what those of src/engine/scene/scene.cpp give, which keeps them to
-// itself. They round towards zero, and give a signed zero below the normal range of a half.
+// FloatToHalf and PackHalf2x16 round towards zero, and give a signed zero below the normal range of a half.
 uint16_t FloatToHalf(float value)
 {
 	uint32_t f;

@@ -97,7 +97,7 @@ void Camera::SetTarget(const math::vec3 &target)
 void Camera::SetPerspectiveProjection(float fov, float aspect, float nearPlane, float farPlane)
 {
 	m_projectionMatrix = math::Perspective(math::Radians(fov), aspect, nearPlane, farPlane);
-	// Flip Y for Vulkan's coordinate system
+	// Puts world +y at the bottom of the image
 	m_projectionMatrix[1][1] *= -1;
 }
 
@@ -105,7 +105,7 @@ void Camera::SetOrthographicProjection(float left, float right, float bottom, fl
                                        float nearPlane, float farPlane)
 {
 	m_projectionMatrix = math::Ortho(left, right, bottom, top, nearPlane, farPlane);
-	// Flip Y for Vulkan's coordinate system
+	// Puts world +y at the bottom of the image
 	m_projectionMatrix[1][1] *= -1;
 }
 

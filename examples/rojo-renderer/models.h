@@ -26,7 +26,7 @@ struct Transform
 	float      scale = 1.0f;
 };
 
-// translate * rotZ * rotY * rotX * scale, as in the current renderer.
+// translate * rotZ * rotY * rotX * scale.
 math::mat4 ModelMatrix(const Transform &transform);
 
 struct Model
@@ -37,7 +37,7 @@ struct Model
 	uint32_t                                id = 0;        // Given by SceneModels; the panel's widgets keep it
 };
 
-// The models the panel offers, those of the current renderer, where the download script puts them.
+// The models the panel offers, where the download script puts them.
 struct ModelFile
 {
 	const char *name;

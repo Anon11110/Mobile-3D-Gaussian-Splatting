@@ -12,5 +12,5 @@ target_include_directories(msplat-rojo-imgui-adapter
     PUBLIC "${adapter_dir}/Include"
     PRIVATE "${adapter_dir}/Source"
 )
-target_link_libraries(msplat-rojo-imgui-adapter PUBLIC msplat-imgui-rojo RojoRHI::RojoRHI)
+target_link_libraries(msplat-rojo-imgui-adapter PUBLIC imgui RojoRHI::RojoRHI)
 msplat_add_rojo_shaders(msplat-rojo-imgui-adapter HEADER ImGuiShaders.h "${adapter_dir}/Shaders/ImGui.slang")

@@ -7,7 +7,7 @@
 namespace msplat::rojo
 {
 
-// The thresholds the current renderer offers. Above 1, every pixel counts as saturated.
+// The range of the saturation threshold. Above 1, every pixel counts as saturated.
 inline constexpr float kMinSaturationThreshold = 0.001f;
 inline constexpr float kMaxSaturationThreshold = 1.001f;
 

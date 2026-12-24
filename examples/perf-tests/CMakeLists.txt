@@ -19,13 +19,3 @@ set_target_properties(perf-tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/bin/Debug
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/bin/Release
 )
-
-# Add platform-specific libraries for threading
-if(WIN32)
-    # Windows threading support is built-in
-elseif(APPLE)
-    # macOS threading support is built-in
-else()
-    # Linux - link pthread
-    target_link_libraries(perf-tests PRIVATE pthread)
-endif()

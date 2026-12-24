@@ -11,7 +11,7 @@ namespace
 
 constexpr float kControlWidth = 240.0f;        // Leaves room for the labels
 
-// The ranges of the current renderer. Returns true when a value changed.
+// Returns true when a value changed.
 bool BuildTransform(Transform &transform)
 {
 	ImGui::PushItemWidth(kControlWidth);

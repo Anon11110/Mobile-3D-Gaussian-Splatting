@@ -339,7 +339,7 @@ ROJO_TEST(SplatScenePacksSplatsWithoutSh)
 	                     6.5, 0, 2.5, 0, 0.25, 0, 6.5, 0},
 	                    1e-5, "covariances"));
 	// Half floats, red and blue in the low bits. 0.5 is 3800 and 1 is 3c00. Splat 1's red, 0.5 + 0.2820948,
-	// is 1601.7 / 2048: the old renderer rounds towards zero, to 3a41.
+	// is 1601.7 / 2048: packing rounds towards zero, to 3a41.
 	ROJO_ASSERT(SameWords(packed.colors,
 	                      {0x3c003800, 0x38000000,
 	                       0x38003a41, 0x3c003800,
@@ -394,12 +394,12 @@ ROJO_TEST(SplatScenePacksShByCoefficient)
 	return true;
 }
 
-ROJO_TEST(SplatScenePacksHalfsAsTheOldRendererDoes)
+ROJO_TEST(SplatScenePacksHalfsRoundingTowardsZero)
 {
 	SplatSoA splats  = MakeSplats(1, 45);
 	splats.fRest[0]  = 1.0f + 0.75f / 1024.0f;        // Between two halves: rounds towards zero
 	splats.fRest[15] = 1e6f;                          // Above the range: the largest half
-	splats.fRest[30] = -std::ldexp(1.0f, -15);        // Below the normal range: scene.cpp gives a signed zero
+	splats.fRest[30] = -std::ldexp(1.0f, -15);        // Below the normal range: a signed zero
 
 	const PackedSplats packed = msplat::rojo::PackSplats(splats, math::mat4(1.0f));
 	ROJO_ASSERT(packed.shRest.size() == 24);

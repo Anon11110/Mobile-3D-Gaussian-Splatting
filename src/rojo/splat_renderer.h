@@ -14,7 +14,7 @@
 namespace msplat::rojo
 {
 
-// The frame settings of the current renderer for a target of `extent` pixels. The other arguments are
+// The frame settings for a target of `extent` pixels. The other arguments are
 // app::Camera's GetViewMatrix(), GetProjectionMatrix() and GetPosition(). The projection is used as it is:
 // with a negative projection[1][1], as the camera's is, world +y points down in the image.
 SplatFrame MakeSplatFrame(const math::mat4 &view, const math::mat4 &projection, const math::vec3 &cameraPos, rojoRHI::Extent2D extent);

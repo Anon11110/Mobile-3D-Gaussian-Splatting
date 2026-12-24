@@ -232,7 +232,7 @@ ROJO_TEST(RojoRendererOptionsReadsTransmittanceCulling)
 	ROJO_ASSERT(settings->splats.transmittance.saturationThreshold == 1.001f);
 	ROJO_ASSERT(Parse({"--chunks", "8", "--saturation-threshold", "0.001"}).has_value());
 
-	// The ranges of the current renderer's sliders
+	// The ranges of the panel's sliders
 	for (const char *chunks : {"", "0", "9", "-1", "2.5", "four"})
 	{
 		ROJO_ASSERT(Refused({"--chunks", chunks}));
@@ -333,7 +333,7 @@ ROJO_TEST(RojoRendererTimeStepIsCappedAfterAStall)
 	return true;
 }
 
-// Whether `projection` is the current renderer's for a target of this aspect: a vertical field of view of 45
+// Whether `projection` is the renderer's for a target of this aspect: a vertical field of view of 45
 // degrees, y negated, and the near and far planes at 0.1 and 1000.
 bool IsRendererProjection(const math::mat4 &projection, float aspect)
 {

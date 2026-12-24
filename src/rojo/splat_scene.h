@@ -22,7 +22,7 @@ struct SplatModel
 	math::mat4              matrix = math::Identity();
 };
 
-// The data behind SplatInputs, the models one after the other, as Scene::UploadAttributeData lays it out.
+// The data behind SplatInputs, the models one after the other.
 struct PackedSplats
 {
 	std::vector<float>    positions;            // 4 per splat
@@ -37,7 +37,7 @@ struct PackedSplats
 PackedSplats PackSplats(std::span<const SplatModel> models);
 PackedSplats PackSplats(const engine::SplatSoA &splats, const math::mat4 &model);
 
-// Turns the axes of a splat file into the renderer's, as GaussianSplatRendererApp::LoadSplatFile does.
+// Turns the axes of a splat file into the renderer's.
 void ConvertAxes(engine::SplatSoA &splats);
 
 // Loads a .ply or .splat file and converts its axes.
@@ -59,7 +59,7 @@ class SplatScene
 	SplatInputs Inputs(rojoRHI::CommandList &list) const;
 
 	// Moves a model. `splats` are those it was made from. SH colours are taken along the view direction in the
-	// world, so they do not turn with the model, as in the current renderer.
+	// world, so they do not turn with the model.
 	void SetMatrix(uint32_t model, const engine::SplatSoA &splats, const math::mat4 &matrix);
 
 	uint32_t Count() const

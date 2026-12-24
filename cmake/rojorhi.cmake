@@ -1,7 +1,7 @@
 # RojoRHI and the targets that use it. ROJORHI_BACKEND selects metal4 (default on macOS), d3d12 (default
 # on Windows) or null, which runs the tests without a GPU.
 
-set(ROJORHI_DIR "${MSPLAT_ROOT}/rojo-rhi")
+set(ROJORHI_DIR "${CMAKE_SOURCE_DIR}/rojo-rhi")
 if(NOT EXISTS "${ROJORHI_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "RojoRHI not found. Run: git submodule update --init rojo-rhi")
 endif()
@@ -9,7 +9,6 @@ endif()
 if(WIN32 AND NOT DEFINED ROJORHI_BACKEND)
     set(ROJORHI_BACKEND d3d12 CACHE STRING "Backend for RojoRHI: null, d3d12 or metal4")
 endif()
-include("${CMAKE_CURRENT_LIST_DIR}/imgui_rojo.cmake")
 add_subdirectory("${ROJORHI_DIR}" "${CMAKE_BINARY_DIR}/rojorhi" EXCLUDE_FROM_ALL)
 message(STATUS "RojoRHI backend: ${ROJORHI_BACKEND}")
 
@@ -35,7 +34,7 @@ function(msplat_add_rojo_shaders target)
         get_filename_component(name "${source}" NAME_WE)
         list(APPEND libraries --library "${name}=${out_dir}/${name}.${ROJORHI_BACKEND}lib")
     endforeach()
-    file(GLOB includes CONFIGURE_DEPENDS "${MSPLAT_ROOT}/shaders/slang/*.slang")
+    file(GLOB includes CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/slang/*.slang")
     file(GLOB tools CONFIGURE_DEPENDS "${ROJORHI_DIR}/Tools/*.py")
 
     add_custom_command(
@@ -44,7 +43,7 @@ function(msplat_add_rojo_shaders target)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
         COMMAND "${Python3_EXECUTABLE}" "${ROJORHI_DIR}/Tools/package_shaders.py"
                 --slangc "${MSPLAT_SLANGC}" --module-dir "${ROJORHI_DIR}/Shaders/RojoRHI"
-                -I "${MSPLAT_ROOT}/shaders/slang"
+                -I "${CMAKE_SOURCE_DIR}/shaders/slang"
                 --target ${ROJORHI_BACKEND} --out "${out_dir}" ${sources}
         COMMAND "${Python3_EXECUTABLE}" "${ROJORHI_DIR}/Tools/embed_library.py"
                 --out "${out_dir}/${arg_HEADER}" --format ${ROJORHI_BACKEND} ${libraries}
@@ -57,5 +56,5 @@ function(msplat_add_rojo_shaders target)
     target_include_directories(${target} PRIVATE "${out_dir}")
 endfunction()
 
-add_subdirectory("${MSPLAT_ROOT}/src/rojo" "${CMAKE_BINARY_DIR}/msplat-rojo")
+add_subdirectory("${CMAKE_SOURCE_DIR}/src/rojo" "${CMAKE_BINARY_DIR}/msplat-rojo")
 include("${CMAKE_CURRENT_LIST_DIR}/rojorhi_imgui.cmake")

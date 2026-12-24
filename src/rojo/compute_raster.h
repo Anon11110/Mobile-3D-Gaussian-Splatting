@@ -46,8 +46,8 @@ struct ComputeRasterSettings
 
 // Draws splats with compute shaders: one instance per 16x16 tile a splat touches, sorted by depth and then by
 // tile, and one thread group per tile that blends its instances nearest first into a texture.
-// Unlike the original path, both sorts are always the portable prescan, whatever sort method and shader variant
-// are set, and there are no transmittance statistics.
+// Both sorts are always the portable prescan, whatever sort method and shader variant are set, and there are no
+// transmittance statistics.
 class ComputeRaster
 {
   public:
