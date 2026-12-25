@@ -5,6 +5,7 @@
 #include "frame.h"
 #include "models.h"
 #include "options.h"
+#include "platform.h"
 #include "splat_renderer.h"
 #include "splat_scene.h"
 #include "window.h"
@@ -58,7 +59,13 @@ void Run(const Options &options, std::vector<Model> loaded)
 	const std::string_view adapter = device.capabilities().adapterName;
 	std::cout << "RojoRHI device: " << adapter << ", backend " << backend << " (" << device.capabilities().floorName << ")" << std::endl;
 
-	SceneModels models = Check(SceneModels::Create(device, std::move(loaded)), "Loading the scene");
+	Result<SceneModels> created = SceneModels::Create(device, std::move(loaded));
+	if (!created)
+	{
+		// Here and below the device goes before the error is thrown: the app's process lives on after its activity
+		destroyDevice(device);
+	}
+	SceneModels models = Check(std::move(created), "Loading the scene");
 
 	const UiInfo info{.backend = std::string(backend), .adapter = std::string(adapter)};
 
@@ -76,7 +83,7 @@ void Run(const Options &options, std::vector<Model> loaded)
 	models.Destroy(device);
 	destroyDevice(device);
 	// Thrown only now, so that the device is gone before the window
-	Check(drawn, "Resizing the splat passes");
+	Check(drawn, "Rendering");
 }
 
 }        // namespace
@@ -101,9 +108,16 @@ int main(int argc, char **argv)
 	setMessageCallback(LogMessage, nullptr);
 	try
 	{
-		// Before the device and the window, so that a wrong path fails at once
+		// Before the device and the window, so that a wrong path fails at once. The app has no download script and
+		// no say in what is where, so it takes any model that was put in its folder.
+		const std::vector<std::filesystem::path> scenes = ChooseScenes(*options, kAndroid);
+		if (scenes.empty())
+		{
+			std::cerr << "No scene found: none of the files that the panel offers is in " << (std::filesystem::current_path() / "assets/splats").string() << std::endl;
+			return 1;
+		}
 		std::vector<Model> models;
-		for (const std::filesystem::path &scene : options->scenes)
+		for (const std::filesystem::path &scene : scenes)
 		{
 			Result<Model> model = LoadModel(scene);
 			if (!model)

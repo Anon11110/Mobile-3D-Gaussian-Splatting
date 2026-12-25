@@ -144,7 +144,6 @@ bool ParseSize(std::string_view text, Options &options)
 std::expected<Options, std::string> ParseOptions(std::span<const char *const> arguments)
 {
 	Options options;
-	bool    sceneGiven = false;
 	for (size_t i = 0; i < arguments.size(); ++i)
 	{
 		const std::string_view name = arguments[i];
@@ -194,7 +193,7 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		bool valid = true;
 		if (name == "--scene")
 		{
-			if (!std::exchange(sceneGiven, true))
+			if (!std::exchange(options.sceneGiven, true))
 			{
 				options.scenes.clear();        // The default
 			}

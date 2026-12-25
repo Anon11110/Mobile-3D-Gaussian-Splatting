@@ -44,6 +44,7 @@ inline constexpr const char *kDefaultScene = "assets/splats/flowers_1/flowers_1.
 struct Options
 {
 	std::vector<std::filesystem::path> scenes{kDefaultScene};        // One model each
+	bool                               sceneGiven = false;           // --scene was given, so scenes are those named
 	math::vec3                         cameraPosition{0.0f, 0.0f, 3.0f};
 	math::vec3                         cameraTarget{0.0f, 0.0f, 0.0f};
 	rojoRHI::Extent2D                  size{1280, 720};

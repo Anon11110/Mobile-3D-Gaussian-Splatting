@@ -1,5 +1,6 @@
 #pragma once
 
+#include "options.h"
 #include "splat_renderer.h"
 #include "splat_scene.h"
 #include <array>
@@ -50,6 +51,11 @@ inline constexpr std::array<ModelFile, 5> kModelFiles{{
     {"Bicycle (7K)", "assets/splats/bicycle/point_cloud/iteration_7000/point_cloud.ply"},
     {"Kitchen (7K)", "assets/splats/kitchen/kitchen-7k.splat"},
 }};
+
+// The scenes to load. Those named with --scene are taken as they are. When none was named, it is kDefaultScene,
+// or with `orFirstModel`, if that file does not exist, the first of kModelFiles that does; if none does, the
+// result is empty. Paths are relative to the working directory.
+std::vector<std::filesystem::path> ChooseScenes(const Options &options, bool orFirstModel);
 
 // Loads a file with LoadSplats. The name is that of kModelFiles for a path listed there, else the file's.
 rojoRHI::Result<Model> LoadModel(const std::filesystem::path &path);
@@ -115,7 +121,7 @@ class SceneModels
 };
 
 // The panel's section about the models: offers kModelFiles that exist, and lists the models with their
-// controls. Call inside the panel's window.
-void BuildModelSection(SceneModels &models);
+// controls. Call inside the panel's window. `scale` is that of the panel's fonts and sizes.
+void BuildModelSection(SceneModels &models, float scale = 1.0f);
 
 }        // namespace msplat::rojo::renderer

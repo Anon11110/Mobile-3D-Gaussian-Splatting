@@ -23,6 +23,10 @@ struct UiInfo
 	uint32_t    shDegree   = 0;
 };
 
+// The factor that sizes and fonts grow by on a touch screen of `density` dpi, as AConfiguration_getDensity gives
+// it: the density over 240, at least 1. The values that stand for "any" and "none", and 0, are taken as unknown.
+float DensityScale(uint32_t density);
+
 // Dear ImGui and the renderer's panel, drawn over the splats. ImGui's state is one per process, so there is at
 // most one Ui at a time, and it is destroyed before the device.
 class Ui
@@ -30,7 +34,11 @@ class Ui
   public:
 	// With a window, ImGui takes its input from it, after calling the callbacks already set on it. Without one, as
 	// for a capture, there is no input, one ImGui unit is one pixel and frame times are not shown. Throws on failure.
-	Ui(rojoRHI::Device &device, GLFWwindow *window, UiInfo info, bool visible);
+	// A `touchScale` above 0 makes the Ui that of a touch screen, which has no window of GLFW's but gives it input:
+	// frame times are shown, the panel starts collapsed and cannot be closed, and its fonts and sizes grow by
+	// `touchScale`, by Dear ImGui's FontScaleDpi and ScaleAllSizes. The caller feeds input to Dear ImGui, and the
+	// frame's time to SetFrameSeconds.
+	Ui(rojoRHI::Device &device, GLFWwindow *window, UiInfo info, bool visible, float touchScale = 0.0f);
 	~Ui();
 	Ui(const Ui &)            = delete;
 	Ui &operator=(const Ui &) = delete;
@@ -46,9 +54,24 @@ class Ui
 		m_timings = std::move(timings);
 	}
 
+	// The time since the last frame, for the next NewFrame of a touch Ui; a GLFW window's Ui gets it from GLFW's backend, and a
+	// capture, which has none, keeps Dear ImGui's default.
+	// A time that is not above 0 counts as 1/60 s.
+	void SetFrameSeconds(double seconds)
+	{
+		m_seconds = seconds;
+	}
+
 	// Whether the mouse or the keyboard is the panel's, as of the last NewFrame.
 	bool WantsMouse() const;
 	bool WantsKeyboard() const;
+
+	// Whether a touch at this pixel is the panel's: a window of Dear ImGui's is there as of the last NewFrame, or a
+	// popup such as a list is open. Unlike WantsMouse it does not depend on the input that Dear ImGui still holds back.
+	bool Covers(float x, float y) const;
+
+	// Ends a touch Ui's press without a click, for a gesture or a window that the system took away.
+	void ReleaseTouch();
 
 	// Builds the panel for one frame into a target of `framebuffer` pixels. Call once per frame, with no device
 	// frame open. The panel shows and changes `settings`, and `models` if given, whose splats it then counts in
@@ -65,7 +88,12 @@ class Ui
   private:
 	UiInfo                m_info;
 	std::vector<TimeLine> m_timings;
-	bool                  m_window  = false;
+	bool                  m_measured = false;        // Frame times are real: a GLFW window, or a touch screen
+	bool                  m_glfw     = false;        // ImGui takes its input from a GLFW window
+	bool                  m_touch    = false;
+	float                 m_scale    = 1.0f;        // Of fonts and sizes
+	double                m_seconds  = 0.0;
+	rojoRHI::Extent2D     m_panelDisplay;        // The display's size when the panel was last built
 	bool                  m_visible = true;
 };
 

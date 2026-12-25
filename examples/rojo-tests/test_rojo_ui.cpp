@@ -1,5 +1,6 @@
 // The panel of rojo-renderer, drawn offscreen as for a capture with --ui.
 
+#include "frame.h"
 #include "models.h"
 #include "splat_renderer.h"
 #include "test_support.h"
@@ -16,6 +17,7 @@ using msplat::rojo::RadixSorter;
 using msplat::rojo::SortDevice;
 using msplat::rojo::SplatSettings;
 using msplat::rojo::SplatTechnique;
+using msplat::rojo::renderer::kColorFormat;
 using msplat::rojo::renderer::LoadModel;
 using msplat::rojo::renderer::ModelMatrix;
 using msplat::rojo::renderer::SceneModels;
@@ -58,7 +60,7 @@ struct PanelTarget
 	explicit PanelTarget(Device &device) :
 	    device(device)
 	{
-		auto createdTarget   = device.createTexture({.format = Format::BGRA8Unorm, .extent = {kWidth, kHeight, 1}, .usage = TextureUsage::RenderTarget, .label = "target"});
+		auto createdTarget   = device.createTexture({.format = kColorFormat, .extent = {kWidth, kHeight, 1}, .usage = TextureUsage::RenderTarget, .label = "target"});
 		auto createdReadback = device.createBuffer({.size = kRowPitch * kHeight, .memory = Memory::Readback, .label = "readback"});
 		auto createdFence    = device.createFence(0, "done");
 		if (createdTarget && createdReadback && createdFence)
@@ -604,12 +606,15 @@ ROJO_TEST(RojoRendererUiShowsWhyALoadFailed)
 	ROJO_ASSERT(models.has_value());
 	panel.models = &*models;
 
-	const auto red = [&] {
+	// The bytes of red and blue in a pixel
+	constexpr size_t kRed  = kColorFormat == Format::BGRA8Unorm ? 2 : 0;
+	constexpr size_t kBlue = 2 - kRed;
+	const auto       red   = [&] {
 		const auto *pixels = reinterpret_cast<const uint8_t *>(test.device.cpuPointer(panel.readback));
 		int         count  = 0;
 		for (size_t i = 0; i < size_t(kRowPitch) * kHeight; i += 4)
 		{
-			count += pixels[i + 2] > 200 && pixels[i + 1] > 60 && pixels[i + 1] < 140 && pixels[i] > 60 && pixels[i] < 140;
+			count += pixels[i + kRed] > 200 && pixels[i + 1] > 60 && pixels[i + 1] < 140 && pixels[i + kBlue] > 60 && pixels[i + kBlue] < 140;
 		}
 		return count;
 	};

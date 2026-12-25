@@ -96,7 +96,7 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 	}
 
 	const std::span<const std::byte> pixels(device.cpuPointer(readback), size);
-	const auto                       written = WritePpm(options.capture, extent.width, extent.height, pixels, rowPitch);
+	const auto                       written = WritePpm(options.capture, extent.width, extent.height, kColorFormat, pixels, rowPitch);
 
 	device.destroy(fence);
 	device.destroy(readback);

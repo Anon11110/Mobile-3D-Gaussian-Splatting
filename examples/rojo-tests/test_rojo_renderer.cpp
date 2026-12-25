@@ -26,6 +26,7 @@
 #endif
 
 using namespace msplat::rojo::renderer;
+using rojoRHI::Format;
 namespace math = msplat::math;
 
 namespace
@@ -423,7 +424,7 @@ ROJO_TEST(RojoRendererPpmWritesRgbTopRowFirst)
 	const std::vector<std::byte> pixels = Bytes({3, 2, 1, 255, 6, 5, 4, 0, 99, 99, 99, 99,
 	                                             9, 8, 7, 128, 200, 10, 255, 1});
 
-	const auto written = WritePpm(directory.path / "image.ppm", 2, 2, pixels, 12);
+	const auto written = WritePpm(directory.path / "image.ppm", 2, 2, Format::BGRA8Unorm, pixels, 12);
 	if (!written)
 	{
 		std::cerr << written.error() << std::endl;
@@ -434,26 +435,61 @@ ROJO_TEST(RojoRendererPpmWritesRgbTopRowFirst)
 	return true;
 }
 
+// The same picture as above in the other byte order: the bytes of red and blue swap places.
+ROJO_TEST(RojoRendererPpmWritesRgbaPixelsAsTheyAre)
+{
+	const PpmDirectory           directory;
+	const std::vector<std::byte> pixels = Bytes({1, 2, 3, 255, 4, 5, 6, 0, 99, 99, 99, 99,
+	                                             7, 8, 9, 128, 10, 200, 255, 1});
+
+	const auto written = WritePpm(directory.path / "image.ppm", 2, 2, Format::RGBA8Unorm, pixels, 12);
+	if (!written)
+	{
+		std::cerr << written.error() << std::endl;
+		return false;
+	}
+	const std::string expected = std::string("P6\n2 2\n255\n") + std::string{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, char(200), char(255)};
+	ROJO_ASSERT(ReadFile(directory.path / "image.ppm") == expected);
+
+	// The format of captured images writes them right, whatever the platform has it
+	const std::vector<std::byte> red = kColorFormat == Format::RGBA8Unorm ? Bytes({255, 0, 0, 255}) : Bytes({0, 0, 255, 255});
+	ROJO_ASSERT(WritePpm(directory.path / "red.ppm", 1, 1, kColorFormat, red, 4));
+	const std::string redPpm = std::string("P6\n1 1\n255\n") + std::string{char(255), 0, 0};
+	ROJO_ASSERT(ReadFile(directory.path / "red.ppm") == redPpm);
+	return true;
+}
+
+// Other formats are not pixels of three colour bytes and an alpha, and are not written as if they were.
+ROJO_TEST(RojoRendererPpmRefusesOtherFormats)
+{
+	const PpmDirectory           directory;
+	const std::vector<std::byte> pixels  = Bytes({1, 2, 3, 4});
+	const auto                   refused = WritePpm(directory.path / "image.ppm", 1, 1, Format::R8Unorm, pixels, 4);
+	ROJO_ASSERT(!refused);
+	ROJO_ASSERT(!std::filesystem::exists(directory.path / "image.ppm"));
+	return true;
+}
+
 ROJO_TEST(RojoRendererPpmReportsWhatItCannotWrite)
 {
 	const PpmDirectory           directory;
 	const std::vector<std::byte> pixels = Bytes({1, 2, 3, 4, 5, 6, 7, 8});
 
-	const auto noDirectory = WritePpm(directory.path / "missing" / "image.ppm", 2, 1, pixels, 8);
+	const auto noDirectory = WritePpm(directory.path / "missing" / "image.ppm", 2, 1, Format::BGRA8Unorm, pixels, 8);
 	ROJO_ASSERT(!noDirectory);
 	ROJO_ASSERT(noDirectory.error().find("image.ppm") != std::string::npos);
 
 	// Fewer bytes than the image, a pitch below a row, and no pixels
-	ROJO_ASSERT(!WritePpm(directory.path / "short.ppm", 2, 2, pixels, 8));
-	ROJO_ASSERT(!WritePpm(directory.path / "pitch.ppm", 2, 1, pixels, 4));
-	ROJO_ASSERT(!WritePpm(directory.path / "none.ppm", 0, 1, pixels, 8));
+	ROJO_ASSERT(!WritePpm(directory.path / "short.ppm", 2, 2, Format::BGRA8Unorm, pixels, 8));
+	ROJO_ASSERT(!WritePpm(directory.path / "pitch.ppm", 2, 1, Format::BGRA8Unorm, pixels, 4));
+	ROJO_ASSERT(!WritePpm(directory.path / "none.ppm", 0, 1, Format::BGRA8Unorm, pixels, 8));
 	ROJO_ASSERT(!std::filesystem::exists(directory.path / "short.ppm"));
 	ROJO_ASSERT(!std::filesystem::exists(directory.path / "pitch.ppm"));
 	ROJO_ASSERT(!std::filesystem::exists(directory.path / "none.ppm"));
 
 	// A directory cannot be opened as a file, and is not to be removed as a partial file would be
 	std::filesystem::create_directory(directory.path / "taken.ppm");
-	ROJO_ASSERT(!WritePpm(directory.path / "taken.ppm", 2, 1, pixels, 8));
+	ROJO_ASSERT(!WritePpm(directory.path / "taken.ppm", 2, 1, Format::BGRA8Unorm, pixels, 8));
 	ROJO_ASSERT(std::filesystem::is_directory(directory.path / "taken.ppm"));
 	return true;
 }
@@ -470,7 +506,7 @@ ROJO_TEST(RojoRendererPpmRemovesAPartialFile)
 	const auto   onTooBig = std::signal(SIGXFSZ, SIG_IGN);
 	const rlimit limit{1000, unlimited.rlim_max};
 	const bool   limited = setrlimit(RLIMIT_FSIZE, &limit) == 0;
-	const auto   written = WritePpm(directory.path / "image.ppm", 64, 64, pixels, 64 * 4);
+	const auto   written = WritePpm(directory.path / "image.ppm", 64, 64, Format::BGRA8Unorm, pixels, 64 * 4);
 	setrlimit(RLIMIT_FSIZE, &unlimited);
 	std::signal(SIGXFSZ, onTooBig);
 

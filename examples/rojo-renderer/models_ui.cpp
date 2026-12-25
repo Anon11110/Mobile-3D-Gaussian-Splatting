@@ -12,9 +12,9 @@ namespace
 constexpr float kControlWidth = 240.0f;        // Leaves room for the labels
 
 // Returns true when a value changed.
-bool BuildTransform(Transform &transform)
+bool BuildTransform(Transform &transform, float scale)
 {
-	ImGui::PushItemWidth(kControlWidth);
+	ImGui::PushItemWidth(kControlWidth * scale);
 	bool changed = ImGui::DragFloat3("Position", &transform.position.x, 0.1f, -100.0f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 	changed |= ImGui::DragFloat3("Rotation", &transform.rotation.x, 1.0f, -180.0f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
 	changed |= ImGui::DragFloat("Scale", &transform.scale, 0.01f, 0.01f, 10.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -28,7 +28,7 @@ bool BuildTransform(Transform &transform)
 }
 
 // Loads one of kModelFiles, those that exist below the working directory.
-void BuildLoad(SceneModels &models)
+void BuildLoad(SceneModels &models, float scale)
 {
 	std::array<bool, kModelFiles.size()> exists{};
 	size_t                               first = kModelFiles.size();
@@ -48,7 +48,7 @@ void BuildLoad(SceneModels &models)
 		models.selected = static_cast<int>(first);
 	}
 
-	ImGui::SetNextItemWidth(kControlWidth);
+	ImGui::SetNextItemWidth(kControlWidth * scale);
 	if (ImGui::BeginCombo("##model", kModelFiles[models.selected].name))
 	{
 		for (int i = 0; i < static_cast<int>(kModelFiles.size()); ++i)
@@ -69,10 +69,10 @@ void BuildLoad(SceneModels &models)
 
 }        // namespace
 
-void BuildModelSection(SceneModels &models)
+void BuildModelSection(SceneModels &models, float scale)
 {
 	ImGui::SeparatorText("Models");
-	BuildLoad(models);
+	BuildLoad(models, scale);
 	if (!models.Message().empty())
 	{
 		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
@@ -92,7 +92,7 @@ void BuildModelSection(SceneModels &models)
 				models.RequestRemove(i);
 			}
 			Transform transform = model.transform;
-			if (BuildTransform(transform))
+			if (BuildTransform(transform, scale))
 			{
 				models.SetTransform(i, transform);
 			}

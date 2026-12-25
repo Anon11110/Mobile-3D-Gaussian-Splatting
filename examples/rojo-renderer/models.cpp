@@ -1,5 +1,6 @@
 #include "models.h"
 #include "frame.h"
+#include <system_error>
 #include <utility>
 
 namespace msplat::rojo::renderer
@@ -12,6 +13,26 @@ math::mat4 ModelMatrix(const Transform &transform)
 	return math::Translate(transform.position) * math::RotateZ(math::Radians(transform.rotation.z)) *
 	       math::RotateY(math::Radians(transform.rotation.y)) * math::RotateX(math::Radians(transform.rotation.x)) *
 	       math::Scale(transform.scale);
+}
+
+std::vector<std::filesystem::path> ChooseScenes(const Options &options, bool orFirstModel)
+{
+	const auto exists = [](const char *path) {
+		std::error_code ignored;
+		return std::filesystem::is_regular_file(path, ignored);
+	};
+	if (options.sceneGiven || !orFirstModel || exists(kDefaultScene))
+	{
+		return options.scenes;
+	}
+	for (const ModelFile &file : kModelFiles)
+	{
+		if (exists(file.path))
+		{
+			return {file.path};
+		}
+	}
+	return {};
 }
 
 Result<Model> LoadModel(const std::filesystem::path &path)

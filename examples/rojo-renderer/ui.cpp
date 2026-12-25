@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <imgui.h>
+#include <imgui_internal.h>
 #if !defined(__ANDROID__)
 #	include <imgui_impl_glfw.h>
 #endif
@@ -22,7 +23,14 @@ namespace
 // The shortest display side the panel is built for
 constexpr float kMinDisplay = 64.0f;
 
-// Input from a window. Android has no GLFW backend, and a Ui is only made there without a window.
+// The panel's place and size at 1x, and the room it leaves around it on a touch screen
+constexpr float kPanelMargin = 10.0f;
+constexpr float kPanelWidth  = 400.0f;
+
+// The frame time when the clock gives none, as one that was just restarted does. Dear ImGui asserts on 0.
+constexpr float kDefaultFrameSeconds = 1.0f / 60.0f;
+
+// Input from a GLFW window. Android has no GLFW backend: its Ui gets input from the caller, as a capture has none.
 #if defined(__ANDROID__)
 bool InitInput(GLFWwindow *)
 {
@@ -77,17 +85,30 @@ void BuildSortChoice(SplatSettings &settings)
 	ImGui::Checkbox("Async Compute", &settings.asyncCompute);
 }
 
-// Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones.
-bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const app::Camera &camera, Extent2D framebuffer, bool measured,
+// Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones. With
+// `touch`, the panel starts collapsed and cannot be closed, and its size is clamped to the display; `resized` places
+// and sizes it again. A `scale` above 1 is that of the fonts and sizes, which ImGui's style has grown by.
+bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const app::Camera &camera, Extent2D framebuffer, bool measured, bool touch, bool resized, float scale,
                 bool canResetCamera, SplatSettings &settings, bool &visible, SceneModels *models)
 {
-	bool reset = false;
-	ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+	bool            reset   = false;
+	const ImVec2    display = ImGui::GetIO().DisplaySize;
+	const ImGuiCond placed  = resized ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+	ImGui::SetNextWindowPos(ImVec2(kPanelMargin * scale, kPanelMargin * scale), placed);
 	// A size on both axes, so that ImGui draws the window in its first frame
 	// A window's is taller where there is room, for the GPU times
-	const float height = measured ? std::clamp(ImGui::GetIO().DisplaySize.y - 20.0f, 480.0f, 640.0f) : 480.0f;
-	ImGui::SetNextWindowSize(ImVec2(400, height), ImGuiCond_FirstUseEver);
-	if (ImGui::Begin("3DGS Renderer Controls", &visible))
+	const float height = measured ? std::clamp(display.y - 2 * kPanelMargin, 480.0f, 640.0f) : 480.0f;
+	ImVec2      size(kPanelWidth * scale, height * scale);
+	if (touch)
+	{
+		// Above 0, which Dear ImGui would take as a size to fit or to ignore
+		size.x = std::max(std::min(size.x, display.x - 2 * kPanelMargin * scale), 1.0f);
+		size.y = std::max(std::min(size.y, display.y - 2 * kPanelMargin * scale), 1.0f);
+		// Nothing could bring a closed panel back, so it is collapsed instead, and the arrow of the title bar opens it
+		ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+	}
+	ImGui::SetNextWindowSize(size, placed);
+	if (ImGui::Begin("3DGS Renderer Controls", touch ? nullptr : &visible))
 	{
 		ImGui::SeparatorText("Performance");
 		if (measured)
@@ -119,7 +140,9 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		ImGui::BeginDisabled(!canResetCamera);
 		reset = ImGui::Button("Reset camera");
 		ImGui::EndDisabled();
-		ImGui::TextDisabled("WASD QE move, right drag turns, H hides");
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextDisabled(touch ? "One finger turns, two fingers pinch to move forward and back or slide to move sideways and up or down" : "WASD QE move, right drag turns, H hides");
+		ImGui::PopTextWrapPos();
 
 		ImGui::SeparatorText("Rendering");
 		int technique = static_cast<int>(settings.technique);
@@ -133,12 +156,12 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		{
 			ImGui::Indent();
 			int chunks = static_cast<int>(settings.transmittance.chunkCount);
-			ImGui::SetNextItemWidth(180.0f);        // Leaves room for the labels
+			ImGui::SetNextItemWidth(180.0f * scale);        // Leaves room for the labels
 			if (ImGui::SliderInt("Chunk count", &chunks, 1, TransmittanceRaster::kMaxChunks, "%d", ImGuiSliderFlags_AlwaysClamp))
 			{
 				settings.transmittance.chunkCount = static_cast<uint32_t>(chunks);
 			}
-			ImGui::SetNextItemWidth(180.0f);
+			ImGui::SetNextItemWidth(180.0f * scale);
 			ImGui::SliderFloat("Saturation threshold", &settings.transmittance.saturationThreshold, kMinSaturationThreshold, kMaxSaturationThreshold, "%.3f",
 			                   ImGuiSliderFlags_AlwaysClamp);
 			ImGui::Unindent();
@@ -150,7 +173,7 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		}
 		if (models)
 		{
-			BuildModelSection(*models);
+			BuildModelSection(*models, scale);
 		}
 	}
 	ImGui::End();
@@ -159,13 +182,25 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 
 }        // namespace
 
-Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
-    m_info(std::move(info)), m_window(window != nullptr), m_visible(visible)
+float DensityScale(uint32_t density)
+{
+	// ACONFIGURATION_DENSITY_ANY and _NONE are the two largest values, and _DEFAULT is 0
+	constexpr uint32_t kAny = 0xfffe;
+	return density == 0 || density >= kAny ? 1.0f : std::max(static_cast<float>(density) / 240.0f, 1.0f);
+}
+
+Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible, float touchScale) :
+    m_info(std::move(info)), m_measured(window != nullptr || touchScale > 0.0f), m_glfw(window != nullptr), m_touch(touchScale > 0.0f), m_scale(m_touch ? touchScale : 1.0f), m_visible(visible)
 {
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
 	ImGui::GetIO().IniFilename = nullptr;        // No imgui.ini in the working directory
-	if (m_window && !InitInput(window))
+	if (m_touch)
+	{
+		ImGui::GetStyle().FontScaleDpi = m_scale;
+		ImGui::GetStyle().ScaleAllSizes(m_scale);
+	}
+	if (m_glfw && !InitInput(window))
 	{
 		ImGui::DestroyContext();
 		throw std::runtime_error("Failed to initialize Dear ImGui's GLFW backend");
@@ -173,7 +208,7 @@ Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
 	const Result<void> initialised = imgui::init({.device = device, .colorFormat = kColorFormat});
 	if (!initialised)
 	{
-		if (m_window)
+		if (m_glfw)
 		{
 			ShutdownInput();
 		}
@@ -185,7 +220,7 @@ Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
 Ui::~Ui()
 {
 	imgui::shutdown();
-	if (m_window)
+	if (m_glfw)
 	{
 		ShutdownInput();
 	}
@@ -202,23 +237,59 @@ bool Ui::WantsKeyboard() const
 	return ImGui::GetIO().WantCaptureKeyboard;
 }
 
+bool Ui::Covers(float x, float y) const
+{
+	if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+	{
+		return true;
+	}
+	// Those built in the last frame. ImGui::FindHoveredWindowEx is for use within NewFrame, and here it would go by
+	// the frame before.
+	return std::ranges::any_of(ImGui::GetCurrentContext()->Windows, [&](const ImGuiWindow *window) {
+		return window->Active && !window->Hidden && window->OuterRectClipped.Contains(ImVec2(x, y));
+	});
+}
+
+void Ui::ReleaseTouch()
+{
+	ImGuiIO &io = ImGui::GetIO();
+	// A press that is still queued, and the widget that holds one, would take the release as a click
+	io.ClearEventsQueue();
+	ImGui::ClearActiveID();
+	io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+	io.AddMouseButtonEvent(0, false);
+	io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+}
+
 bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canResetCamera, SplatSettings &settings, SceneModels *models)
 {
 	imgui::newFrame();
-	if (m_window)
+	if (m_glfw)
 	{
 		NewInputFrame();
 	}
 	else
 	{
-		ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(framebuffer.width), static_cast<float>(framebuffer.height));
+		ImGuiIO &io    = ImGui::GetIO();
+		io.DisplaySize = ImVec2(static_cast<float>(framebuffer.width), static_cast<float>(framebuffer.height));
+		if (m_touch)
+		{
+			const float seconds = static_cast<float>(m_seconds);
+			io.DeltaTime        = seconds > 0.0f ? seconds : kDefaultFrameSeconds;
+		}
 	}
 	// Runs while the panel is hidden too, so that WantsMouse and WantsKeyboard stay right
 	ImGui::NewFrame();
 	// In a display of a few pixels ImGui would move the panel off its top left, and it would stay there
 	const ImVec2 display = ImGui::GetIO().DisplaySize;
 	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
-	const bool   reset   = m_visible && fits && BuildPanel(m_info, m_timings, camera, framebuffer, m_window, canResetCamera, settings, m_visible, models);
+	const bool   built   = m_visible && fits;
+	const bool   resized = m_touch && (display.x != static_cast<float>(m_panelDisplay.width) || display.y != static_cast<float>(m_panelDisplay.height));
+	const bool   reset   = built && BuildPanel(m_info, m_timings, camera, framebuffer, m_measured, m_touch, resized, m_scale, canResetCamera, settings, m_visible, models);
+	if (built)
+	{
+		m_panelDisplay = framebuffer;
+	}
 	ImGui::Render();
 	return reset;
 }

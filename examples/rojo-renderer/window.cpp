@@ -1,13 +1,11 @@
 #include "window.h"
-#include "check.h"
-#include "frame.h"
+#include "frame_loop.h"
 #include "native_surface.h"
 #include "view.h"
 
 #include <GLFW/glfw3.h>
-#include <array>
-#include <iostream>
 #include <optional>
+#include <stdexcept>
 
 namespace msplat::rojo::renderer
 {
@@ -16,9 +14,6 @@ using namespace rojoRHI;
 
 namespace
 {
-
-// The camera's time step when a run has a set number of frames, so that it does not depend on their speed
-constexpr float kFixedTimeStep = 1.0f / 60.0f;
 
 // What the callbacks act on, as the window's user pointer
 struct Input
@@ -70,38 +65,6 @@ Extent2D FramebufferSize(GLFWwindow *window)
 	return {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
 }
 
-// Draws into the swapchain's image and presents it. Returns false when no image was available.
-bool PresentFrame(Device &device, Swapchain &swapchain, SplatRenderer &renderer, const SplatScene &scene, const app::Camera &camera, Ui &ui, Extent2D extent,
-                  const SplatSettings &settings, FrameTimings &timings, double seconds)
-{
-	device.beginFrame();
-	timings.Collect(device, seconds);
-	const Texture image    = swapchain.acquire();
-	const bool    acquired = image.bits != 0;
-	if (acquired)
-	{
-		CommandList list = device.acquireCommandList(QueueType::Graphics, "frame");
-		RecordSplats(device, list, renderer, scene, camera, image, extent, settings);
-		timings.Recorded(renderer.CpuTimes());
-		ui.Record(list, image, extent);
-
-		const std::array toPresent{TextureBarrier{.texture = image, .srcStage = Stage::ColorAttachment, .srcAccess = Access::ColorAttachmentWrite, .oldLayout = Layout::ColorAttachment, .newLayout = Layout::Present}};
-		list.barrier({}, {}, toPresent);
-		list.end();
-
-		Queue graphics = device.queue(QueueType::Graphics);
-		graphics.submit(std::array{list});
-		graphics.present(swapchain);
-		renderer.JoinCompute(device);
-	}
-	else
-	{
-		renderer.DropLastResult();
-	}
-	device.endFrame();
-	return acquired;
-}
-
 }        // namespace
 
 Window::Window(Extent2D size)
@@ -134,8 +97,13 @@ void Window::Show(const std::string &title)
 
 Result<void> RunWindow(Device &device, const Window &window, SceneModels &models, const Options &options, const UiInfo &info)
 {
-	GLFWwindow *handle    = window.Handle();
-	Swapchain   swapchain = Check(device.createSwapchain({.nativeSurface = GetNativeSurface(handle), .format = kColorFormat, .label = "main"}), "createSwapchain");
+	GLFWwindow       *handle  = window.Handle();
+	Result<Swapchain> created = CreateSwapchain(device, GetNativeSurface(handle));
+	if (!created)
+	{
+		return std::unexpected(std::move(created.error()));
+	}
+	Swapchain swapchain = *created;
 	// Empty, so that the first frame gives the swapchain the window's size. What it takes at creation is the
 	// surface's own, which on the null backend is always 1280x720.
 	Extent2D extent{};
@@ -150,12 +118,9 @@ Result<void> RunWindow(Device &device, const Window &window, SceneModels &models
 	std::optional<Ui> ui(std::in_place, device, handle, info, !options.noUi);
 	input.ui = &*ui;
 
-	SplatSettings settings  = options.splats;        // As the panel has them
-	uint32_t      presented = 0;
-	double        lastTime  = glfwGetTime();
-	Result<void>  resized;
-	FrameTimings  timings(options.timings);
-	while (!glfwWindowShouldClose(handle) && (options.frames == 0 || presented < options.frames))
+	FrameLoop frames(device, models, options, *ui, camera);
+	frames.Restart(glfwGetTime());
+	while (!glfwWindowShouldClose(handle) && !frames.Finished())
 	{
 		glfwPollEvents();
 		const Extent2D current = FramebufferSize(handle);
@@ -163,7 +128,7 @@ Result<void> RunWindow(Device &device, const Window &window, SceneModels &models
 		if (current.width == 0 || current.height == 0 || glfwGetWindowAttrib(handle, GLFW_ICONIFIED))
 		{
 			glfwWaitEvents();        // minimised
-			lastTime = glfwGetTime();
+			frames.Restart(glfwGetTime());
 			continue;
 		}
 		if (current.width != extent.width || current.height != extent.height)
@@ -174,40 +139,17 @@ Result<void> RunWindow(Device &device, const Window &window, SceneModels &models
 		}
 
 		const double time = glfwGetTime();
-		if (options.orbit)
+		if (!options.orbit && !ui->WantsKeyboard())
 		{
-			PlaceOrbitCamera(camera, options, presented);
+			camera.Update(frames.TimeStep(time), handle);
 		}
-		else if (!ui->WantsKeyboard())
+		frames.Begin(extent, time);
+		if (!frames.Draw(swapchain, extent))
 		{
-			camera.Update(options.frames > 0 ? kFixedTimeStep : TimeStep(time, lastTime), handle);
+			break;
 		}
-		const double seconds = time - lastTime;
-		lastTime             = time;
-
-		// --orbit places the camera every frame, so there is nothing to reset then
-		ui->SetTimings(timings.Shown());
-		if (ui->NewFrame(camera, extent, !options.orbit, settings, &models))
-		{
-			camera = MakeCamera(options);
-			SetAspect(camera, extent);
-		}
-		// A scene that Apply replaces comes with a renderer that is resized already
-		if (!models.Apply(device, extent, settings))
-		{
-			resized = models.Renderer().Resize(device, extent, settings, &models.Scene().Positions());
-			if (!resized)
-			{
-				break;
-			}
-		}
-		presented += PresentFrame(device, swapchain, models.Renderer(), models.Scene(), camera, *ui, extent, settings, timings, seconds) ? 1 : 0;
 	}
-	std::cout << "Presented " << presented << " frames at " << extent.width << "x" << extent.height << std::endl;
-	if (options.timings)
-	{
-		std::cout << timings.Finish(device) << std::flush;
-	}
+	frames.Report(extent);
 
 	ui.reset();        // Before the device and the window go
 	// The callbacks must not outlive the camera
@@ -215,7 +157,7 @@ Result<void> RunWindow(Device &device, const Window &window, SceneModels &models
 	glfwSetMouseButtonCallback(handle, nullptr);
 	glfwSetCursorPosCallback(handle, nullptr);
 	device.destroy(swapchain);
-	return resized;
+	return frames.Resized();
 }
 
 }        // namespace msplat::rojo::renderer

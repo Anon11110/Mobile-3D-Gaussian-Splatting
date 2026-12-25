@@ -6,26 +6,31 @@ add_executable(rojo-tests
     test_compute_raster.cpp
     test_cpu_sort.cpp
     test_device.cpp
+    test_frame_loop.cpp
     test_imgui.cpp
     test_models.cpp
     test_radix_sorter.cpp
     test_rojo_renderer.cpp
     test_rojo_ui.cpp
+    test_scene_choice.cpp
     test_splat_pipeline.cpp
     test_splat_precompute.cpp
     test_splat_raster.cpp
     test_splat_scene.cpp
     test_timings.cpp
+    test_touch.cpp
     test_transmittance_raster.cpp
     # The parts of rojo-renderer that need no window
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/capture.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/frame.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/frame_loop.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/models.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/models_ui.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/options.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/orbit.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ppm.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/timings.cpp
+    ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/touch.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/ui.cpp
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/view.cpp
 )
