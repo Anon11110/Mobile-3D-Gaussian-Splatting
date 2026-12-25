@@ -319,7 +319,9 @@ cmake --build build/android
 - With the app: 216 `rojo-tests` pass on the emulator in Debug and Release and on Metal with API and shader
   validation, and 226 on the null backend. In the app on the emulator, touch, the panel, rotation, Back, quick
   restarts, pause in every technique and with CPU and GPU sorting, and a missing or broken scene file gave no
-  crash or hang. Windows has not built these changes.
+  crash or hang. On Windows (D3D12, Ninja
+  Release) 215 of 215 `rojo-tests` and 72 of 72 unit tests pass, pictures are unchanged, and a window resized,
+  minimised, restored and closed by script ran without errors.
 - The app needs present waits to open a window. RojoRHI v1.4.0's specification says 51 of 252 recent devices
   report them, and that it has presented on one phone chip, the Exynos 2400e; on a device without them the app
   exits with a logged reason (not run).
