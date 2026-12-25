@@ -6,14 +6,14 @@
 
 ![Kitchen](docs/figures/Kitchen.png)
 
-Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques are designed with mobile GPUs in mind.
+Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.4.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.0)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques are designed with mobile GPUs in mind.
 
 | Platform | Status |
 |----------|--------|
 | macOS on Apple silicon (Metal) | Supported |
 | Windows 11 (D3D12) | Supported; run on one GPU only |
 | Linux | Not supported and not planned |
-| Android | Not supported: RojoRHI v1.3.3 cannot open a device there |
+| Android | Not supported yet: the renderer has no Android build |
 | iOS | Not implemented |
 
 An earlier renderer on an in-house Vulkan RHI (rendering hardware interface), which also ran on Linux and Android, is kept with its bug fixes on the branch `archive/in-house-rhi`. The [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) records the move to RojoRHI, the test results and the known differences between the two.
@@ -135,7 +135,8 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 - SH degrees 0 to 3, with one shader permutation per degree, built offline
 - PLY and `.splat` file loading. A PLY file with more SH coefficients than a 32-bit number can count is refused.
 - Several models, which can be loaded, removed, moved, rotated and scaled in the panel
-- GPU time of each pass, in the panel and with `--timings`
+- GPU time of each pass, in the panel and with `--timings` (on Metal, compute pass times can read too low, a
+  known issue of RojoRHI v1.4.0)
 - Rendering to an image file without opening a window
 
 ### Code Layout
@@ -150,7 +151,7 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with Visual Studio 2022 or newer (MSVC, x64) and a GPU with D3D12 feature level 12_2
 - CMake 3.22.4 or newer. Visual Studio 2026 needs CMake 4.2 or newer, such as the one that ships with it; with an older CMake first on the `PATH`, the configure script uses an older installed Visual Studio that it supports, or stops and says what to do
-- Python 3
+- Python 3.9 or newer
 - Network access on the first configure, when CMake fetches the Slang compiler and the backend dependencies (on Windows DXC too)
 - [Ninja](https://ninja-build.org), for the plain CMake commands below and for `--generator Ninja`
 

@@ -2,7 +2,8 @@
 
 This plan covers porting the renderer from its in-house RHI (rendering hardware interface) to
 [RojoRHI](https://github.com/AmanThuL/rojo-rhi) and removing the in-house RHI. RojoRHI is pinned at the public
-release [v1.3.3](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.3.3), as the submodule `rojo-rhi`.
+release [v1.4.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.0), as the submodule `rojo-rhi`. The
+port was made on v1.3.3; see Move to v1.4.0.
 
 The work is experimental; it is not merged into `dev` or `main`. RojoRHI is its only backend, on macOS (Metal)
 and Windows (D3D12).
@@ -10,7 +11,7 @@ and Windows (D3D12).
 In the stage results and below, "current renderer" means the renderer on the in-house RHI. It has since been
 removed and is kept on the branch `archive/in-house-rhi`.
 
-The port lives in `cmake/rojorhi.cmake`, `cmake/rojorhi_imgui.cmake`, `src/rojo/` (splat passes),
+The port lives in `cmake/rojorhi.cmake`, `src/rojo/` (splat passes),
 `shaders/slang/` (shaders in the [Slang](https://shader-slang.org) language), `examples/rojo-renderer/` and
 `examples/rojo-tests/`.
 
@@ -44,7 +45,7 @@ Requirements:
 
 - macOS 26 on Apple silicon with Xcode 26 and its Metal toolchain, or Windows 11 with MSVC and a GPU with
   D3D12 feature level 12_2. D3D12 has been run on one GPU; see stage 5.
-- CMake 3.22.4 or newer (4.2 or newer for the Visual Studio 2026 generator), Python 3, the submodules, and
+- CMake 3.22.4 or newer (4.2 or newer for the Visual Studio 2026 generator), Python 3.9 or newer, the submodules, and
   Ninja for the commands above.
 - Network access on the first configure, which downloads the Slang compiler and backend dependencies that
   the release pins (on Windows DXC too).
@@ -52,8 +53,8 @@ Requirements:
 Run the tests in Debug. RojoRHI's Debug validation is what catches missing barriers; Release tests can
 pass without them.
 
-RojoRHI v1.3.3 does not build its Vulkan backend with CMake, and CMake packages shaders only for the
-selected backend. To package them for Vulkan, run this from the repository root:
+This project does not build a Vulkan backend yet (RojoRHI v1.4.0 can, on Windows and for Android), and
+CMake packages shaders only for the selected backend. To package them for Vulkan, run this from the repository root:
 
 ```sh
 python3 rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
@@ -64,7 +65,7 @@ python3 rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
     shaders/slang/TransmittanceRaster.slang shaders/slang/TestSquares.slang
 ```
 
-`<slangc>` is the compiler CMake downloads, under `<build>/_deps/starter_slang-*/bin/`. On Windows it
+`<slangc>` is the compiler CMake downloads, under `<build>/_deps/rojorhi_slang-*/bin/`. On Windows it
 must be given as an absolute path.
 
 ## Stage 1: Build and window
@@ -125,8 +126,7 @@ Results on an Apple M3 Max at commit `89af52b`:
   waits until restored.
 
 Dear ImGui is the submodule `third-party/imgui`, at the commit RojoRHI's ImGui adapter is tested with.
-`cmake/rojorhi_imgui.cmake` builds the adapter from its sources, because RojoRHI v1.3.3 has no CMake target
-for it.
+The adapter is built by RojoRHI's own CMake target.
 
 ## Stage 4: Remaining paths
 - **Goal**: Port every technique that works in the current renderer, all with equal priority. These
@@ -196,6 +196,21 @@ with the current renderer apply the projection correction to it (see Known diffe
   view D 7.62 to 7.18, kitchen 9.23 to 9.13, garden 10.13 to 9.39, train 9.98 to 9.34.
 - Tests with these changes: 183 of 183 `rojo-tests` on Metal in Release and with API and shader validation,
   190 of 190 on the null backend, 182 of 182 on D3D12 in Release (before the last, test-only change).
+
+## Move to v1.4.0
+- Only build files changed (commit `8e67f16`): RojoRHI's ImGui target replaces our own build of the adapter,
+  and the Slang options are now `ROJORHI_SLANGC` and `ROJORHI_FETCH_SLANG`.
+- On an M3 Max: 183 of 183 `rojo-tests` pass in Release and in Debug with Metal's API and shader validation,
+  and 190 of 190 on the null backend. Pictures of 8 modes in 4 scenes match those with v1.3.3 apart from the
+  run-to-run noise that v1.3.3 also has; frame times are within 1% and start time is the same.
+- Windows is not checked yet.
+- In v1.4.0, Ninja stops with "defined as an output multiple times" where CMake fetches both Slang and the
+  third-party files, as on Metal: two parts of RojoRHI name `xmake/setup.lua` by different paths.
+  `cmake/rojorhi.cmake` resolves Slang first and normalises its path.
+- Known issues of v1.4.0 that matter here: on Metal, `--timings` and the panel can show too little time for
+  compute passes (render passes are not affected; the before-and-after comparisons also used whole-frame
+  intervals); and in a shader file with several compute entry points only the first can read the wave lane
+  count, so our shaders keep it out of shared functions.
 
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.

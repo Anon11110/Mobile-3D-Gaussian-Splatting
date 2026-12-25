@@ -3,12 +3,12 @@
 Guide for coding agents working in this repository.
 
 A real-time 3D Gaussian Splatting renderer in C++20 for macOS (Metal) and Windows (D3D12). Linux is not
-supported and not planned. Android is not supported (RojoRHI v1.3.3 cannot open a device there) and iOS is
+supported and not planned. Android is not supported yet (there is no Android build) and iOS is
 not implemented. [README.md](README.md) describes the rendering techniques.
 
 ## Direction: RojoRHI only
 
-[RojoRHI](https://github.com/AmanThuL/rojo-rhi), the submodule `rojo-rhi/` pinned at v1.3.3, is the only
+[RojoRHI](https://github.com/AmanThuL/rojo-rhi), the submodule `rojo-rhi/` pinned at v1.4.0, is the only
 graphics backend. The in-house rendering hardware interface and the renderer built on it were removed; they
 are kept on the branch `archive/in-house-rhi`. Status, test results and limits are in the
 [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md).
@@ -23,7 +23,7 @@ are kept on the branch `archive/in-house-rhi`. Status, test results and limits a
 
 ## Building
 
-Needs CMake 3.22.4+, Python 3, the submodules (`git submodule update --init --recursive`) and, on the first
+Needs CMake 3.22.4+, Python 3.9+, the submodules (`git submodule update --init --recursive`) and, on the first
 configure, network access. macOS needs Xcode 26 and its Metal toolchain; Windows needs MSVC. The Visual
 Studio 2026 generator needs CMake 4.2+, and Ninja on Windows needs a Visual Studio developer prompt.
 
@@ -70,7 +70,7 @@ python3 scripts/configure.py build --list-targets
 - `engine` and `app` are CPU-only libraries that the renderer links; the graphics code is in `src/rojo/` and
   `examples/`.
 - There is one Dear ImGui, the submodule `third-party/imgui` (`cmake/imgui.cmake`), at the commit RojoRHI's
-  ImGui adapter is tested with. `cmake/rojorhi_imgui.cmake` builds the adapter.
+  ImGui adapter is tested with. RojoRHI's own CMake target builds the adapter.
 - `rojo-renderer` and `rojo-tests` share `examples/rojo-tests/debug_failures.h`, and `rojo-tests` compiles
   the parts of `rojo-renderer` that need no window.
 
