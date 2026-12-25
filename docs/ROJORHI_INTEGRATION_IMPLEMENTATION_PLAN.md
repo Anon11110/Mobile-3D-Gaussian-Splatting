@@ -295,8 +295,8 @@ On Windows 11 (NVIDIA RTX 3080 Ti), a clean clone of commit `94b28b6` with no Vu
 - **Success Criteria**: The tests pass on a device or emulator, its pictures match the Metal build's, and an
   app with a window and touch input draws and survives pause and rotation.
 - **Tests**: `rojo-tests` and picture captures.
-- **Status**: In Progress. The build and the emulator runs without a window are done; the app is next;
-  nothing has run on a phone.
+- **Status**: In Progress. The build, the emulator runs and the app are done on an emulator; nothing has
+  run on a phone.
 
 Build for arm64 with the NDK (tried with r27d):
 
@@ -308,8 +308,25 @@ cmake -G Ninja -S . -B build/android \
 cmake --build build/android
 ```
 
-- `rojo-renderer` only captures on Android so far. To run `rojo-tests` through `adb shell`, set `TMPDIR` to a
-  folder it can write to.
+- The target `rojo-renderer-apk` packages the app (a NativeActivity, no Java) as `bin/msplat.apk`; it needs
+  `JAVA_HOME` and the Android SDK. The command-line program, which captures without a window, stays. To run
+  `rojo-tests` through `adb shell`, set `TMPDIR` to a folder it can write to.
+- No scene is packaged. Copy scenes to
+  `/sdcard/Android/data/com.msplat.gaussiansplatting/files/assets/splats/`; the app loads the default scene, or
+  else the first listed model it finds.
+- One finger turns the camera; two pinch it forward and back or slide it. The panel works by touch, and
+  models, camera and panel stay across pause, resume and rotation.
+- With the app: 216 `rojo-tests` pass on the emulator in Debug and Release and on Metal with API and shader
+  validation, and 226 on the null backend. In the app on the emulator, touch, the panel, rotation, Back, quick
+  restarts, pause in every technique and with CPU and GPU sorting, and a missing or broken scene file gave no
+  crash or hang. Windows has not built these changes.
+- The app needs present waits to open a window. RojoRHI v1.4.0's specification says 51 of 252 recent devices
+  report them, and that it has presented on one phone chip, the Exynos 2400e; on a device without them the app
+  exits with a logged reason (not run).
+- The app answers no events while a scene loads, so a load of more than about 5 s may bring up Android's
+  "not responding" dialog.
+- A Debug APK needs `ROJORHI_VULKAN_DEBUG=off`, because no validation layer is packaged. Debug and Release
+  APKs are signed with different keys, so switching needs an uninstall, which deletes the copied scenes.
 - On an arm64 emulator (Android API 37.2, on an M3 Max): 184 of 184 `rojo-tests` pass in Debug and in
   Release, with no message from RojoRHI's validation. The Khronos validation layer was not installed, so it
   did not run.

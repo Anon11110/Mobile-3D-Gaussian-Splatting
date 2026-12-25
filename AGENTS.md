@@ -3,8 +3,8 @@
 Guide for coding agents working in this repository.
 
 A real-time 3D Gaussian Splatting renderer in C++20 for macOS (Metal) and Windows (D3D12). Linux is not
-supported and not planned. Android is in progress: it cross-builds with the NDK and runs tests and captures on an
-emulator, with no window yet (see the Android section of the integration plan). iOS is not implemented. [README.md](README.md) describes the rendering techniques.
+supported and not planned. Android is in progress: the app cross-builds with the NDK and runs on an emulator, and has
+not run on a phone (see the Android section of the integration plan). iOS is not implemented. [README.md](README.md) describes the rendering techniques.
 
 ## Direction: RojoRHI only
 
