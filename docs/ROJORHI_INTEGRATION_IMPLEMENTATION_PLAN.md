@@ -316,7 +316,8 @@ cmake --build build/android
 - Pictures from the emulator against the Metal build's, 8 modes in 4 scenes: at most 6 levels of 255 apart,
   and at most 113 of 2.76 million values differ by more than 2.
 - On the same Mac after these changes: 191 of 191 on the null backend and 184 of 184 on Metal with API and
-  shader validation. Windows has not built them yet.
+  shader validation. On Windows
+  (D3D12, Ninja Release) 183 of 183 `rojo-tests` and 72 of 72 unit tests pass, and pictures are unchanged.
 - Programs are linked for 16 KB memory pages; without that they crashed at once on the emulator.
 - Most passes use 256 threads in a compute group and Android guarantees only 128, so a device with less than
   256 is refused with a message. The emulator allows 1024; the refusal is tested with made-up limits.
