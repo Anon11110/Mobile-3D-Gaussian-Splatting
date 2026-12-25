@@ -13,7 +13,7 @@ Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian
 | macOS on Apple silicon (Metal) | Supported |
 | Windows 11 (D3D12) | Supported; run on one GPU only |
 | Linux | Not supported and not planned |
-| Android | Not supported yet: the renderer has no Android build |
+| Android | In progress: builds, and passes its tests on an emulator; no app with a window yet, not run on a phone |
 | iOS | Not implemented |
 
 An earlier renderer on an in-house Vulkan RHI (rendering hardware interface), which also ran on Linux and Android, is kept with its bug fixes on the branch `archive/in-house-rhi`. The [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md) records the move to RojoRHI, the test results and the known differences between the two.

@@ -53,20 +53,7 @@ Requirements:
 Run the tests in Debug. RojoRHI's Debug validation is what catches missing barriers; Release tests can
 pass without them.
 
-This project does not build a Vulkan backend yet (RojoRHI v1.4.0 can, on Windows and for Android), and
-CMake packages shaders only for the selected backend. To package them for Vulkan, run this from the repository root:
-
-```sh
-python3 rojo-rhi/Tools/package_shaders.py --slangc <slangc> \
-    --module-dir rojo-rhi/Shaders/RojoRHI -I shaders/slang --target vulkan --out <dir> \
-    shaders/slang/ComputeRaster.slang shaders/slang/ComputeRasterComposite.slang \
-    shaders/slang/RadixSort.slang shaders/slang/RadixSortWaves.slang \
-    shaders/slang/SplatPrecompute.slang shaders/slang/SplatRaster.slang \
-    shaders/slang/TransmittanceRaster.slang shaders/slang/TestSquares.slang
-```
-
-`<slangc>` is the compiler CMake downloads, under `<build>/_deps/rojorhi_slang-*/bin/`. On Windows it
-must be given as an absolute path.
+CMake builds the Vulkan backend for Android (see Android); Vulkan on desktop is not a supported option.
 
 ## Stage 1: Build and window
 - **Goal**: RojoRHI builds as an optional part of the project and clears a window on Metal 4.
@@ -302,6 +289,40 @@ On Windows 11 (NVIDIA RTX 3080 Ti), a clean clone of commit `94b28b6` with no Vu
   project's code.
 - Pictures of all three techniques differ from the stage 4 ones by at most 1 level of 255.
 - A window presented 300 frames in Debug and in Release without messages; what it showed was not looked at.
+
+## Android
+- **Goal**: The renderer runs on Android again, on RojoRHI's Vulkan backend.
+- **Success Criteria**: The tests pass on a device or emulator, its pictures match the Metal build's, and an
+  app with a window and touch input draws and survives pause and rotation.
+- **Tests**: `rojo-tests` and picture captures.
+- **Status**: In Progress. The build and the emulator runs without a window are done; the app is next;
+  nothing has run on a phone.
+
+Build for arm64 with the NDK (tried with r27d):
+
+```sh
+cmake -G Ninja -S . -B build/android \
+    -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 \
+    -DROJORHI_VULKAN_DEBUG=off -DCMAKE_BUILD_TYPE=Release
+cmake --build build/android
+```
+
+- `rojo-renderer` only captures on Android so far. To run `rojo-tests` through `adb shell`, set `TMPDIR` to a
+  folder it can write to.
+- On an arm64 emulator (Android API 37.2, on an M3 Max): 184 of 184 `rojo-tests` pass in Debug and in
+  Release, with no message from RojoRHI's validation. The Khronos validation layer was not installed, so it
+  did not run.
+- Pictures from the emulator against the Metal build's, 8 modes in 4 scenes: at most 6 levels of 255 apart,
+  and at most 113 of 2.76 million values differ by more than 2.
+- On the same Mac after these changes: 191 of 191 on the null backend and 184 of 184 on Metal with API and
+  shader validation. Windows has not built them yet.
+- Programs are linked for 16 KB memory pages; without that they crashed at once on the emulator.
+- Most passes use 256 threads in a compute group and Android guarantees only 128, so a device with less than
+  256 is refused with a message. The emulator allows 1024; the refusal is tested with made-up limits.
+- Limits: the emulator's driver cannot time GPU passes and says nothing about phone speed; the subgroup sort
+  variants may not work on every device (the default sort does not use them); a capture larger than the
+  device's texture limit is not refused cleanly.
 
 ## Known differences from the current renderer
 - The port corrects a transposed projection Jacobian that the current renderer had; `archive/in-house-rhi`
