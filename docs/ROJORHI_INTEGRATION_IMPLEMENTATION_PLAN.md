@@ -203,9 +203,11 @@ with the current renderer apply the projection correction to it (see Known diffe
 - On an M3 Max: 183 of 183 `rojo-tests` pass in Release and in Debug with Metal's API and shader validation,
   and 190 of 190 on the null backend. Pictures of 8 modes in 4 scenes match those with v1.3.3 apart from the
   run-to-run noise that v1.3.3 also has; frame times are within 1% and start time is the same.
-- Windows is not checked yet.
+- On Windows (D3D12, RTX 3080 Ti), from fresh build folders with no compiler warnings: 182 of 182
+  `rojo-tests` and 72 of 72 unit tests pass with Ninja in Release and with Visual Studio 2026 in Release and
+  Debug. GPU-based validation was not run again.
 - In v1.4.0, Ninja stops with "defined as an output multiple times" where CMake fetches both Slang and the
-  third-party files, as on Metal: two parts of RojoRHI name `xmake/setup.lua` by different paths.
+  third-party files, as on Metal and on D3D12: two parts of RojoRHI name `xmake/setup.lua` by different paths.
   `cmake/rojorhi.cmake` resolves Slang first and normalises its path.
 - Known issues of v1.4.0 that matter here: on Metal, `--timings` and the panel can show too little time for
   compute passes (render passes are not affected; the before-and-after comparisons also used whole-frame
