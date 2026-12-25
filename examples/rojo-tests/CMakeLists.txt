@@ -31,7 +31,7 @@ add_executable(rojo-tests
 )
 
 target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/examples/rojo-renderer)
-target_link_libraries(rojo-tests PRIVATE msplat-rojo msplat-rojo-imgui-adapter app)
+target_link_libraries(rojo-tests PRIVATE msplat-rojo RojoRHI::RojoRHIImGui app)
 msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares.slang)
 
 if(ROJORHI_BACKEND STREQUAL "null")
