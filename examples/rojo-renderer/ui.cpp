@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <imgui.h>
-#include <imgui_impl_glfw.h>
+#if !defined(__ANDROID__)
+#	include <imgui_impl_glfw.h>
+#endif
 #include <rojoRHI/ImGuiAdapter.h>
 
 namespace msplat::rojo::renderer
@@ -19,6 +21,33 @@ namespace
 
 // The shortest display side the panel is built for
 constexpr float kMinDisplay = 64.0f;
+
+// Input from a window. Android has no GLFW backend, and a Ui is only made there without a window.
+#if defined(__ANDROID__)
+bool InitInput(GLFWwindow *)
+{
+	return false;
+}
+void ShutdownInput()
+{
+}
+void NewInputFrame()
+{
+}
+#else
+bool InitInput(GLFWwindow *window)
+{
+	return ImGui_ImplGlfw_InitForOther(window, true);
+}
+void ShutdownInput()
+{
+	ImGui_ImplGlfw_Shutdown();
+}
+void NewInputFrame()
+{
+	ImGui_ImplGlfw_NewFrame();
+}
+#endif
 
 void BuildSortChoice(SplatSettings &settings)
 {
@@ -136,7 +165,7 @@ Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
 	ImGui::GetIO().IniFilename = nullptr;        // No imgui.ini in the working directory
-	if (m_window && !ImGui_ImplGlfw_InitForOther(window, true))
+	if (m_window && !InitInput(window))
 	{
 		ImGui::DestroyContext();
 		throw std::runtime_error("Failed to initialize Dear ImGui's GLFW backend");
@@ -146,7 +175,7 @@ Ui::Ui(Device &device, GLFWwindow *window, UiInfo info, bool visible) :
 	{
 		if (m_window)
 		{
-			ImGui_ImplGlfw_Shutdown();
+			ShutdownInput();
 		}
 		ImGui::DestroyContext();
 		Check(initialised, "Initializing Dear ImGui");
@@ -158,7 +187,7 @@ Ui::~Ui()
 	imgui::shutdown();
 	if (m_window)
 	{
-		ImGui_ImplGlfw_Shutdown();
+		ShutdownInput();
 	}
 	ImGui::DestroyContext();
 }
@@ -178,7 +207,7 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	imgui::newFrame();
 	if (m_window)
 	{
-		ImGui_ImplGlfw_NewFrame();
+		NewInputFrame();
 	}
 	else
 	{

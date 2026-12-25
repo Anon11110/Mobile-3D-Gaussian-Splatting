@@ -1,11 +1,18 @@
 #include "view.h"
 #include "orbit.h"
 
-#include <GLFW/glfw3.h>
 #include <algorithm>
 
 namespace msplat::rojo::renderer
 {
+
+namespace
+{
+
+// GLFW_RELEASE, the action that the camera and the callbacks number the same way
+constexpr int kActionRelease = 0;
+
+}        // namespace
 
 app::Camera MakeCamera(const Options &options)
 {
@@ -30,7 +37,7 @@ float TimeStep(double now, double last)
 
 void ForwardMouseButton(app::Camera &camera, int button, int action, int mods, bool uiWantsMouse)
 {
-	if (action == GLFW_RELEASE || !uiWantsMouse)
+	if (action == kActionRelease || !uiWantsMouse)
 	{
 		camera.OnMouseButton(button, action, mods);
 	}

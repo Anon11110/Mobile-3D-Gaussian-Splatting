@@ -50,7 +50,7 @@ void Run(const Options &options, std::vector<Model> loaded)
 		window.emplace(options.size);
 	}
 	// While pipelines are recorded, Metal keeps the compiled shaders out of the system's cache, and every start
-	// compiles them again. Nothing here saves the recorded ones. Direct3D 12 uses them when passes are rebuilt.
+	// compiles them again. Nothing here saves the recorded ones. Direct3D 12 and Vulkan use them when passes are rebuilt.
 	constexpr bool kRecordPipelines = std::string_view(MSPLAT_ROJO_BACKEND) != "metal4";
 	Device         device           = Check(createDevice({.validation = kValidation, .scopeTimings = window.has_value() || options.timings, .framesInFlight = 2, .label = "rojo-renderer", .pipelineCacheData = kRecordPipelines}), "createDevice");
 

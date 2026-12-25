@@ -11,7 +11,7 @@ namespace msplat::rojo::test
 {
 
 // While pipelines are recorded, Metal does not cache the compiled shaders, and the tests, which create the same passes
-// many times, compile them each time. Direct3D 12 reuses the recorded ones.
+// many times, compile them each time. Direct3D 12 and Vulkan reuse the recorded ones.
 #ifdef __APPLE__
 inline constexpr bool kRecordPipelines = false;
 #else
@@ -49,6 +49,23 @@ struct TestDevice
 	static constexpr bool kValidation = true;
 #endif
 };
+
+// Whether Counters::gpuAllocations counts every buffer. On Vulkan small ones share an allocation.
+#ifdef MSPLAT_ROJO_VULKAN
+inline constexpr bool kCountsEveryBuffer = false;
+#else
+inline constexpr bool kCountsEveryBuffer = true;
+#endif
+
+// Whether a device made with scope timings must report them. Only a Vulkan device may be unable to.
+inline bool TimesScopes(const rojoRHI::Device &device)
+{
+#ifdef MSPLAT_ROJO_VULKAN
+	return device.capabilities().scopeTimings;
+#else
+	return true;
+#endif
+}
 
 // Submits one graphics list, which signals `value` on `fence`, and ends the frame.
 inline void Submit(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Fence fence, uint64_t value)

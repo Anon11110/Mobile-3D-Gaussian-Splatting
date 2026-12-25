@@ -36,6 +36,8 @@ msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares
 
 if(ROJORHI_BACKEND STREQUAL "null")
     target_compile_definitions(rojo-tests PRIVATE MSPLAT_ROJO_NULL=1)
+elseif(ROJORHI_BACKEND STREQUAL "vulkan")
+    target_compile_definitions(rojo-tests PRIVATE MSPLAT_ROJO_VULKAN=1)
 endif()
 
 rojorhi_d3d12_copy_runtime(rojo-tests)

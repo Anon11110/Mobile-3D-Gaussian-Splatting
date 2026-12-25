@@ -325,8 +325,11 @@ ROJO_TEST(AsyncComputeMakesItsBuffersWhenFirstOn)
 		const uint64_t first = made(Async());
 		const uint64_t again = made(Async());
 		ROJO_ASSERT_EQ(uint64_t(0), synchronous);
-		// Records, draw arguments, count, sorted indices and chunk draw arguments
-		ROJO_ASSERT_EQ(uint64_t(5), first);
+		if (kCountsEveryBuffer)
+		{
+			// Records, draw arguments, count, sorted indices and chunk draw arguments
+			ROJO_ASSERT_EQ(uint64_t(5), first);
+		}
 		ROJO_ASSERT_EQ(uint64_t(0), again);
 		renderer.Destroy(device);
 	}
@@ -400,7 +403,11 @@ ROJO_TEST(AsyncComputeTimesPrecomputeAndSortOnTheComputeQueue)
 	std::ranges::sort(names);
 	renderer.Destroy(device);
 	scenes.Destroy(device);
-	const std::vector<std::string> expected{"precompute (compute)", "sort (compute)", "splats", "transmittance culling"};
+	std::vector<std::string> expected;
+	if (TimesScopes(device))
+	{
+		expected = {"precompute (compute)", "sort (compute)", "splats", "transmittance culling"};
+	}
 	if (names != expected)
 	{
 		for (const std::string &name : names)
@@ -453,7 +460,7 @@ ROJO_TEST(AsyncComputeCaptureShowsItsOwnCamera)
 			ROJO_ASSERT(expected == actual);
 #endif
 			ROJO_ASSERT(syncOut.find("(compute)") == std::string::npos);
-			ROJO_ASSERT(asyncOut.find("\nsort (compute) ") != std::string::npos);
+			ROJO_ASSERT((asyncOut.find("\nsort (compute) ") != std::string::npos) == TimesScopes(device));
 			ROJO_ASSERT(asyncOut.find(std::format("frame {} of {},", frames, frames)) != std::string::npos);
 		}
 		renderer.Destroy(device);
@@ -545,12 +552,12 @@ ROJO_TEST(AsyncComputeSecondSlotIsAddedOnce)
 			ROJO_ASSERT(pass.AddSlot(device).has_value());
 			const uint64_t first = device.counters().gpuAllocations - before;
 			ROJO_ASSERT(pass.AddSlot(device).has_value());
-			ROJO_ASSERT(first > 0);
+			ROJO_ASSERT(first > 0 || !kCountsEveryBuffer);
 			ROJO_ASSERT_EQ(first, device.counters().gpuAllocations - before);
 			// A removed slot can be made anew
 			pass.RemoveSlot(device);
 			ROJO_ASSERT(pass.AddSlot(device).has_value());
-			ROJO_ASSERT_EQ(2 * first, device.counters().gpuAllocations - before);
+			ROJO_ASSERT(!kCountsEveryBuffer || device.counters().gpuAllocations - before == 2 * first);
 			return true;
 		};
 		const bool once = made(precompute) && made(transmittance);

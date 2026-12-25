@@ -65,8 +65,13 @@ struct SplatSettings
 class SplatRenderer
 {
   public:
+	// Fails with ErrorCategory::Unsupported, before it creates anything, on a device whose compute groups are
+	// smaller than CheckGroupSize asks for.
 	static rojoRHI::Result<SplatRenderer> Create(rojoRHI::Device &device, uint32_t maxSplats, rojoRHI::Format colorFormat);
-	void                                  Destroy(rojoRHI::Device &device);
+
+	// The compute passes use groups of 256x1x1 and 16x16x1 threads. Android guarantees only 128 in a group.
+	static rojoRHI::Result<void> CheckGroupSize(const rojoRHI::Limits &limits);
+	void                         Destroy(rojoRHI::Device &device);
 
 	// Makes what the technique and the sort of `settings` need for a target of `extent` pixels, neither side 0.
 	// Call once before each device frame, with no frame open, and then give Prepare the same settings. This is

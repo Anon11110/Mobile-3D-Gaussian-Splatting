@@ -436,3 +436,49 @@ ROJO_TEST(SplatPipelineRunsOverlappingFrames)
 #endif
 	return true;
 }
+
+// The compute passes use groups of 256x1x1 and 16x16x1 threads. Android guarantees only 128 threads in a group.
+ROJO_TEST(SplatRendererChecksTheGroupSize)
+{
+	Limits limits{};
+	limits.maxThreadsPerGroup = 256;
+	limits.maxGroupSize[0]    = 256;
+	limits.maxGroupSize[1]    = 16;
+	ROJO_ASSERT(SplatRenderer::CheckGroupSize(limits).has_value());
+
+	limits.maxThreadsPerGroup = 1'024;
+	limits.maxGroupSize[0]    = 1'024;
+	ROJO_ASSERT(SplatRenderer::CheckGroupSize(limits).has_value());
+
+	// Too few threads in total
+	limits.maxThreadsPerGroup = 128;
+	limits.maxGroupSize[0]    = 256;
+	const Result<void> total  = SplatRenderer::CheckGroupSize(limits);
+	ROJO_ASSERT(!total.has_value());
+	ROJO_ASSERT(total.error().category == ErrorCategory::Unsupported);
+
+	// Too few on the first axis
+	limits.maxThreadsPerGroup = 256;
+	limits.maxGroupSize[0]    = 128;
+	const Result<void> axis   = SplatRenderer::CheckGroupSize(limits);
+	ROJO_ASSERT(!axis.has_value());
+	ROJO_ASSERT(axis.error().category == ErrorCategory::Unsupported);
+
+	// Too few on the second axis
+	limits.maxGroupSize[0]    = 256;
+	limits.maxGroupSize[1]    = 15;
+	const Result<void> second = SplatRenderer::CheckGroupSize(limits);
+	ROJO_ASSERT(!second.has_value());
+	ROJO_ASSERT(second.error().category == ErrorCategory::Unsupported);
+
+	// The message names what the device has and what is needed
+	limits.maxThreadsPerGroup = 192;
+	limits.maxGroupSize[0]    = 160;
+	const Result<void> named  = SplatRenderer::CheckGroupSize(limits);
+	ROJO_ASSERT(!named.has_value());
+	const std::string &message = named.error().message;
+	ROJO_ASSERT(message.find("192") != std::string::npos);
+	ROJO_ASSERT(message.find("160") != std::string::npos);
+	ROJO_ASSERT(message.find("256") != std::string::npos);
+	return true;
+}

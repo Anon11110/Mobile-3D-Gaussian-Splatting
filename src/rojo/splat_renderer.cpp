@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <format>
 #include <utility>
 
 namespace msplat::rojo
@@ -11,6 +12,10 @@ using namespace rojoRHI;
 
 namespace
 {
+
+// What the shaders' largest compute groups need: 256x1x1 threads, and the tiles' 16x16x1
+constexpr uint32_t kGroupThreads = 256;
+constexpr uint32_t kGroupRows    = 16;
 
 // Between an earlier frame's last uses of the shared buffers (sort, draw, and a caller's copies out of
 // them) and this frame's fill and compute writes.
@@ -56,8 +61,23 @@ SplatFrame MakeSplatFrame(const math::mat4 &view, const math::mat4 &projection, 
 	return frame;
 }
 
+Result<void> SplatRenderer::CheckGroupSize(const Limits &limits)
+{
+	if (limits.maxThreadsPerGroup < kGroupThreads || limits.maxGroupSize[0] < kGroupThreads || limits.maxGroupSize[1] < kGroupRows)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported,
+		                             std::format("splat renderer: the compute passes need groups of {0}x1 and {1}x{1} threads, but the device allows {2} threads in a group, at most {3}x{4}",
+		                                         kGroupThreads, kGroupRows, limits.maxThreadsPerGroup, limits.maxGroupSize[0], limits.maxGroupSize[1])});
+	}
+	return {};
+}
+
 Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, Format colorFormat)
 {
+	if (const Result<void> fits = CheckGroupSize(device.capabilities().limits); !fits)
+	{
+		return std::unexpected(fits.error());
+	}
 	Result<SplatPrecompute> precompute = SplatPrecompute::Create(device, maxSplats);
 	if (!precompute)
 	{

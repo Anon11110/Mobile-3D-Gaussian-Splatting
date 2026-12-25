@@ -5,8 +5,13 @@ project(Mobile-3D-Gaussian-Splatting VERSION 1.0.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT APPLE AND NOT WIN32)
-    message(FATAL_ERROR "Only macOS and Windows are supported")
+if(NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+    message(FATAL_ERROR "Only macOS, Windows and Android are supported")
+endif()
+
+# Android 15 and later may use memory pages of 16 KB; before NDK r28, the linker aligns for 4 KB
+if(ANDROID)
+    add_link_options("-Wl,-z,max-page-size=16384")
 endif()
 
 # Build configuration
@@ -32,7 +37,9 @@ include(cmake/engine.cmake)
 if(APPLE)
     enable_language(OBJCXX)  # Must precede every add_subdirectory
 endif()
-include(cmake/glfw.cmake)
+if(NOT ANDROID)
+    include(cmake/glfw.cmake)  # GLFW does not support Android
+endif()
 
 # Include app library configuration
 include(cmake/app.cmake)

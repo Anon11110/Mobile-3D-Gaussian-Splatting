@@ -10,8 +10,8 @@ namespace msplat::rojo
 // GPU radix sort of (key, value) pairs: ascending by key and stable, 8 bits per pass.
 // The element count is read from a GPU buffer, so an earlier pass can produce it.
 // All methods and variants give the same result. All but the portable prescan use wave operations:
-// RojoRHI promises nothing about them, but every GPU that meets its floor has the ones used here
-// (Metal from Apple7, D3D12 from feature level 12_2, Vulkan from 1.4), so Create does not check.
+// RojoRHI promises nothing about them and cannot tell whether a device has them, so Create does not check.
+// The desktop GPUs that meet its floor have the ones used here; an Android device may lack them.
 class RadixSorter
 {
   public:

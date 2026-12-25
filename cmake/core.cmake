@@ -189,6 +189,11 @@ if(WIN32)
     target_link_libraries(core PUBLIC psapi)
 endif()
 
+# The NDK's own libraries
+if(ANDROID)
+    target_link_libraries(core PUBLIC android log)
+endif()
+
 # Set target properties
 set_target_properties(core PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib

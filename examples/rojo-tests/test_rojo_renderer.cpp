@@ -380,9 +380,13 @@ ROJO_TEST(RojoRendererCameraLooksAtItsTarget)
 }
 
 // Button, action and mods as GLFW numbers them.
-constexpr int kRightButton = 1;
-constexpr int kPress       = 1;
-constexpr int kRelease     = 0;
+#ifdef __ANDROID__
+constexpr int kDragButton = 0;        // The left one, which a touch stands for
+#else
+constexpr int kDragButton = 1;
+#endif
+constexpr int kPress   = 1;
+constexpr int kRelease = 0;
 
 // Whether moving the mouse turns the camera, as it does during a drag.
 bool Turns(msplat::app::Camera &camera)
@@ -397,7 +401,7 @@ bool Turns(msplat::app::Camera &camera)
 ROJO_TEST(RojoRendererDragOnThePanelDoesNotTurnTheCamera)
 {
 	msplat::app::Camera camera;
-	ForwardMouseButton(camera, kRightButton, kPress, 0, true);
+	ForwardMouseButton(camera, kDragButton, kPress, 0, true);
 	ROJO_ASSERT(!Turns(camera));
 	return true;
 }
@@ -405,9 +409,9 @@ ROJO_TEST(RojoRendererDragOnThePanelDoesNotTurnTheCamera)
 ROJO_TEST(RojoRendererDragOutsideThePanelEndsOverIt)
 {
 	msplat::app::Camera camera;
-	ForwardMouseButton(camera, kRightButton, kPress, 0, false);
+	ForwardMouseButton(camera, kDragButton, kPress, 0, false);
 	ROJO_ASSERT(Turns(camera));
-	ForwardMouseButton(camera, kRightButton, kRelease, 0, true);
+	ForwardMouseButton(camera, kDragButton, kRelease, 0, true);
 	ROJO_ASSERT(!Turns(camera));
 	return true;
 }
@@ -644,6 +648,7 @@ ROJO_TEST(RojoRendererNamesItsBackends)
 	ROJO_ASSERT(BackendName("metal4") == "Metal 4");
 	ROJO_ASSERT(BackendName("d3d12") == "Direct3D 12");
 	ROJO_ASSERT(BackendName("null") == "Null");
-	ROJO_ASSERT(BackendName("vulkan") == "vulkan");        // One added later keeps its own name
+	ROJO_ASSERT(BackendName("vulkan") == "Vulkan");
+	ROJO_ASSERT(BackendName("metal3") == "metal3");        // One added later keeps its own name
 	return true;
 }

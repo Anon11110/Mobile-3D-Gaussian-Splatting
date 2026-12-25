@@ -16,6 +16,10 @@ inline std::string_view BackendName(std::string_view backend)
 	{
 		return "Direct3D 12";
 	}
+	if (backend == "vulkan")
+	{
+		return "Vulkan";
+	}
 	if (backend == "null")
 	{
 		return "Null";

@@ -315,12 +315,13 @@ ROJO_TEST(TimingsNameThePassesOfEveryTechnique)
 	SplatScene                     scene    = SplatScene::Create(test.device, splats).value();
 	SplatRenderer                  renderer = SplatRenderer::Create(test.device, splats.numSplats, kColorFormat).value();
 
-	bool ok = true;
+	const bool timed = TimesScopes(test.device);
+	bool       ok    = true;
 	for (const SplatSettings &settings : AllSettings())
 	{
 		ScopeRun run;
 		ok                                = ok && RenderOne(test, renderer, scene, settings, run);
-		std::vector<std::string> expected = ExpectedLabels(settings);
+		std::vector<std::string> expected = timed ? ExpectedLabels(settings) : std::vector<std::string>{};
 		if (ok && Labels(run.lines) != expected)
 		{
 			std::cerr << "technique " << int(settings.technique) << ", sort " << int(settings.sort) << ": got";
@@ -336,6 +337,10 @@ ROJO_TEST(TimingsNameThePassesOfEveryTechnique)
 		if (!ok)
 		{
 			break;
+		}
+		if (!timed)
+		{
+			continue;
 		}
 		double shares = 0.0;
 		for (size_t i = 0; i + 1 < run.lines.size(); ++i)
@@ -441,14 +446,19 @@ ROJO_TEST(TimingsOfACaptureArePrinted)
 		const Captured captured = Capture(test, splats, options);
 		ROJO_ASSERT(captured.drawn);
 		const std::string &text = captured.printed;
+		ROJO_ASSERT(text.find("CPU") == std::string::npos);        // The CPU sorted nothing
+		if (!TimesScopes(test.device))
+		{
+			ROJO_ASSERT(Has(text, "GPU times: no frame reported any"));
+			continue;
+		}
 		ROJO_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
 		for (const char *label : {"precompute ", "depth sort ", "tile sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
 		{
 			ROJO_ASSERT(Has(text, std::string("\n") + label));
 		}
-		// Every frame had every pass, and the CPU sorted nothing
+		// Every frame had every pass
 		ROJO_ASSERT(text.find("(in ") == std::string::npos);
-		ROJO_ASSERT(text.find("CPU") == std::string::npos);
 	}
 	return true;
 }
@@ -465,12 +475,13 @@ ROJO_TEST(TimingsOfACaptureWithTheCpuSortArePrinted)
 
 	const Captured captured = Capture(test, Splats(3000), options);
 	ROJO_ASSERT(captured.drawn);
-	const std::string &text = captured.printed;
-	ROJO_ASSERT(Has(text, "GPU times, median ms of 1 frames after 0 left out"));
+	const std::string &text  = captured.printed;
+	const bool         timed = TimesScopes(test.device);
+	ROJO_ASSERT(Has(text, timed ? "GPU times, median ms of 1 frames after 0 left out" : "GPU times: no frame reported any"));
 	ROJO_ASSERT(Has(text, "CPU sort times, median ms of 1 frames after 0 left out"));
 	ROJO_ASSERT(Has(text, "\nCPU sort, worker "));
 	ROJO_ASSERT(Has(text, "\nCPU sort, copy "));
-	ROJO_ASSERT(text.find("\ntotal ") < text.find("\nCPU sort, worker "));
+	ROJO_ASSERT(!timed || text.find("\ntotal ") < text.find("\nCPU sort, worker "));
 	return true;
 }
 
@@ -485,10 +496,12 @@ ROJO_TEST(TimingsOfACaptureAreInItsPanel)
 	options.frames  = 4;
 
 	std::array<Captured, 2> captured;
+	bool                    supported = false;
 	for (bool timed : {false, true})
 	{
 		TestDevice test(2, timed);
 		ROJO_ASSERT(test.valid);
+		supported       = TimesScopes(test.device);
 		captured[timed] = Capture(test, splats, options);
 		ROJO_ASSERT(captured[timed].drawn);
 	}
@@ -500,7 +513,7 @@ ROJO_TEST(TimingsOfACaptureAreInItsPanel)
 	{
 		changed += std::abs(int(uint8_t(captured[0].image[i])) - int(uint8_t(captured[1].image[i]))) > 32;
 	}
-	ROJO_ASSERT(changed > 200);
+	ROJO_ASSERT(supported ? changed > 200 : changed == 0);
 #endif
 	return true;
 }
