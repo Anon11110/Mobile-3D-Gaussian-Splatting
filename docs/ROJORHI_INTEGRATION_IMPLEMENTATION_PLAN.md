@@ -2,8 +2,8 @@
 
 This plan covers porting the renderer from its in-house RHI (rendering hardware interface) to
 [RojoRHI](https://github.com/AmanThuL/rojo-rhi) and removing the in-house RHI. RojoRHI is pinned at the public
-release [v1.4.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.0), as the submodule `rojo-rhi`. The
-port was made on v1.3.3; see Move to v1.4.0.
+release [v1.4.1](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.1), as the submodule `rojo-rhi`. The
+port was made on v1.3.3; see Move to v1.4.0 and Move to v1.4.1.
 
 The work is experimental; it is not merged into `dev` or `main`. RojoRHI is its only backend, on macOS (Metal)
 and Windows (D3D12).
@@ -201,6 +201,32 @@ with the current renderer apply the projection correction to it (see Known diffe
   intervals); and in a shader file with several compute entry points only the first can read the wave lane
   count, so our shaders keep it out of shared functions.
 
+## Move to v1.4.1
+- Commit `141e399` pins v1.4.1 and removes the workaround in `cmake/rojorhi.cmake` for the Ninja "defined as
+  an output multiple times" error, which v1.4.1 fixes.
+- v1.4.1 refuses Vulkan pipelines that declare `Float16` on devices without `shaderFloat16`. Commit `ee2b206`
+  converts half floats with `packHalf2x16` and `unpackHalf2x16ToFloat` instead of `f32tof16` and `f16tof32`,
+  so no Vulkan shader of ours needs that feature.
+- On Windows (D3D12, NVIDIA RTX 3080 Ti), from fresh build folders with no compiler warnings: at commit
+  `141e399`, 215 of 215 `rojo-tests` and 72 of 72 unit tests pass with Ninja in Release and with Visual Studio
+  2026 in Release and Debug, and a window opened, resized, minimised, restored and closed without errors. At
+  commit `ee2b206`, 215 of 215 `rojo-tests` and 72 of 72 unit tests pass with Ninja in Release.
+- Pictures of the flowers, garden and train scenes with the hardware, transmittance culling and compute raster
+  techniques: v1.4.1 against v1.4.0 differs by at most 3 levels of 255 (train with transmittance culling), and
+  every other picture by at most 1. Commit `ee2b206` against `141e399` stays within the same limits.
+- With commit `ee2b206`, the compiled D3D12 shaders do the same number of half conversions, with 8 to 25 more
+  instructions in the three shaders compared. Nothing was timed.
+- Not run with v1.4.1: Metal, Vulkan (only checked that the packaged shaders no longer declare `Float16`),
+  Android builds, D3D12 GPU-based validation and any timing.
+- Known issues and changes of v1.4.1 that matter here: on Metal, `--timings` and the panel can still show too
+  little time for compute passes (render passes are not affected); v1.4.1 can present on Vulkan without present
+  waits if the swapchain asks for `LatencyBound::Images` and the device has present fences, a second graphics
+  queue and `PresentMode::Fifo`, which our app does not ask for, so devices without present waits are still
+  refused; and v1.4.1 fixes the issue where a Metal device that records pipelines recompiles them at every
+  start, while our Metal setting (`pipelineCacheData = false`) is unchanged.
+- Our shaders still keep the wave lane count out of shared functions; the v1.4.1 release notes do not list the
+  v1.4.0 issue with it as fixed.
+
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.
 - **Success Criteria**: Every shader packages for d3d12, `rojo-tests` passes and `rojo-renderer` matches
@@ -322,9 +348,11 @@ cmake --build build/android
   crash or hang. On Windows (D3D12, Ninja
   Release) 215 of 215 `rojo-tests` and 72 of 72 unit tests pass, pictures are unchanged, and a window resized,
   minimised, restored and closed by script ran without errors.
-- The app needs present waits to open a window. RojoRHI v1.4.0's specification says 51 of 252 recent devices
-  report them, and that it has presented on one phone chip, the Exynos 2400e; on a device without them the app
-  exits with a logged reason (not run).
+- The app needs present waits to open a window. RojoRHI v1.4.1 can present without them if the swapchain asks
+  for `LatencyBound::Images` and the device has present fences, a second graphics queue and `PresentMode::Fifo`,
+  but our app does not ask for this, so devices without present waits are still refused and the app exits with a
+  logged reason (not run). RojoRHI v1.4.1's specification says 51 of 252 recent devices report present waits,
+  and that it has presented on one phone chip, the Exynos 2400e.
 - The app answers no events while a scene loads, so a load of more than about 5 s may bring up Android's
   "not responding" dialog.
 - A Debug APK needs `ROJORHI_VULKAN_DEBUG=off`, because no validation layer is packaged. Debug and Release
@@ -372,10 +400,11 @@ cmake --build build/android
   device's largest buffer size; a scene that does not fit is refused with a message.
 
 ## Porting notes
-- Pipeline recording is off on Metal (`pipelineCacheData = false`). While RojoRHI records pipelines, Metal
-  does not keep the compiled shaders in the system's cache, so every start compiles them again. On an M3 Max,
-  creating the passes takes about 60 ms from the second start on instead of about 275 ms. D3D12 keeps the
-  default, which reuses recorded pipelines when passes are rebuilt.
+- Pipeline recording is off on Metal (`pipelineCacheData = false`). Before v1.4.1, while RojoRHI recorded
+  pipelines, Metal did not keep the compiled shaders in the system's cache, so every start compiled them again;
+  on an M3 Max, creating the passes took about 60 ms from the second start on instead of about 275 ms. v1.4.1
+  fixes that on Metal, and our setting is unchanged. D3D12 keeps the default, which reuses recorded pipelines
+  when passes are rebuilt.
 - With that setting, the first frame shows earlier than the current renderer's on an M3 Max (median of 6
   starts, shaders cached): `flowers_1` 577 against 743 ms, kitchen 181 against 387 ms, train 1062 against
   1213 ms. The first start after a shader change takes about 0.2 s longer.

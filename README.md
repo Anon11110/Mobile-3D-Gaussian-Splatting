@@ -6,7 +6,7 @@
 
 ![Kitchen](docs/figures/Kitchen.png)
 
-Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.4.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.0)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques are designed with mobile GPUs in mind.
+Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.4.1](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.1)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques are designed with mobile GPUs in mind.
 
 | Platform | Status |
 |----------|--------|
@@ -136,7 +136,7 @@ Splats are binned into screen tiles and rasterized entirely in compute shaders. 
 - PLY and `.splat` file loading. A PLY file with more SH coefficients than a 32-bit number can count is refused.
 - Several models, which can be loaded, removed, moved, rotated and scaled in the panel
 - GPU time of each pass, in the panel and with `--timings` (on Metal, compute pass times can read too low, a
-  known issue of RojoRHI v1.4.0)
+  known issue of RojoRHI v1.4.1)
 - Rendering to an image file without opening a window
 
 ### Code Layout
