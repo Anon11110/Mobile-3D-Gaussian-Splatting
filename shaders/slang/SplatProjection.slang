@@ -56,14 +56,16 @@ static const float SH_C3_6 = -0.5900435899266435;
 
 static const uint SH_UINT4_PER_SPLAT = 6;
 
+// Halves are converted with unpackHalf2x16ToFloat and packHalf2x16, not f16tof32 and f32tof16: on Vulkan those two
+// need a device feature, shaderFloat16, that these do without.
 float halfLo(uint packed)
 {
-    return f16tof32(packed);
+    return unpackHalf2x16ToFloat(packed).x;
 }
 
 float halfHi(uint packed)
 {
-    return f16tof32(packed >> 16);
+    return unpackHalf2x16ToFloat(packed).y;
 }
 
 // The constructor takes rows.

@@ -474,12 +474,12 @@ groupshared GaussianShared sharedSplats[BATCH_SIZE];
 
 uint packFloat16x2(float2 v)
 {
-    return f32tof16(v.x) | (f32tof16(v.y) << 16);
+    return packHalf2x16(v);
 }
 
 float2 unpackFloat16x2(uint packed)
 {
-    return float2(halfLo(packed), halfHi(packed));
+    return unpackHalf2x16ToFloat(packed);
 }
 
 [shader("compute")]
