@@ -23,11 +23,6 @@ set(ROJORHI_SLANGC "" CACHE FILEPATH "Slang compiler for the shaders; empty to u
 option(ROJORHI_FETCH_SLANG "Fetch the pinned Slang when no compiler is named or set up" ON)
 include("${ROJORHI_DIR}/CMake/Slang.cmake")
 rojorhi_slang_resolve(MSPLAT_SLANGC ROJORHI)
-# With RojoRHI v1.4.0, Ninja stops because its Slang module and its CMakeLists.txt name setup.lua differently.
-# This can go once a release fixes that.
-get_property(depends DIRECTORY PROPERTY CMAKE_CONFIGURE_DEPENDS)
-string(REPLACE "/CMake/../" "/" depends "${depends}")
-set_property(DIRECTORY PROPERTY CMAKE_CONFIGURE_DEPENDS "${depends}")
 set(ROJORHI_SLANGC "${MSPLAT_SLANGC}")
 
 add_subdirectory("${ROJORHI_DIR}" "${CMAKE_BINARY_DIR}/rojorhi" EXCLUDE_FROM_ALL)
