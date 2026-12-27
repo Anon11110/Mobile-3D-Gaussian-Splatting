@@ -89,6 +89,21 @@ std::string FormatLine(const TimeLine &line)
 	return std::format("{:<24}{:8.3f} ms", line.label, line.ms);
 }
 
+std::string FormatProcessMemory(const profiling::ProcessMemoryStats &stats)
+{
+	constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+#if defined(__APPLE__)
+	constexpr std::string_view kWorkingLabel = "phys_footprint";
+#else
+	constexpr std::string_view kWorkingLabel = "working_set";
+#endif
+	return std::format("Process memory: {} {:.1f} MB, private {:.1f} MB, peak {:.1f} MB\n",
+	                   kWorkingLabel,
+	                   static_cast<double>(stats.workingSetBytes) / kBytesPerMiB,
+	                   static_cast<double>(stats.privateBytes) / kBytesPerMiB,
+	                   static_cast<double>(stats.peakWorkingSetBytes) / kBytesPerMiB);
+}
+
 const std::vector<TimeLine> &TimingAverage::Add(const std::vector<TimeLine> &sample, double seconds)
 {
 	constexpr double kWindow = 0.5;

@@ -2,6 +2,7 @@
 
 #include "cpu_sort.h"
 #include <array>
+#include <msplat/core/profiling/memory_profiler.h>
 #include <optional>
 #include <rojoRHI/RHI.h>
 #include <span>
@@ -31,6 +32,9 @@ using QueueEnds = std::array<double, 3>;
 std::vector<TimeLine> AttributeScopes(std::span<const rojoRHI::ScopeTiming> scopes, QueueEnds &latestEnds);
 
 std::string FormatLine(const TimeLine &line);
+
+// One summary line with the process's current and peak memory footprint (additive, after MedianReport).
+std::string FormatProcessMemory(const profiling::ProcessMemoryStats &stats);
 
 // A running average of the lines, which starts over when their labels change.
 class TimingAverage

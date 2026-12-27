@@ -56,7 +56,7 @@ Result<Swapchain> CreateSwapchain(Device &device, void *nativeSurface)
 	{
 		return std::unexpected(Error{ErrorCategory::Unsupported, "createSwapchain: " + checked.error()});
 	}
-	Result<Swapchain> created = device.createSwapchain({.nativeSurface = nativeSurface, .format = kColorFormat, .label = "main"});
+	Result<Swapchain> created = device.createSwapchain({.nativeSurface = nativeSurface, .format = kColorFormat, .label = "main", .latencyBound = LatencyBound::Images});
 	if (!created)
 	{
 		return std::unexpected(Error{created.error().category, "createSwapchain: " + created.error().message});
@@ -123,7 +123,7 @@ void FrameLoop::Report(Extent2D extent)
 	std::cout << "Presented " << m_presented << " frames at " << extent.width << "x" << extent.height << std::endl;
 	if (m_options.timings)
 	{
-		std::cout << m_timings.Finish(m_device) << std::flush;
+		std::cout << m_timings.Finish(m_device) << FormatProcessMemory(profiling::GetProcessMemoryStats()) << std::flush;
 	}
 }
 
