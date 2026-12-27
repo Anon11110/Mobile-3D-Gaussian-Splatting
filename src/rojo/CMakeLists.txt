@@ -24,7 +24,8 @@ target_link_libraries(msplat-rojo PUBLIC RojoRHI::RojoRHI engine core)
 msplat_add_rojo_shaders(msplat-rojo
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRaster.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterComposite.slang
-    ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTile.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp16.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp32.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSort.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSortWaves.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/SplatPrecompute.slang

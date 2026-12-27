@@ -11,15 +11,15 @@
 namespace msplat::rojo
 {
 
-// Mirrors Gaussian2D in shaders/slang/ComputeRaster.slang and ComputeRasterTile.slang: one splat in pixels,
-// y down, pre-packed to 16-bit halves except the position.
+// Mirrors Gaussian2D in shaders/slang/ComputeRaster.slang and ComputeRasterTileFp{16,32}.slang: one splat in
+// pixels, y down, pre-packed to 16-bit halves except the position.
 struct Gaussian2D
 {
 	float    screenPos[2];
-	uint32_t factorXY;              // packHalf2x16(l11, l21) of the Cholesky factor of the inverse 2x2 covariance
-	uint32_t factorZOpacity;        // packHalf2x16(l22, opacity)
+	uint32_t factorXY;              // packHalf2x16(l11, l21) * sqrt(0.5 * log2(e))
+	uint32_t factorZOpacity;        // packHalf2x16(l22 * sqrt(0.5 * log2(e)), log2(opacity))
 	uint32_t colorRG;               // packHalf2x16(r, g)
-	uint32_t colorBA;               // packHalf2x16(b, 1.0)
+	uint32_t colorBA;               // packHalf2x16(b, -1.0)
 };
 static_assert(sizeof(Gaussian2D) == 24);
 static_assert(offsetof(Gaussian2D, factorXY) == 8);
@@ -43,16 +43,19 @@ struct ComputeRasterSettings
 {
 	uint32_t tilesPerSplat    = 16;
 	uint32_t maxTileInstances = UINT32_MAX;        // A limit below the device's own
+	bool     forceFp32        = false;             // Force the portable FP32 tile rasterizer even when float16 is available
 };
 
-// Draws splats with compute shaders: one packed (tile, quantizedDepth, splatIndex) instance per 16x16 tile a
-// splat touches, sorted in a single radix pass, and one thread group per tile that blends its instances nearest
-// first into a texture. The sort is always the portable prescan, whatever sort method and shader variant are set,
+// Draws splats with compute shaders: one packed (tile, quantizedDepth, splatIndex) instance per 16x8 tile a
+// splat touches, sorted in a single radix pass, and one 128-thread group per tile that blends its instances nearest
+// first into a texture (using dual-Gaussian half2 evaluation when Capabilities::float16 is supported, or FP32
+// fallback otherwise). The sort is always the portable prescan, whatever sort method and shader variant are set,
 // and there are no transmittance statistics.
 class ComputeRaster
 {
   public:
-	static constexpr uint32_t kTileSize = 16;
+	static constexpr uint32_t kTileWidth  = 16;
+	static constexpr uint32_t kTileHeight = 8;
 	// The most tile instances of a frame on any device. Splats stop adding to the counter from there on, so that
 	// it cannot wrap. The same number as INSTANCE_LIMIT in shaders/slang/ComputeRaster.slang.
 	static constexpr uint32_t kMaxTileInstances = 1u << 30;
@@ -103,6 +106,12 @@ class ComputeRaster
 	// viewport and scissor covering it. The caller's barrier for the attachment covers colour reads and writes.
 	void Composite(rojoRHI::Device &device, rojoRHI::CommandList &list);
 
+	// Whether this instance selected the native FP16 dual-Gaussian tile rasterizer.
+	bool UsesFp16() const
+	{
+		return m_useFp16;
+	}
+
 	// The room for tile instances; 0 before the first Resize.
 	uint32_t Capacity() const
 	{
@@ -144,6 +153,7 @@ class ComputeRaster
 
 	uint32_t              m_maxSplats = 0;
 	ComputeRasterSettings m_settings;
+	bool                  m_useFp16 = false;
 
 	std::array<rojoRHI::Pipeline, 4> m_preprocess;        // One per SH degree
 	rojoRHI::Pipeline                m_writeInstanceArgs;

@@ -1,13 +1,17 @@
-// Tile-based compute rasterization: projects the splats and makes one instance per 16x16 tile a splat touches,
-// and finds each tile's piece of the instances sorted by tile and depth. The tile rasterize pass lives in
-// ComputeRasterTile.slang so its groupshared array is not declared in these entries on Metal.
+// Tile-based compute rasterization: projects the splats and makes one instance per 16x8 tile a splat touches,
+// and finds each tile's piece of the instances sorted by tile and depth. The tile rasterize passes live in
+// ComputeRasterTileFp16.slang and ComputeRasterTileFp32.slang so their groupshared arrays are not declared in
+// these entries on Metal and so Float16 stays isolated to the FP16 entry.
 // The C++ side is src/rojo/compute_raster.cpp, which also sorts the instances between these passes.
 
 import RojoRHI;
 import SplatProjection;
 
 static const uint GROUP_SIZE = 256;
-static const uint TILE_SIZE = 16;
+static const uint TILE_WIDTH = 16;
+static const uint TILE_HEIGHT = 8;
+// sqrt(0.5 * log2(e)), so squaring the pre-scaled Cholesky factor yields the base-2 Gaussian falloff directly.
+static const float SQRT_HALF_LOG2_E = 0.849321800288019;
 // No instances are reserved once the counter is this far, so that it does not wrap. A reservation is for a piece of a
 // large splat or for all small splats of a thread group, RESERVE_SIZE instances at most. Threads that read the counter
 // at the same moment still add that much each at most, for which 3 * 2^30 is left: that of 786,432 threads. The same
@@ -21,17 +25,17 @@ static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / GROUP_SIZE;
 static const uint NOT_RESERVED = 0xffffffffu;
 static const float MAX_HALF = 65504.0;
 
-// Matches Gaussian2D in src/rojo/compute_raster.h and shaders/slang/ComputeRasterTile.slang: one splat in
-// pixels, y down, pre-packed to 16-bit halves except the position.
+// Matches Gaussian2D in src/rojo/compute_raster.h and ComputeRasterTileFp{16,32}.slang: one splat in pixels,
+// y down, pre-packed to 16-bit halves except the position.
 // That is why the ellipse is a factor: the inverse covariance itself falls below the normal range of a half when
 // a splat is hundreds of pixels wide, and rounding it can make the exponent positive along a thin one.
 struct Gaussian2D
 {
     float2 screenPos;
-    uint factorXY;       // packHalf2x16(l11, l21)
-    uint factorZOpacity; // packHalf2x16(l22, opacity)
+    uint factorXY;       // packHalf2x16(l11, l21) * sqrt(0.5 * log2(e))
+    uint factorZOpacity; // packHalf2x16(l22 * sqrt(0.5 * log2(e)), log2(opacity))
     uint colorRG;        // packHalf2x16(r, g)
-    uint colorBA;        // packHalf2x16(b, 1.0)
+    uint colorBA;        // packHalf2x16(b, -1.0)
 };
 
 // Exact tile coverage of a splat's opacity-adaptive ellipse d^T cov^-1 d <= t, clamped to its tight AABB.
@@ -46,6 +50,7 @@ struct TileBounds
     uint smallMask;
     bool walkY;
     float2 screenUV;
+    float2 tileStepUV;
     float slope;
     float widthScale;
     float invSqrtCovVV;
@@ -62,7 +67,7 @@ struct PreprocessRoot
     rojoRHI::Addr positions;
     rojoRHI::Addr covariances;   // 2 float4 per splat
     rojoRHI::Addr colors;        // uint2 per splat: half RGBA
-    rojoRHI::Addr shRest;        // 6 uint4 per splat: half RGB per coefficient
+    rojoRHI::Addr shRest;        // MXINT8 AoSoA-32 blocks per 32 splats
     rojoRHI::Addr meshIndices;
     rojoRHI::Addr modelMatrices; // 4 float4 columns per mesh
     rojoRHI::Addr gaussians;     // Gaussian2D per splat
@@ -121,10 +126,10 @@ float evalQuadraticForm(float3 factor, float x, float y)
 // Note -qb/qa = b/c and -qb/qc = b/a, independent of det.
 bool ellipseOverlapsTile(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t)
 {
-    float rx0 = float(tile.x * int(TILE_SIZE)) - screenPos.x;
-    float rx1 = rx0 + float(TILE_SIZE);
-    float ry0 = float(tile.y * int(TILE_SIZE)) - screenPos.y;
-    float ry1 = ry0 + float(TILE_SIZE);
+    float rx0 = float(tile.x * int(TILE_WIDTH)) - screenPos.x;
+    float rx1 = rx0 + float(TILE_WIDTH);
+    float ry0 = float(tile.y * int(TILE_HEIGHT)) - screenPos.y;
+    float ry1 = ry0 + float(TILE_HEIGHT);
 
     if (rx0 <= 0.0 && 0.0 <= rx1 && ry0 <= 0.0 && 0.0 <= ry1)
     {
@@ -166,8 +171,8 @@ bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
                    inout bool validPrev, inout float uPrevLo, inout float uPrevHi,
                    out int tuFirst, out int tuLast)
 {
-    float rv0 = float(tileV * int(TILE_SIZE)) - bounds.screenUV.y;
-    float rv1 = rv0 + float(TILE_SIZE);
+    float rv0 = float(tileV) * bounds.tileStepUV.y - bounds.screenUV.y;
+    float rv1 = rv0 + bounds.tileStepUV.y;
 
     float uNextLo, uNextHi;
     bool validNext = evalEllipseLine(bounds, rv1, uNextLo, uNextHi);
@@ -210,8 +215,8 @@ bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
         tuLast = 0;
         return false;
     }
-    tuFirst = max(uFirst, int(floor((bounds.screenUV.x + uLo) / float(TILE_SIZE))));
-    tuLast = min(uLast, int(floor((bounds.screenUV.x + uHi) / float(TILE_SIZE))));
+    tuFirst = max(uFirst, int(floor((bounds.screenUV.x + uLo) / bounds.tileStepUV.x)));
+    tuLast = min(uLast, int(floor((bounds.screenUV.x + uHi) / bounds.tileStepUV.x)));
     return tuFirst <= tuLast;
 }
 
@@ -230,8 +235,8 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         return bounds;
     }
 
-    bounds.first = max(int2(floor((screenPos - float2(rx, ry)) / float(TILE_SIZE))), int2(0, 0));
-    bounds.last = min(int2(floor((screenPos + float2(rx, ry)) / float(TILE_SIZE))), int2(root.tileCount) - 1);
+    bounds.first = max(int2(floor((screenPos - float2(rx, ry)) / float2(TILE_WIDTH, TILE_HEIGHT))), int2(0, 0));
+    bounds.last = min(int2(floor((screenPos + float2(rx, ry)) / float2(TILE_WIDTH, TILE_HEIGHT))), int2(root.tileCount) - 1);
     if (bounds.first.x > bounds.last.x || bounds.first.y > bounds.last.y)
     {
         return bounds;
@@ -270,6 +275,7 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     if (bounds.walkY)
     {
         bounds.screenUV = screenPos;
+        bounds.tileStepUV = float2(TILE_WIDTH, TILE_HEIGHT);
         bounds.slope = b / c;
         bounds.invSqrtCovVV = 1.0 / sqrtC;
         bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
@@ -283,6 +289,7 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     else
     {
         bounds.screenUV = screenPos.yx;
+        bounds.tileStepUV = float2(TILE_HEIGHT, TILE_WIDTH);
         bounds.slope = b / a;
         bounds.invSqrtCovVV = 1.0 / sqrtA;
         bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
@@ -295,7 +302,7 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     }
 
     float uPrevLo, uPrevHi;
-    bool validPrev = evalEllipseLine(bounds, float(vFirst * int(TILE_SIZE)) - bounds.screenUV.y, uPrevLo, uPrevHi);
+    bool validPrev = evalEllipseLine(bounds, float(vFirst) * bounds.tileStepUV.y - bounds.screenUV.y, uPrevLo, uPrevHi);
     uint count = 0u;
     for (int tileV = vFirst; tileV <= vLast; ++tileV)
     {
@@ -415,22 +422,24 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
         return false;
     }
 
-    // All by the same scale, which keeps the direction of the splat
-    float3 factor = rawFactor;
+    // Pre-scale the Cholesky factor by sqrt(0.5 * log2(e)) so the tile rasterizer evaluates base-2 exp2 directly.
+    // Scaling all three components together keeps the direction of the ellipse when clamping to MAX_HALF.
+    float3 factor = rawFactor * SQRT_HALF_LOG2_E;
     float largest = max(max(factor.x, abs(factor.y)), factor.z);
     if (largest > MAX_HALF)
     {
         factor *= MAX_HALF / largest;
     }
 
+    float log2Opacity = log2(opacity);
     float3 viewDir = normalize(root.cameraPos.xyz - center);
     float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseColor.rgb);
 
     result.screenPos = screenPos;
     result.factorXY = packHalf2x16(factor.xy);
-    result.factorZOpacity = packHalf2x16(float2(factor.z, opacity));
+    result.factorZOpacity = packHalf2x16(float2(factor.z, log2Opacity));
     result.colorRG = packHalf2x16(color.rg);
-    result.colorBA = packHalf2x16(float2(color.b, 1.0));
+    result.colorBA = packHalf2x16(float2(color.b, -1.0));
     depth = linearDepth;
     return true;
 }
@@ -518,7 +527,7 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
     int uLast = bounds.walkY ? bounds.last.x : bounds.last.y;
 
     float uPrevLo, uPrevHi;
-    bool validPrev = evalEllipseLine(bounds, float(vFirst * int(TILE_SIZE)) - bounds.screenUV.y, uPrevLo, uPrevHi);
+    bool validPrev = evalEllipseLine(bounds, float(vFirst) * bounds.tileStepUV.y - bounds.screenUV.y, uPrevLo, uPrevHi);
 
     for (int tileV = vFirst; tileV <= vLast && totalRemaining > 0u; ++tileV)
     {

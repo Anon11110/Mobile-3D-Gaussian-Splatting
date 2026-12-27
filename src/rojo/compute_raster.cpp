@@ -77,7 +77,7 @@ static_assert(sizeof(RangesRoot) == 32);
 static_assert(offsetof(RangesRoot, tileCount) == 24);
 static_assert(offsetof(RangesRoot, depthBits) == 28);
 
-// Matches RasterRoot in shaders/slang/ComputeRasterTile.slang.
+// Matches RasterRoot in shaders/slang/ComputeRasterTileFp{16,32}.slang.
 struct alignas(16) RasterRoot
 {
 	Addr     gaussians;
@@ -104,9 +104,14 @@ static_assert(sizeof(CompositeRoot) == 16);
 // Storage writes of it are guaranteed on every backend, and 16-bit floats keep full HDR precision at half the bandwidth.
 constexpr Format kOutputFormat = Format::RGBA16Float;
 
-constexpr uint32_t TileCount(uint32_t pixels)
+constexpr uint32_t TilesX(uint32_t width)
 {
-	return (pixels + ComputeRaster::kTileSize - 1) / ComputeRaster::kTileSize;
+	return (width + ComputeRaster::kTileWidth - 1) / ComputeRaster::kTileWidth;
+}
+
+constexpr uint32_t TilesY(uint32_t height)
+{
+	return (height + ComputeRaster::kTileHeight - 1) / ComputeRaster::kTileHeight;
 }
 
 // Earlier frames' last uses of the buffers, before this frame fills and writes them.
@@ -200,7 +205,10 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 		return std::unexpected(library.error());
 	}
 
-	Result<ShaderLibrary> tileLibrary = device.loadShaderLibrary(embedded::kComputeRasterTileLibrary, "compute raster tile");
+	m_useFp16                         = device.capabilities().float16 && !m_settings.forceFp32;
+	Result<ShaderLibrary> tileLibrary = m_useFp16 ?
+	                                        device.loadShaderLibrary(embedded::kComputeRasterTileFp16Library, "compute raster tile fp16") :
+	                                        device.loadShaderLibrary(embedded::kComputeRasterTileFp32Library, "compute raster tile fp32");
 	if (!tileLibrary)
 	{
 		device.destroy(*library);
@@ -228,7 +236,7 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 	    PipelineToCreate{m_preprocess[3], *library, "preprocessSh3"},
 	    PipelineToCreate{m_writeInstanceArgs, *library, "writeInstanceArgs"},
 	    PipelineToCreate{m_identifyRanges, *library, "identifyRanges"},
-	    PipelineToCreate{m_rasterize, *tileLibrary, "rasterize"},
+	    PipelineToCreate{m_rasterize, *tileLibrary, m_useFp16 ? "rasterizeFp16" : "rasterizeFp32"},
 	};
 	Result<void> result;
 	for (const PipelineToCreate &toCreate : pipelines)
@@ -381,7 +389,7 @@ Result<void> ComputeRaster::ResizeTarget(Device &device, Extent2D extent)
 		return std::unexpected(error);
 	};
 
-	const uint64_t tiles = uint64_t(TileCount(extent.width)) * TileCount(extent.height);
+	const uint64_t tiles = uint64_t(TilesX(extent.width)) * TilesY(extent.height);
 	if (Result<void> ranges = CreateBuffer(device, m_tileRanges, {.size = tiles * 2 * sizeof(int32_t), .usage = BufferUsage::ShaderWrite, .label = "tile ranges"}); !ranges)
 	{
 		return ranges;
@@ -461,8 +469,8 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	assert(inputs.count <= m_maxSplats);
 	assert(inputs.count <= SplatPrecompute::MaxSplats(device, inputs.shDegree));
 
-	const uint32_t tilesX    = TileCount(extent.width);
-	const uint32_t tilesY    = TileCount(extent.height);
+	const uint32_t tilesX    = TilesX(extent.width);
+	const uint32_t tilesY    = TilesY(extent.height);
 	const uint32_t depthBits = DepthBits(tilesX * tilesY);
 
 	list.fillBuffer(outputs.counter, 0, sizeof(uint32_t), 0);
@@ -507,8 +515,8 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 {
 	assert(m_capacity != 0 && m_extent.width != 0 && m_extent.height != 0);
 
-	const uint32_t tilesX    = TileCount(m_extent.width);
-	const uint32_t tilesY    = TileCount(m_extent.height);
+	const uint32_t tilesX    = TilesX(m_extent.width);
+	const uint32_t tilesY    = TilesY(m_extent.height);
 	const uint32_t tileCount = tilesX * tilesY;
 	const uint32_t depthBits = DepthBits(tileCount);
 
