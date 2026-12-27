@@ -30,10 +30,7 @@ constexpr float kRimBand = 0.02f;
 // A splat placed in NDC; the record holds its centre in clip space, scaled by w.
 RasterSplat MakeSplat(std::array<float, 2> centre, std::array<float, 2> basis1, std::array<float, 2> basis2, const Color &color, float w = 1.0f)
 {
-	return {.centerClip = {centre[0] * w, centre[1] * w, 0.5f * w, w},
-	        .ndcBasis1  = {basis1[0], basis1[1]},
-	        .ndcBasis2  = {basis2[0], basis2[1]},
-	        .color      = {color[0], color[1], color[2], color[3]}};
+	return RasterSplat::Make({centre[0] * w, centre[1] * w, 0.5f * w, w}, basis1, basis2, color);
 }
 
 // Draws through the indirect record into a cleared target and returns its pixels.
@@ -102,10 +99,11 @@ std::optional<Color> ExpectedPixel(const Color &clear, std::span<const RasterSpl
 	Color result = clear;
 	for (const RasterSplat &splat : drawn)
 	{
-		const float *a  = splat.ndcBasis1;
-		const float *b  = splat.ndcBasis2;
-		const float  dx = x - splat.centerClip[0] / splat.centerClip[3];
-		const float  dy = y - splat.centerClip[1] / splat.centerClip[3];
+		const auto  a     = splat.UnpackBasis1();
+		const auto  b     = splat.UnpackBasis2();
+		const auto  color = splat.UnpackColor();
+		const float dx    = x - splat.centerClip[0] / splat.centerClip[3];
+		const float dy    = y - splat.centerClip[1] / splat.centerClip[3];
 		// Solve (dx, dy) = u * basis1 + v * basis2.
 		const float det    = a[0] * b[1] - b[0] * a[1];
 		const float u      = (dx * b[1] - b[0] * dy) / det;
@@ -119,10 +117,10 @@ std::optional<Color> ExpectedPixel(const Color &clear, std::span<const RasterSpl
 		{
 			continue;
 		}
-		const float alpha = splat.color[3] * std::exp(-4.0f * distSq);
+		const float alpha = color[3] * std::exp(-4.0f * distSq);
 		for (int channel = 0; channel < 3; ++channel)
 		{
-			result[channel] = splat.color[channel] * alpha + result[channel] * (1.0f - alpha);
+			result[channel] = color[channel] * alpha + result[channel] * (1.0f - alpha);
 		}
 		// Alpha blends with both factors One, and the target clamps the sum.
 		result[3] = std::min(alpha + result[3], 1.0f);
@@ -260,5 +258,18 @@ ROJO_TEST(SplatRasterDrawsTheRecordedInstanceCount)
 	std::optional<Image> firstTwo = Render(clear, splats, indices, 2);
 	ROJO_ASSERT(firstTwo.has_value());
 	ROJO_ASSERT(Matches(*firstTwo, clear, std::array{splats[2], splats[0]}));
+	return true;
+}
+
+// A translucent splat shrinks its proxy quad tightly via the opacity-adaptive radius while matching
+// the exact Gaussian falloff everywhere inside its visible footprint.
+ROJO_TEST(SplatRasterDrawsTranslucentSplatWithTightQuad)
+{
+	const Color          clear{0.1f, 0.2f, 0.3f, 0.5f};
+	const std::array     splats{MakeSplat({0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.45f}, {1.0f, 0.8f, 0.2f, 0.04f})};
+	const std::array     indices{0u};
+	std::optional<Image> image = Render(clear, splats, indices, 1);
+	ROJO_ASSERT(image.has_value());
+	ROJO_ASSERT(Matches(*image, clear, splats));
 	return true;
 }

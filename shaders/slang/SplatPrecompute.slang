@@ -117,6 +117,14 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
 {
     result = {};
 
+    // Check raw opacity before loading positions, covariances or SH coefficients
+    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
+    float2 ba = unpackHalf2x16ToFloat(colorPacked.y);
+    if (!(ba.y >= root.alphaCullThreshold))
+    {
+        return false;
+    }
+
     float3 localCenter = rojoRHI::load<float4>(root.positions, splatIndex).xyz;
     uint meshColumn = rojoRHI::load<uint>(root.meshIndices, splatIndex) * 4;
     float4x4 modelMat = matrixFromColumns(
@@ -129,26 +137,30 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
     float4x4 view = matrixFromColumns(root.view0, root.view1, root.view2, root.view3);
     float4 viewPos4 = mul(view, float4(center, 1.0));
     float3 viewPos = viewPos4.xyz;
-
-    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
-    float4 baseColor = float4(halfLo(colorPacked.x), halfHi(colorPacked.x), halfLo(colorPacked.y), halfHi(colorPacked.y));
-
-    // Alpha and depth culling
-    if (!(baseColor.a >= root.alphaCullThreshold && viewPos.z <= -0.1))
+    if (!(viewPos.z <= -0.1))
     {
         return false;
     }
 
-    // Covariance in world space
+    // Conservative frustum cull using the capped maximum radius before touching 3D covariance or SH
+    float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
+    float4 centerClip = mul(projection, viewPos4);
+    if (isCulledByFrustum(root, centerClip, root.maxSplatRadius, root.maxSplatRadius))
+    {
+        return false;
+    }
+
+    // Covariance in world space and 2D projection
     float3x3 cov3D = getCovariance3D(root, splatIndex);
     float3x3 modelRS = float3x3(modelMat[0].xyz, modelMat[1].xyz, modelMat[2].xyz);
     cov3D = mul(mul(modelRS, cov3D), transpose(modelRS));
 
-    float3 viewDir = normalize(root.cameraPos.xyz - center);
-    float4 color = float4(computeSH<shDegree>(root, splatIndex, viewDir, baseColor.rgb), baseColor.a);
-
     Covariance2D projected = projectCovariance3D(root, view, cov3D, viewPos);
-    color.a *= projected.alphaScale;
+    float effectiveAlpha = ba.y * projected.alphaScale;
+    if (!(effectiveAlpha >= root.alphaCullThreshold))
+    {
+        return false;
+    }
 
     float2 axis1, axis2;
     float radius1, radius2;
@@ -157,22 +169,29 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
-    float4 centerClip = mul(projection, viewPos4);
-    if (isCulledByFrustum(root, centerClip, radius1, radius2))
+    // Tight frustum cull with the opacity-adaptive radius (0.5/255 cutoff) before loading SH coefficients
+    float tOver8 = min(1.0, 0.17328679514 * log2(max(effectiveAlpha * 510.0, 1.0)));
+    float shrink = sqrt(tOver8);
+    if (isCulledByFrustum(root, centerClip, radius1 * shrink, radius2 * shrink))
     {
         return false;
     }
 
-    // NDC basis vectors
+    // Evaluate SH only for splats that survive every culling test
+    float2 rg = unpackHalf2x16ToFloat(colorPacked.x);
+    float3 viewDir = normalize(root.cameraPos.xyz - center);
+    float3 rgb = computeSH<shDegree>(root, splatIndex, viewDir, float3(rg, ba.x));
+
+    // NDC basis vectors at canonical sqrt(8)*sigma; the vertex shader applies the opacity-adaptive shrink
     float2 basis1 = radius1 * axis1;
     float2 basis2 = radius2 * axis2;
     float2x2 rotMat = float2x2(root.screenRotation.xy, root.screenRotation.zw);
+    float2 ndcBasis1 = mul(rotMat, basis1) * root.basisViewport * 2.0 * root.inverseFocalAdj;
+    float2 ndcBasis2 = mul(rotMat, basis2) * root.basisViewport * 2.0 * root.inverseFocalAdj;
 
     result.splat.centerClip = centerClip;
-    result.splat.ndcBasis1 = mul(rotMat, basis1) * root.basisViewport * 2.0 * root.inverseFocalAdj;
-    result.splat.ndcBasis2 = mul(rotMat, basis2) * root.basisViewport * 2.0 * root.inverseFocalAdj;
-    result.splat.color = color;
+    result.splat.ndcBasis12 = uint2(packHalf2x16(ndcBasis1), packHalf2x16(ndcBasis2));
+    result.splat.colorRGBA = uint2(packHalf2x16(rgb.rg), packHalf2x16(float2(rgb.b, effectiveAlpha)));
     result.depth = -viewPos.z;
     return true;
 }

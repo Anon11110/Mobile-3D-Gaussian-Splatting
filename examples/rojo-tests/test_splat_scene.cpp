@@ -634,10 +634,12 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 		const double angle  = 0.5 * std::atan2(2.0 * covXY, varX - varY);
 		// The first axis is the longer one and the second is a quarter turn from it
 		const std::array<double, 4> basis{major * std::cos(angle), major * std::sin(angle), -minor * std::sin(angle), minor * std::cos(angle)};
-		const std::array            actualBasis{record.ndcBasis1[0], record.ndcBasis1[1], record.ndcBasis2[0], record.ndcBasis2[1]};
+		const auto                  basis1 = record.UnpackBasis1();
+		const auto                  basis2 = record.UnpackBasis2();
+		const std::array            actualBasis{basis1[0], basis1[1], basis2[0], basis2[1]};
 		for (int axis = 0; axis < 4; ++axis)
 		{
-			ROJO_ASSERT(Near(actualBasis[axis], basis[axis], 1e-4, std::format("{} basis {}", name, axis)));
+			ROJO_ASSERT(Near(actualBasis[axis], basis[axis], 5e-4, std::format("{} basis {}", name, axis)));
 		}
 
 		// Unit direction from the splat to the camera, which is `depth` away along z
@@ -663,11 +665,12 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 		}
 		const double alpha = splat.opacity * std::sqrt((varX * varY - covXY * covXY) / ((varX + 0.3) * (varY + 0.3) - covXY * covXY));
 		// The colour is stored in half floats, good to about 1e-3
+		const auto actualColor = record.UnpackColor();
 		for (int channel = 0; channel < 3; ++channel)
 		{
-			ROJO_ASSERT(Near(record.color[channel], color[channel], 1e-3, std::format("{} colour {}", name, channel)));
+			ROJO_ASSERT(Near(actualColor[channel], color[channel], 1e-3, std::format("{} colour {}", name, channel)));
 		}
-		ROJO_ASSERT(Near(record.color[3], alpha, 1e-3, name + " alpha"));
+		ROJO_ASSERT(Near(actualColor[3], alpha, 1e-3, name + " alpha"));
 	}
 #endif
 	return true;

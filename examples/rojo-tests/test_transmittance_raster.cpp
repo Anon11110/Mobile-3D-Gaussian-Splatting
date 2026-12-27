@@ -44,10 +44,37 @@ using Image = std::vector<uint8_t>;        // Four channels, row 0 at the top
 // A circular splat placed in NDC.
 RasterSplat Disc(float x, float y, float radius, const Color &color)
 {
-	return {.centerClip = {x, y, 0.5f, 1.0f},
-	        .ndcBasis1  = {radius, 0.0f},
-	        .ndcBasis2  = {0.0f, radius},
-	        .color      = {color[0], color[1], color[2], color[3]}};
+	return RasterSplat::Make({x, y, 0.5f, 1.0f}, {radius, 0.0f}, {0.0f, radius}, color);
+}
+
+// Geometric front-loaded chunk ranges matching writeChunkArgs in shaders/slang/TransmittanceRaster.slang.
+std::vector<std::pair<uint32_t, uint32_t>> GeometricChunkRanges(uint32_t total, uint32_t chunks)
+{
+	std::vector<std::pair<uint32_t, uint32_t>> ranges;
+	const uint32_t                             den   = (1u << chunks) - 1u;
+	const uint32_t                             q     = total / den;
+	const uint32_t                             r     = total % den;
+	uint32_t                                   first = 0;
+	for (uint32_t chunk = 0; chunk < chunks; ++chunk)
+	{
+		uint32_t end = 0;
+		if (total <= chunks)
+		{
+			end = std::min(chunk + 1u, total);
+		}
+		else if (chunk + 1u == chunks)
+		{
+			end = total;
+		}
+		else
+		{
+			const uint32_t cum = (1u << (chunk + 1u)) - 1u;
+			end                = std::max(q * cum + (r * cum) / den, std::min(first + 1u, total));
+		}
+		ranges.emplace_back(first, end);
+		first = end;
+	}
+	return ranges;
 }
 
 // ---- Drawing hand-made records ----
@@ -170,17 +197,21 @@ std::optional<Color> ExpectedPixel(const Color &clear, const Scene &scene, uint3
 	const float x = (static_cast<float>(column) + 0.5f) / kSize * 2.0f - 1.0f;
 	const float y = 1.0f - (static_cast<float>(row) + 0.5f) / kSize * 2.0f;
 
-	const uint32_t perChunk      = (scene.count + chunks - 1) / chunks;
-	float          transmittance = 1.0f;
-	Color          result{0.0f, 0.0f, 0.0f, clear[3]};
-	bool           saturated = false;
+	const auto chunkRanges   = GeometricChunkRanges(scene.count, chunks);
+	float      transmittance = 1.0f;
+	Color      result{0.0f, 0.0f, 0.0f, clear[3]};
+	bool       saturated = false;
 	for (uint32_t chunk = 0; chunk < chunks && !saturated; ++chunk)
 	{
-		for (uint32_t near = chunk * perChunk; near < std::min(scene.count, (chunk + 1) * perChunk); ++near)
+		const auto [chunkFirst, chunkEnd] = chunkRanges[chunk];
+		for (uint32_t near = chunkFirst; near < chunkEnd; ++near)
 		{
 			const RasterSplat &splat  = scene.splats[scene.farthestFirst[scene.count - 1 - near]];
-			const float        u      = (x - splat.centerClip[0]) / splat.ndcBasis1[0];
-			const float        v      = (y - splat.centerClip[1]) / splat.ndcBasis2[1];
+			const auto         basis1 = splat.UnpackBasis1();
+			const auto         basis2 = splat.UnpackBasis2();
+			const auto         color  = splat.UnpackColor();
+			const float        u      = (x - splat.centerClip[0]) / basis1[0];
+			const float        v      = (y - splat.centerClip[1]) / basis2[1];
 			const float        distSq = u * u + v * v;
 			if (std::abs(distSq - 1.0f) < kRimBand)
 			{
@@ -190,10 +221,10 @@ std::optional<Color> ExpectedPixel(const Color &clear, const Scene &scene, uint3
 			{
 				continue;
 			}
-			const float alpha = splat.color[3] * std::exp(-4.0f * distSq);
+			const float alpha = color[3] * std::exp(-4.0f * distSq);
 			for (int channel = 0; channel < 3; ++channel)
 			{
-				result[channel] += transmittance * alpha * splat.color[channel];
+				result[channel] += transmittance * alpha * color[channel];
 			}
 			transmittance *= 1.0f - alpha;
 		}
@@ -436,12 +467,12 @@ ROJO_TEST(TransmittanceChunksCoverEverySplatOnce)
 				Submit(device, list, fence, ++frame);
 				device.wait({fence, frame}, UINT64_MAX);
 #ifndef MSPLAT_ROJO_NULL
-				const auto     args     = transfer.Read<DrawIndexedIndirectArgs>(back, chunks);
-				const uint64_t perChunk = (uint64_t(splats) + chunks - 1) / chunks;
-				uint64_t       covered  = 0;
+				const auto args        = transfer.Read<DrawIndexedIndirectArgs>(back, chunks);
+				const auto chunkRanges = GeometricChunkRanges(splats, chunks);
+				uint64_t   covered     = 0;
 				for (uint32_t i = 0; i < chunks && passed; ++i)
 				{
-					const uint64_t expected = std::min<uint64_t>(perChunk, splats - covered);
+					const uint64_t expected = chunkRanges[i].second - chunkRanges[i].first;
 					passed                  = args[i].drawId == 0 && args[i].indexCount == 4 && args[i].firstIndex == 0 && args[i].baseVertex == 0 &&
 					                          args[i].instanceCount == expected && (expected == 0 || args[i].firstInstance == covered);
 					if (!passed)
@@ -551,10 +582,9 @@ ROJO_TEST(TransmittanceMarksThePixelsThatSaturated)
 // the stencil keeps it off saturated pixels like any other.
 ROJO_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
 {
-	const Color clear{0.0f, 0.0f, 0.0f, 1.0f};
-	RasterSplat red   = Disc(0.0f, 0.0f, 0.7f, {1.0f, 0.0f, 0.0f, 0.9f});
-	red.ndcBasis2[1]  = -red.ndcBasis2[1];
-	const Scene scene = Ordered({red, Disc(0.0f, 0.0f, 0.7f, {0.0f, 1.0f, 0.0f, 0.75f})});
+	const Color       clear{0.0f, 0.0f, 0.0f, 1.0f};
+	const RasterSplat red   = RasterSplat::Make({0.0f, 0.0f, 0.5f, 1.0f}, {0.7f, 0.0f}, {0.0f, -0.7f}, {1.0f, 0.0f, 0.0f, 0.9f});
+	const Scene       scene = Ordered({red, Disc(0.0f, 0.0f, 0.7f, {0.0f, 1.0f, 0.0f, 0.75f})});
 
 	const std::optional<Image> one = Render(clear, scene, {{.chunkCount = 1, .saturationThreshold = 0.5f}});
 	const std::optional<Image> two = Render(clear, scene, {{.chunkCount = 2, .saturationThreshold = 0.5f}});
@@ -664,11 +694,11 @@ ROJO_TEST(TransmittanceClampsTheChunkCount)
 			}
 			else
 			{
-				// Three splats a chunk until none is left
-				const std::array<uint32_t, TransmittanceRaster::kMaxChunks> expected{3, 3, 3, 3, 3, 2, 0, 0};
-				for (uint32_t i = 0; i < expected.size(); ++i)
+				// Geometric front-loaded partition of 17 splats across 8 chunks
+				const auto chunkRanges = GeometricChunkRanges(kSplats, TransmittanceRaster::kMaxChunks);
+				for (uint32_t i = 0; i < TransmittanceRaster::kMaxChunks; ++i)
 				{
-					ROJO_ASSERT_EQ(expected[i], args[i].instanceCount);
+					ROJO_ASSERT_EQ(chunkRanges[i].second - chunkRanges[i].first, args[i].instanceCount);
 				}
 			}
 #endif

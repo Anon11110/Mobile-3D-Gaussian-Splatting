@@ -245,7 +245,8 @@ std::vector<uint32_t> Tags(const std::vector<RasterSplat> &drawn)
 	std::vector<uint32_t> tags;
 	for (const RasterSplat &record : drawn)
 	{
-		tags.push_back(static_cast<uint32_t>(record.color[0] * 1024.0f) + 1024 * static_cast<uint32_t>(record.color[1] * 1024.0f));
+		const auto color = record.UnpackColor();
+		tags.push_back(static_cast<uint32_t>(color[0] * 1024.0f) + 1024 * static_cast<uint32_t>(color[1] * 1024.0f));
 	}
 	return tags;
 }

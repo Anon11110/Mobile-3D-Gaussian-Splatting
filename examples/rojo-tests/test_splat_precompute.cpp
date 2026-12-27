@@ -275,6 +275,12 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		alphaScale = std::clamp(std::sqrt(before / std::max(a * c - b * b, 1e-20)), 0.0, 1.0);
 	}
 
+	const double effectiveAlpha = ba.y * alphaScale;
+	if (effectiveAlpha < frame.alphaCullThreshold)
+	{
+		return std::nullopt;
+	}
+
 	if (a * c - b * b <= 1e-6)
 	{
 		a += 1e-6;
@@ -293,8 +299,10 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const double radius1 = radius(mid + spread);
 	const double radius2 = radius(mid - spread);
 
+	const double     tOver8    = std::min(1.0, 2.0 * std::log(std::max(effectiveAlpha * 510.0, 1.0)) / 8.0);
+	const double     shrink    = std::sqrt(tOver8);
 	const glm::dvec4 clip      = projection * viewPosition;
-	const double     largest   = std::max(radius1, radius2);
+	const double     largest   = std::max(radius1, radius2) * shrink;
 	const double     boundaryX = 1.3 + 2.0 * largest / frame.viewport[0];
 	const double     boundaryY = 1.3 + 2.0 * largest / frame.viewport[1];
 	if (std::abs(clip.x / clip.w) > boundaryX || std::abs(clip.y / clip.w) > boundaryY)
@@ -482,15 +490,18 @@ bool Near(const char *what, size_t splat, double expected, double actual, double
 // Whether record `s` draws `e`. `place` is for the message.
 bool RecordMatches(size_t place, const Expected &e, const RasterSplat &s)
 {
+	const auto basis1 = s.UnpackBasis1();
+	const auto basis2 = s.UnpackBasis2();
+	const auto color  = s.UnpackColor();
 	for (int k = 0; k < 4; ++k)
 	{
 		ROJO_ASSERT(Near("centre", place, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
-		ROJO_ASSERT(Near("color", place, e.color[k], s.color[k], kTolerance));
+		ROJO_ASSERT(Near("color", place, e.color[k], color[k], kTolerance * std::max(1.0, std::abs(e.color[k]))));
 	}
 	for (int k = 0; k < 2; ++k)
 	{
-		ROJO_ASSERT(Near("basis 1", place, e.basis1[k], s.ndcBasis1[k], kTolerance * glm::length(e.basis1)));
-		ROJO_ASSERT(Near("basis 2", place, e.basis2[k], s.ndcBasis2[k], kTolerance * glm::length(e.basis2)));
+		ROJO_ASSERT(Near("basis 1", place, e.basis1[k], basis1[k], kTolerance * std::max(1e-3, glm::length(e.basis1))));
+		ROJO_ASSERT(Near("basis 2", place, e.basis2[k], basis2[k], kTolerance * std::max(1e-3, glm::length(e.basis2))));
 	}
 	return true;
 }
@@ -520,7 +531,7 @@ bool Matches(const Output &output, std::vector<Expected> expected, uint32_t sort
 	for (size_t i = output.count; i < output.pairs.size(); ++i)
 	{
 		ROJO_ASSERT_EQ(kUntouched, output.pairs[i].x);
-		ROJO_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
+		ROJO_ASSERT_EQ(kUntouched, output.splats[i].colorRGBA[1]);
 	}
 	return true;
 }
@@ -664,6 +675,44 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 	return true;
 }
 
+// A sub-pixel splat whose raw opacity passes the threshold is still culled once the EWA filter's
+// alpha compensation drops its effective opacity below the threshold.
+ROJO_TEST(SplatPrecomputeCullsSplatsDimmedByFilter)
+{
+	SplatFrame frame         = MakeFrame();
+	frame.enableSplatFilter  = 1;
+	frame.alphaCullThreshold = 0.05f;
+
+	Scene       scene;
+	SplatSource source(17);
+
+	// Tiny sigma -> detOrig << detBlur -> alphaScale << 1 -> effectiveAlpha < 0.05 (culled)
+	Splat tiny        = source.Visible(5.0f);
+	tiny.viewPosition = {0.0f, 0.0f, -5.0f};
+	tiny.covariance   = glm::mat3(1e-8f);
+	tiny.color.a      = 0.1f;
+	tiny.mesh         = 0;
+	scene.Add(tiny);
+
+	// Large sigma -> alphaScale ~= 1 -> effectiveAlpha ~= 0.1 >= 0.05 (kept)
+	Splat large        = source.Visible(4.0f);
+	large.viewPosition = {0.0f, 0.0f, -4.0f};
+	large.covariance   = glm::mat3(0.04f);
+	large.color.a      = 0.1f;
+	large.mesh         = 0;
+	scene.Add(large);
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	const std::vector<Expected> expected = Reference(scene, frame, 0);
+	ROJO_ASSERT_EQ(size_t(1), expected.size());
+	const Output output = RunOnGpu(test.device, scene, frame, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(Matches(output, expected, frame.sortAscending));
+#endif
+	return true;
+}
+
 // Rotated, elongated splats towards the corners of the view, and large ones centred outside it, past the
 // limit on each side, that still reach into it.
 ROJO_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
@@ -785,8 +834,10 @@ ROJO_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 			ROJO_ASSERT(sphere < tangents.size());
 
 			// The quad's half axes and the splat's offset from the image centre, in pixels
-			const glm::dvec2 major   = glm::dvec2(record.ndcBasis1[0], record.ndcBasis1[1]) * halfViewport;
-			const glm::dvec2 minor   = glm::dvec2(record.ndcBasis2[0], record.ndcBasis2[1]) * halfViewport;
+			const auto       basis1  = record.UnpackBasis1();
+			const auto       basis2  = record.UnpackBasis2();
+			const glm::dvec2 major   = glm::dvec2(basis1[0], basis1[1]) * halfViewport;
+			const glm::dvec2 minor   = glm::dvec2(basis2[0], basis2[1]) * halfViewport;
 			const glm::dvec2 outward = glm::normalize(glm::dvec2(record.centerClip[0], record.centerClip[1]) / depth * halfViewport);
 
 			const double flat    = std::sqrt(8.0) * kSigma * focal / depth;
@@ -962,7 +1013,7 @@ ROJO_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 				ROJO_ASSERT_EQ(compacted.count, visible);
 				for (size_t i = drawn; i < output.splats.size(); ++i)
 				{
-					ROJO_ASSERT_EQ(kUntouched, std::bit_cast<uint32_t>(output.splats[i].color[3]));
+					ROJO_ASSERT_EQ(kUntouched, output.splats[i].colorRGBA[1]);
 				}
 				for (const glm::uvec2 &pair : output.pairs)
 				{
@@ -976,7 +1027,7 @@ ROJO_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 }
 
 // A buffer holds at most maxBufferSize bytes, and an address reaches less than maxAddrOffset bytes past its
-// start. A RasterSplat takes 48 bytes, and the SH data of a splat 96.
+// start. A RasterSplat takes 32 bytes, and the SH data of a splat 96.
 ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 {
 	TestDevice test;
@@ -986,11 +1037,11 @@ ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 
 #ifdef MSPLAT_ROJO_NULL
 	// The null backend reports the reach of D3D12, 2^29 - 1
-	const uint64_t plain  = 11'184'810;
+	const uint64_t plain  = 16'777'215;
 	const uint64_t withSh = 5'592'405;
 #else
 	const uint64_t bytes  = std::min(limits.maxAddrOffset, limits.maxBufferSize);
-	const uint64_t plain  = std::min(dispatched, bytes / 48);
+	const uint64_t plain  = std::min(dispatched, bytes / sizeof(RasterSplat));
 	const uint64_t withSh = std::min(dispatched, bytes / 96);
 #endif
 	ROJO_ASSERT(plain <= dispatched);
@@ -1013,14 +1064,14 @@ ROJO_TEST(SplatPrecomputeSplatCountFitsOneBufferAndOneAddr)
 	smallBuffers.maxDispatchGroups = UINT32_MAX;
 	smallBuffers.maxBufferSize     = 536'870'912;        // 512 MiB
 	smallBuffers.maxAddrOffset     = uint64_t(1) << 40;
-	ROJO_ASSERT_EQ(uint32_t(11'184'810), SplatPrecompute::MaxSplats(smallBuffers, 0));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(smallBuffers, 0));
 	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(smallBuffers, 3));
 
 	Limits shortReach{};
 	shortReach.maxDispatchGroups = UINT32_MAX;
 	shortReach.maxBufferSize     = uint64_t(1) << 40;
 	shortReach.maxAddrOffset     = 536'870'912;
-	ROJO_ASSERT_EQ(uint32_t(11'184'810), SplatPrecompute::MaxSplats(shortReach, 0));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(shortReach, 0));
 	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(shortReach, 3));
 	return true;
 }
