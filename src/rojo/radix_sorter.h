@@ -9,9 +9,9 @@ namespace msplat::rojo
 
 // GPU radix sort of (key, value) pairs: ascending by key and stable, 8 bits per pass.
 // The element count is read from a GPU buffer, so an earlier pass can produce it.
-// All methods and variants give the same result. All but the portable prescan use wave operations:
-// RojoRHI promises nothing about them and cannot tell whether a device has them, so Create does not check.
-// The desktop GPUs that meet its floor have the ones used here; an Android device may lack them.
+// All methods and variants give the same result. All but the portable prescan use wave operations, which
+// Capabilities::waveOps reports; Create fails with ErrorCategory::Unsupported, before it creates anything,
+// on a device without them.
 class RadixSorter
 {
   public:
@@ -23,14 +23,19 @@ class RadixSorter
 
 	enum class ShaderVariant
 	{
-		Portable,                // Histogram and prefix scan without wave operations
+		Portable,                // Histogram and prefix scan without wave operations; IntegratedScan scatter still uses them
 		SubgroupOptimized        // Histogram and prefix scan with wave operations
 	};
 
+	// Fails with ErrorCategory::Unsupported, before it creates anything, on a device without the wave operations
+	// that CheckWaveOps asks for, or with more elements than MaxElements allows.
 	static rojoRHI::Result<RadixSorter> Create(rojoRHI::Device &device, uint32_t maxElements,
 	                                           SortMethod    method  = SortMethod::Prescan,
 	                                           ShaderVariant variant = ShaderVariant::Portable);
-	void                                Destroy(rojoRHI::Device &device);
+	// Only the portable prescan runs without wave operations.
+	static rojoRHI::Result<void> CheckWaveOps(const rojoRHI::Capabilities &capabilities, SortMethod method,
+	                                          ShaderVariant variant);
+	void                         Destroy(rojoRHI::Device &device);
 
 	// The most elements a sorter can have on a device with these limits: what one buffer holds and one address
 	// reaches of the pairs, and what the shaders can count.

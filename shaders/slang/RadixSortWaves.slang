@@ -5,9 +5,6 @@ import RojoRHI;
 // The radix sort entries that use wave operations. histogramWaves, scanBlocksWaves and scanBlockSumsWaves
 // replace histogram, scanBlocks and scanBlockSums of RadixSort.slang. The ...Integrated scatters take raw
 // histograms, so a pass is one histogram and one of them.
-//
-// Keep WaveGetLaneCount and WaveGetLaneIndex out of functions that several entries call: in Metal source from
-// Slang 2026.14, only one of those entries fills them in.
 
 // ---- Sums with wave operations ----
 //

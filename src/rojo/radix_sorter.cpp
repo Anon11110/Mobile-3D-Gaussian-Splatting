@@ -73,8 +73,24 @@ ResourceAccess Declared(Buffer buffer, Access access)
 
 }        // namespace
 
+Result<void> RadixSorter::CheckWaveOps(const Capabilities &capabilities, SortMethod method, ShaderVariant variant)
+{
+	if ((method != SortMethod::Prescan || variant != ShaderVariant::Portable) && !capabilities.waveOps)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported,
+		                             std::format("radix sort: {} with {} shaders needs wave operations, which the device does not have",
+		                                         method == SortMethod::Prescan ? "prescan" : "integrated scan",
+		                                         variant == ShaderVariant::Portable ? "portable" : "subgroup-optimized")});
+	}
+	return {};
+}
+
 Result<RadixSorter> RadixSorter::Create(Device &device, uint32_t maxElements, SortMethod method, ShaderVariant variant)
 {
+	if (const Result<void> supported = CheckWaveOps(device.capabilities(), method, variant); !supported)
+	{
+		return std::unexpected(supported.error());
+	}
 	RadixSorter sorter;
 	sorter.m_maxElements = maxElements;
 	sorter.m_method      = method;

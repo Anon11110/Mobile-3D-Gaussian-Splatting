@@ -67,7 +67,7 @@ void Run(const Options &options, std::vector<Model> loaded)
 	}
 	SceneModels models = Check(std::move(created), "Loading the scene");
 
-	const UiInfo info{.backend = std::string(backend), .adapter = std::string(adapter)};
+	const UiInfo info{.backend = std::string(backend), .adapter = std::string(adapter), .waveOps = device.capabilities().waveOps};
 
 	Result<void> drawn;
 	if (window)

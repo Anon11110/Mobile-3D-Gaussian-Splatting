@@ -57,7 +57,7 @@ void NewInputFrame()
 }
 #endif
 
-void BuildSortChoice(SplatSettings &settings)
+void BuildSortChoice(SplatSettings &settings, bool waveOps)
 {
 	ImGui::TextUnformatted("Sort backend:");
 	ImGui::SameLine();
@@ -70,16 +70,25 @@ void BuildSortChoice(SplatSettings &settings)
 	{
 		return;
 	}
+	if (!waveOps)
+	{
+		settings.sortMethod  = RadixSorter::SortMethod::Prescan;
+		settings.sortVariant = RadixSorter::ShaderVariant::Portable;
+	}
 
 	int method = static_cast<int>(settings.sortMethod);
 	ImGui::RadioButton("Prescan Radix Sort", &method, static_cast<int>(RadixSorter::SortMethod::Prescan));
+	ImGui::BeginDisabled(!waveOps);
 	ImGui::RadioButton("Integrated Scan Radix Sort", &method, static_cast<int>(RadixSorter::SortMethod::IntegratedScan));
+	ImGui::EndDisabled();
 	settings.sortMethod = static_cast<RadixSorter::SortMethod>(method);
 
 	int variant = static_cast<int>(settings.sortVariant);
 	ImGui::RadioButton("Portable", &variant, static_cast<int>(RadixSorter::ShaderVariant::Portable));
 	ImGui::SameLine();
+	ImGui::BeginDisabled(!waveOps);
 	ImGui::RadioButton("SubgroupOptimized", &variant, static_cast<int>(RadixSorter::ShaderVariant::SubgroupOptimized));
+	ImGui::EndDisabled();
 	settings.sortVariant = static_cast<RadixSorter::ShaderVariant>(variant);
 
 	ImGui::Checkbox("Async Compute", &settings.asyncCompute);
@@ -169,7 +178,7 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		// The compute rasterizer sorts by itself
 		if (settings.technique != SplatTechnique::ComputeRaster)
 		{
-			BuildSortChoice(settings);
+			BuildSortChoice(settings, info.waveOps);
 		}
 		if (models)
 		{

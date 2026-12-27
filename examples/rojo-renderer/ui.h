@@ -21,6 +21,7 @@ struct UiInfo
 	std::string adapter;
 	uint32_t    splatCount = 0;
 	uint32_t    shDegree   = 0;
+	bool        waveOps    = true;        // Whether the device has the wave operations the GPU sorts may use
 };
 
 // The factor that sizes and fonts grow by on a touch screen of `density` dpi, as AConfiguration_getDensity gives

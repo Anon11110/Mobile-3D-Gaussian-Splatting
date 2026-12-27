@@ -517,6 +517,37 @@ ROJO_TEST(RadixSortRunsOnTheComputeQueue)
 	return matches;
 }
 
+// Only the portable prescan runs without wave operations.
+ROJO_TEST(RadixSortChecksWaveOps)
+{
+	Capabilities capabilities{};
+	capabilities.waveOps = true;
+	for (const Combination &combination : kCombinations)
+	{
+		ROJO_ASSERT(RadixSorter::CheckWaveOps(capabilities, combination.method, combination.variant).has_value());
+	}
+
+	capabilities.waveOps = false;
+	for (const Combination &combination : kCombinations)
+	{
+		const Result<void> supported = RadixSorter::CheckWaveOps(capabilities, combination.method, combination.variant);
+		if (combination.method == SortMethod::Prescan && combination.variant == ShaderVariant::Portable)
+		{
+			ROJO_ASSERT(supported.has_value());
+		}
+		else
+		{
+			ROJO_ASSERT(!supported.has_value());
+			ROJO_ASSERT(supported.error().category == ErrorCategory::Unsupported);
+			const std::string &message = supported.error().message;
+			ROJO_ASSERT(message.find("wave") != std::string::npos);
+			ROJO_ASSERT(message.find(combination.method == SortMethod::Prescan ? "prescan" : "integrated scan") != std::string::npos);
+			ROJO_ASSERT(message.find(combination.variant == ShaderVariant::Portable ? "portable" : "subgroup-optimized") != std::string::npos);
+		}
+	}
+	return true;
+}
+
 // A device may have a largest buffer below the reach of an address, or above it.
 ROJO_TEST(RadixSortElementCountFitsOneBufferAndOneAddr)
 {

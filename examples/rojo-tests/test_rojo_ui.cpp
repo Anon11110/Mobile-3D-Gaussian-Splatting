@@ -332,6 +332,64 @@ ROJO_TEST(RojoRendererUiChoosesTheSort)
 	return true;
 }
 
+// Without wave operations, the two GPU sort choices that need them are disabled and reset to portable prescan.
+ROJO_TEST(RojoRendererUiDisablesWaveSortsWithoutWaveOps)
+{
+	using Method  = RadixSorter::SortMethod;
+	using Variant = RadixSorter::ShaderVariant;
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	PanelTarget panel(test.device);
+	ROJO_ASSERT(panel.valid);
+
+	{
+		Ui ui(test.device, nullptr, {.waveOps = false}, true);
+		Click(panel, ui, kPrescanX, kIntegratedY);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::Prescan);
+		Click(panel, ui, kSubgroupX, kVariantY);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
+
+		panel.settings.sortMethod  = Method::IntegratedScan;
+		panel.settings.sortVariant = Variant::SubgroupOptimized;
+		Click(panel, ui, kPrescanX, kPrescanY);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::Prescan);
+		Click(panel, ui, kPortableX, kVariantY);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
+
+		panel.settings.sort        = SortDevice::Cpu;
+		panel.settings.sortMethod  = Method::IntegratedScan;
+		panel.settings.sortVariant = Variant::SubgroupOptimized;
+		panel.Draw(ui);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
+		Click(panel, ui, kGpuX, kBackendY);
+		ROJO_ASSERT(panel.settings.sort == SortDevice::Gpu);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::Prescan);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
+
+		panel.settings.technique   = SplatTechnique::ComputeRaster;
+		panel.settings.sortMethod  = Method::IntegratedScan;
+		panel.settings.sortVariant = Variant::SubgroupOptimized;
+		panel.Draw(ui);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
+		Click(panel, ui, 27.0f, 314.0f);        // "Hardware"
+		ROJO_ASSERT(panel.settings.technique == SplatTechnique::Hardware);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::Prescan);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::Portable);
+	}
+
+	{
+		Ui ui(test.device, nullptr, {.waveOps = true}, true);
+		Click(panel, ui, kPrescanX, kIntegratedY);
+		ROJO_ASSERT(panel.settings.sortMethod == Method::IntegratedScan);
+		Click(panel, ui, kSubgroupX, kVariantY);
+		ROJO_ASSERT(panel.settings.sortVariant == Variant::SubgroupOptimized);
+	}
+	return true;
+}
+
 namespace
 {
 
