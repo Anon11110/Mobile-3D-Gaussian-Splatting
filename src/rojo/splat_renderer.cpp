@@ -370,4 +370,15 @@ void SplatRenderer::Draw(Device &device, CommandList &list)
 	m_raster.Draw(device, list, SortedValues(), m_precompute.RasterSplats(), m_precompute.DrawArgs());
 }
 
+GpuMemoryStats SplatRenderer::GpuMemoryUsage() const
+{
+	return {
+	    .precomputeBytes    = m_precompute.GpuMemoryBytes(),
+	    .sortBytes          = m_sorter.GpuMemoryBytes(),
+	    .rasterBytes        = m_raster.GpuMemoryBytes() + m_transmittance.GpuMemoryBytes(),
+	    .computeRasterBytes = m_compute.GpuMemoryBytes(),
+	    .cpuSortBytes       = m_cpu.GpuMemoryBytes(),
+	};
+}
+
 }        // namespace msplat::rojo

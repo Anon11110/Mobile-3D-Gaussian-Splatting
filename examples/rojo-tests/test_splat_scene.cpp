@@ -1015,3 +1015,64 @@ ROJO_TEST(SplatRendererMirrorsWithTheProjectionsSign)
 #endif
 	return true;
 }
+
+// SplatScene and every pass inside SplatRenderer report exact allocated GPU bytes before and after Resize/Destroy.
+ROJO_TEST(SplatSceneAndRendererReportExactGpuMemoryBytes)
+{
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	Device &device = test.device;
+
+	// SH0: 16B positions + 16B quatScale + 8B colors = 40 B/splat
+	constexpr uint32_t kCount = 100;
+	SplatSoA           sh0    = MakeSplats(kCount, 0);
+	SplatScene         scene0 = SplatScene::Create(device, sh0).value();
+	ROJO_ASSERT_EQ(uint64_t(kCount) * 40u, scene0.GpuMemoryBytes());
+	scene0.Destroy(device);
+	ROJO_ASSERT_EQ(uint64_t(0), scene0.GpuMemoryBytes());
+
+	// SH3: 40 B/splat + ceil(100/32) * 1,504 B = 4,000 + 4 * 1,504 = 10,016 B
+	SplatSoA       sh3    = MakeSplats(kCount, 45);
+	SplatScene     scene3 = SplatScene::Create(device, sh3).value();
+	const uint64_t blocks = (kCount + msplat::rojo::kShBlockSplats - 1u) / msplat::rojo::kShBlockSplats;
+	const uint64_t want3  = uint64_t(kCount) * 40u + blocks * uint64_t(msplat::rojo::ShRestBlockWords(3)) * sizeof(uint32_t);
+	ROJO_ASSERT_EQ(want3, scene3.GpuMemoryBytes());
+
+	SplatRenderer                      renderer = SplatRenderer::Create(device, kCount, Format::BGRA8Unorm).value();
+	const msplat::rojo::GpuMemoryStats initial  = renderer.GpuMemoryUsage();
+	ROJO_ASSERT_EQ(uint64_t(kCount) * sizeof(RasterSplat) + sizeof(DrawIndexedIndirectArgs), initial.precomputeBytes);
+	ROJO_ASSERT(initial.sortBytes > uint64_t(kCount) * 20u);
+	ROJO_ASSERT_EQ(uint64_t(16u + 16u + msplat::rojo::TransmittanceRaster::kMaxChunks * sizeof(DrawIndexedIndirectArgs)), initial.rasterBytes);
+	ROJO_ASSERT_EQ(uint64_t(0), initial.computeRasterBytes);
+	ROJO_ASSERT_EQ(uint64_t(0), initial.cpuSortBytes);
+	ROJO_ASSERT_EQ(initial.precomputeBytes + initial.sortBytes + initial.rasterBytes, initial.Total());
+
+	// TransmittanceCulling Resize allocates BGRA8Unorm (4 B/px) + D32FloatS8 (8 B/px) = 12 B/px
+	constexpr Extent2D kExtent{128, 64};
+	ROJO_ASSERT(renderer.Resize(device, kExtent, {.technique = msplat::rojo::SplatTechnique::TransmittanceCulling}).has_value());
+	const msplat::rojo::GpuMemoryStats afterTrans = renderer.GpuMemoryUsage();
+	ROJO_ASSERT_EQ(initial.rasterBytes + uint64_t(kExtent.width) * kExtent.height * 12u, afterTrans.rasterBytes);
+
+	// ComputeRaster Resize allocates Gaussian2D, TileSchedule, internal RadixSorter, tile ranges/order, RGBA16Float output
+	ROJO_ASSERT(renderer.Resize(device, kExtent, {.technique = msplat::rojo::SplatTechnique::ComputeRaster}).has_value());
+	const msplat::rojo::GpuMemoryStats afterCompute = renderer.GpuMemoryUsage();
+	ROJO_ASSERT(afterCompute.computeRasterBytes > uint64_t(kExtent.width) * kExtent.height * 8u);
+
+	// CpuSort Resize allocates (3 + 1) * count * 4 B
+	ROJO_ASSERT(renderer.Resize(device, kExtent, {.sort = msplat::rojo::SortDevice::Cpu}, &scene3.Positions()).has_value());
+	const msplat::rojo::GpuMemoryStats afterCpu = renderer.GpuMemoryUsage();
+	ROJO_ASSERT_EQ(uint64_t(4) * kCount * sizeof(uint32_t), afterCpu.cpuSortBytes);
+
+	// AsyncCompute adds a second slot to precompute, radix sort, and transmittance drawArgs
+	ROJO_ASSERT(renderer.Resize(device, kExtent, {.asyncCompute = true}).has_value());
+	const msplat::rojo::GpuMemoryStats afterAsync = renderer.GpuMemoryUsage();
+	ROJO_ASSERT_EQ(initial.precomputeBytes * 2u, afterAsync.precomputeBytes);
+	ROJO_ASSERT(afterAsync.sortBytes > initial.sortBytes);
+
+	renderer.Destroy(device);
+	const msplat::rojo::GpuMemoryStats destroyed = renderer.GpuMemoryUsage();
+	ROJO_ASSERT_EQ(uint64_t(0), destroyed.Total());
+	scene3.Destroy(device);
+	ROJO_ASSERT_EQ(uint64_t(0), scene3.GpuMemoryBytes());
+	return true;
+}

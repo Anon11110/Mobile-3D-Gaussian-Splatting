@@ -151,6 +151,7 @@ Result<void> RadixSorter::CreateResources(Device &device, bool allocateValues)
 			return std::unexpected(buffer.error());
 		}
 		toCreate.buffer = *buffer;
+		m_baseBytes += toCreate.desc.size;
 	}
 
 	const bool prescan = m_method == SortMethod::Prescan;
@@ -227,20 +228,23 @@ void RadixSorter::Destroy(Device &device)
 {
 	// A failed Create leaves null handles, which destroy does not accept.
 	RemoveSlot(device);
-	for (Buffer buffer : {m_pairs[0], m_pairs[1], m_count[0], m_sortedValues[0], m_args, m_histograms, m_blockSums})
+	for (Buffer *buffer : {&m_pairs[0], &m_pairs[1], &m_count[0], &m_sortedValues[0], &m_args, &m_histograms, &m_blockSums})
 	{
-		if (buffer.bits != 0)
+		if (buffer->bits != 0)
 		{
-			device.destroy(buffer);
+			device.destroy(*buffer);
+			*buffer = {};
 		}
 	}
-	for (Pipeline pipeline : {m_writeSortArgs, m_histogram, m_scanBlocks, m_scanBlockSums, m_addBlockOffsets, m_scatterPairs, m_scatterValues})
+	for (Pipeline *pipeline : {&m_writeSortArgs, &m_histogram, &m_scanBlocks, &m_scanBlockSums, &m_addBlockOffsets, &m_scatterPairs, &m_scatterValues})
 	{
-		if (pipeline.bits != 0)
+		if (pipeline->bits != 0)
 		{
-			device.destroy(pipeline);
+			device.destroy(*pipeline);
+			*pipeline = {};
 		}
 	}
+	m_baseBytes = 0;
 }
 
 Result<void> RadixSorter::AddSlot(Device &device)
@@ -263,6 +267,7 @@ Result<void> RadixSorter::AddSlot(Device &device)
 	}
 	m_count[1]        = *count;
 	m_sortedValues[1] = *sortedValues;
+	m_slot1Bytes      = sizeof(uint32_t) + size;
 	return {};
 }
 
@@ -276,7 +281,8 @@ void RadixSorter::RemoveSlot(Device &device)
 			*buffer = {};
 		}
 	}
-	m_slot = 0;
+	m_slot1Bytes = 0;
+	m_slot       = 0;
 }
 
 void RadixSorter::Record(Device &device, CommandList &list, uint32_t passes)

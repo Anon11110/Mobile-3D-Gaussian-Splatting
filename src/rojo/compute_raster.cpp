@@ -339,6 +339,7 @@ void ComputeRaster::Destroy(Device &device)
 	{
 		DestroyIfMade(device, readback);
 	}
+	m_splatBytes = 0;
 	for (Pipeline &pipeline : m_preprocess)
 	{
 		DestroyIfMade(device, pipeline);
@@ -360,13 +361,17 @@ void ComputeRaster::DestroyTarget(Device &device)
 	DestroyIfMade(device, m_output);
 	DestroyIfMade(device, m_tileOrder);
 	DestroyIfMade(device, m_tileRanges);
-	m_extent = {};
+	m_extent      = {};
+	m_targetBytes = 0;
 }
 
 Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 {
-	const uint64_t splats = std::max(m_maxSplats, 1u);
-	Result<void>   result = CreateBuffer(device, m_gaussians, {.size = splats * sizeof(Gaussian2D), .usage = BufferUsage::ShaderWrite, .label = "projected splats"});
+	const uint64_t splats     = std::max(m_maxSplats, 1u);
+	const uint64_t gaussBytes = splats * sizeof(Gaussian2D);
+	const uint64_t histBytes  = kScheduleBins * sizeof(uint32_t);
+	const uint64_t argsBytes  = 4 * sizeof(uint32_t);
+	Result<void>   result     = CreateBuffer(device, m_gaussians, {.size = gaussBytes, .usage = BufferUsage::ShaderWrite, .label = "projected splats"});
 	if (result)
 	{
 		result = CreateBuffer(device, m_counter, {.size = sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "tile instance counter"});
@@ -377,11 +382,11 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 	}
 	if (result)
 	{
-		result = CreateBuffer(device, m_scheduleHist, {.size = kScheduleBins * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "tile schedule histogram"});
+		result = CreateBuffer(device, m_scheduleHist, {.size = histBytes, .usage = BufferUsage::ShaderWrite, .label = "tile schedule histogram"});
 	}
 	if (result)
 	{
-		result = CreateBuffer(device, m_tileArgs, {.size = 4 * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "active tile groups"});
+		result = CreateBuffer(device, m_tileArgs, {.size = argsBytes, .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "active tile groups"});
 	}
 	for (Buffer &readback : m_readbacks)
 	{
@@ -407,6 +412,11 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 		{
 			DestroyIfMade(device, readback);
 		}
+		m_splatBytes = 0;
+	}
+	else
+	{
+		m_splatBytes = gaussBytes + sizeof(uint32_t) + sizeof(DispatchIndirectArgs) + histBytes + argsBytes + kReadbacks * sizeof(uint32_t);
 	}
 	return result;
 }
@@ -463,8 +473,9 @@ Result<void> ComputeRaster::ResizeTarget(Device &device, Extent2D extent)
 	}
 	m_storageView = *storage;
 	m_sampledView = *sampled;
-	// Set last: a size means that all of them exist
-	m_extent = extent;
+	// Set last: a size means that all of them exist (RGBA16Float = 8 bytes per pixel)
+	m_extent      = extent;
+	m_targetBytes = tiles * (2 * sizeof(int32_t) + sizeof(uint32_t)) + uint64_t(extent.width) * extent.height * 8;
 	return {};
 }
 

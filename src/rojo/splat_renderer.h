@@ -54,6 +54,21 @@ struct SplatSettings
 	}
 };
 
+// Live GPU buffer and texture memory allocated across SplatRenderer's passes (bytes).
+struct GpuMemoryStats
+{
+	uint64_t precomputeBytes    = 0;
+	uint64_t sortBytes          = 0;
+	uint64_t rasterBytes        = 0;        // SplatRaster + TransmittanceRaster (including accumulation/stencil targets)
+	uint64_t computeRasterBytes = 0;        // ComputeRaster buffers, internal sorter, tile schedule, and output texture
+	uint64_t cpuSortBytes       = 0;        // CpuSort upload ring and order buffer (0 until CPU sort is used)
+
+	uint64_t Total() const
+	{
+		return precomputeBytes + sortBytes + rasterBytes + computeRasterBytes + cpuSortBytes;
+	}
+};
+
 // Records the splats of a frame: precompute, sort and draw, with the barriers between them. ComputeRaster has
 // passes of its own, and runs neither the precompute nor the sort of the other two.
 //
@@ -134,6 +149,9 @@ class SplatRenderer
 	{
 		return m_compute;
 	}
+
+	// Exact GPU buffer and texture bytes currently allocated by this renderer across all passes.
+	GpuMemoryStats GpuMemoryUsage() const;
 
 	// What the last Prepare found for Draw, for Hardware and TransmittanceCulling, for reading back: the number of
 	// splats to draw, their RasterSplat indices farthest first, and the RasterSplat records. With the GPU sort these

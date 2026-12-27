@@ -75,6 +75,11 @@ class RadixSorter
 	{
 		return m_pairs[0];
 	}
+	// Total GPU buffer bytes currently allocated by this sorter across active slots.
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_baseBytes + m_slot1Bytes;
+	}
 
 	// Records the sort on a graphics or compute list, outside a render pass. It sorts by the low 8 * passes bits
 	// of the keys, and by the whole key with 4 passes. `passes` is 2 or 4.
@@ -94,7 +99,9 @@ class RadixSorter
 	std::array<rojoRHI::Buffer, 2> m_pairs;
 	std::array<rojoRHI::Buffer, 2> m_count;               // Per slot
 	std::array<rojoRHI::Buffer, 2> m_sortedValues;        // Per slot
-	uint32_t                       m_slot = 0;
+	uint32_t                       m_slot       = 0;
+	uint64_t                       m_baseBytes  = 0;
+	uint64_t                       m_slot1Bytes = 0;
 	rojoRHI::Buffer                m_args;
 	rojoRHI::Buffer                m_histograms;
 	rojoRHI::Buffer                m_blockSums;

@@ -64,13 +64,23 @@ Result<SplatRaster> SplatRaster::Create(Device &device, Format colorFormat)
 	SplatRaster raster;
 	raster.m_pipeline    = *pipeline;
 	raster.m_quadIndices = *quadIndices;
+	raster.m_gpuBytes    = sizeof(kQuadIndices);
 	return raster;
 }
 
 void SplatRaster::Destroy(Device &device)
 {
-	device.destroy(m_quadIndices);
-	device.destroy(m_pipeline);
+	if (m_quadIndices.bits != 0)
+	{
+		device.destroy(m_quadIndices);
+		m_quadIndices = {};
+	}
+	if (m_pipeline.bits != 0)
+	{
+		device.destroy(m_pipeline);
+		m_pipeline = {};
+	}
+	m_gpuBytes = 0;
 }
 
 void SplatRaster::Draw(Device &device, CommandList &list, Buffer sortedIndices, Buffer rasterSplats, Buffer drawArgs)

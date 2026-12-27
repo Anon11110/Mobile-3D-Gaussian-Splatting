@@ -67,6 +67,11 @@ class TransmittanceRaster
 	{
 		return m_drawArgs[m_slot];
 	}
+	// Total GPU buffer and texture bytes currently allocated.
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_quadBytes + m_drawArgsBytes[0] + m_drawArgsBytes[1] + m_textureBytes;
+	}
 
   private:
 	rojoRHI::Result<void> CreateResources(rojoRHI::Device &device, rojoRHI::Format targetFormat);
@@ -85,7 +90,10 @@ class TransmittanceRaster
 	rojoRHI::ViewIndex             m_accumulationView{};
 	rojoRHI::Texture               m_depthStencil;
 	std::array<uint32_t, 2>        m_chunkCount{1, 1};        // Per slot, as last given to WriteDrawArgs
-	uint32_t                       m_slot = 0;
+	uint32_t                       m_slot          = 0;
+	uint64_t                       m_quadBytes     = 0;
+	std::array<uint64_t, 2>        m_drawArgsBytes = {};
+	uint64_t                       m_textureBytes  = 0;
 };
 
 }        // namespace msplat::rojo

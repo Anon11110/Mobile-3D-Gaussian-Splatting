@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <rojoRHI/RHI.h>
 
 namespace msplat::rojo
@@ -25,9 +26,15 @@ class SplatRaster
 	// after these reads. The pass declares its shader reads to the validation tracker.
 	void Draw(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Buffer sortedIndices, rojoRHI::Buffer rasterSplats, rojoRHI::Buffer drawArgs);
 
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_gpuBytes;
+	}
+
   private:
 	rojoRHI::Pipeline m_pipeline;
 	rojoRHI::Buffer   m_quadIndices;
+	uint64_t          m_gpuBytes = 0;
 };
 
 }        // namespace msplat::rojo

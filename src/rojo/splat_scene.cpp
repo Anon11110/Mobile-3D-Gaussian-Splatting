@@ -584,6 +584,7 @@ Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel
 		}
 		scene.m_buffers[i] = *buffer;
 		uploads[i].address = device.address(*buffer);
+		scene.m_gpuBytes += uploads[i].bytes.size();
 	}
 	return scene;
 }
@@ -613,13 +614,15 @@ void SplatScene::SetMatrix(uint32_t model, const engine::SplatSoA &splats, const
 
 void SplatScene::Destroy(Device &device)
 {
-	for (Buffer buffer : m_buffers)
+	for (Buffer &buffer : m_buffers)
 	{
 		if (buffer.bits != 0)
 		{
 			device.destroy(buffer);
+			buffer = {};
 		}
 	}
+	m_gpuBytes = 0;
 }
 
 }        // namespace msplat::rojo

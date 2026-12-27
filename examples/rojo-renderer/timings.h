@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu_sort.h"
+#include "splat_renderer.h"
 #include <array>
 #include <msplat/core/profiling/memory_profiler.h>
 #include <optional>
@@ -35,6 +36,9 @@ std::string FormatLine(const TimeLine &line);
 
 // One summary line with the process's current and peak memory footprint (additive, after MedianReport).
 std::string FormatProcessMemory(const profiling::ProcessMemoryStats &stats);
+
+// One summary line with exact allocated GPU buffer and texture memory across the scene and renderer passes.
+std::string FormatGpuMemory(uint64_t sceneBytes, const GpuMemoryStats &renderer);
 
 // A running average of the lines, which starts over when their labels change.
 class TimingAverage

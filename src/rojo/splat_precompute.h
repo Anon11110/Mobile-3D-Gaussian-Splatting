@@ -71,6 +71,11 @@ class SplatPrecompute
 	{
 		return m_drawArgs[m_slot];
 	}
+	// Total GPU buffer bytes currently allocated across active slots.
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_slotBytes[0] + m_slotBytes[1];
+	}
 
 	// Records the pass on a graphics or compute list, outside a render pass. inputs.count is at most maxSplats
 	// and MaxSplats(device, inputs.shDegree).
@@ -96,6 +101,7 @@ class SplatPrecompute
 	rojoRHI::Pipeline                m_writeDrawArgs;
 	std::array<rojoRHI::Buffer, 2>   m_rasterSplats;        // Per slot
 	std::array<rojoRHI::Buffer, 2>   m_drawArgs;            // Per slot
+	std::array<uint64_t, 2>          m_slotBytes{};
 	uint32_t                         m_slot = 0;
 };
 

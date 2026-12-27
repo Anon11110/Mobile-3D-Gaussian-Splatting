@@ -61,6 +61,11 @@ class CpuSort
 	{
 		return m_times;
 	}
+	// Total GPU buffer bytes currently allocated (upload ring + device order buffer).
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_gpuBytes;
+	}
 
   private:
 	std::span<const uint32_t> WaitForOrder(const math::mat4 &view);
@@ -72,6 +77,7 @@ class CpuSort
 	std::unique_ptr<engine::CpuSplatSorter> m_sorter;        // Null without splats
 	rojoRHI::Buffer                         m_upload;        // A ring of orders, written by the CPU
 	rojoRHI::Buffer                         m_order;
+	uint64_t                                m_gpuBytes = 0;
 	CpuSortTimes                            m_times;
 	// When the order that is awaited was first asked for
 	std::optional<std::chrono::steady_clock::time_point> m_asked;

@@ -104,6 +104,30 @@ std::string FormatProcessMemory(const profiling::ProcessMemoryStats &stats)
 	                   static_cast<double>(stats.peakWorkingSetBytes) / kBytesPerMiB);
 }
 
+std::string FormatGpuMemory(uint64_t sceneBytes, const GpuMemoryStats &renderer)
+{
+	constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+	const uint64_t   totalBytes   = sceneBytes + renderer.Total();
+	if (renderer.cpuSortBytes > 0)
+	{
+		return std::format("GPU memory: total {:.1f} MB (scene {:.1f} MB, precompute {:.1f} MB, sort {:.1f} MB, raster {:.1f} MB, compute {:.1f} MB, cpu-sort {:.1f} MB)\n",
+		                   static_cast<double>(totalBytes) / kBytesPerMiB,
+		                   static_cast<double>(sceneBytes) / kBytesPerMiB,
+		                   static_cast<double>(renderer.precomputeBytes) / kBytesPerMiB,
+		                   static_cast<double>(renderer.sortBytes) / kBytesPerMiB,
+		                   static_cast<double>(renderer.rasterBytes) / kBytesPerMiB,
+		                   static_cast<double>(renderer.computeRasterBytes) / kBytesPerMiB,
+		                   static_cast<double>(renderer.cpuSortBytes) / kBytesPerMiB);
+	}
+	return std::format("GPU memory: total {:.1f} MB (scene {:.1f} MB, precompute {:.1f} MB, sort {:.1f} MB, raster {:.1f} MB, compute {:.1f} MB)\n",
+	                   static_cast<double>(totalBytes) / kBytesPerMiB,
+	                   static_cast<double>(sceneBytes) / kBytesPerMiB,
+	                   static_cast<double>(renderer.precomputeBytes) / kBytesPerMiB,
+	                   static_cast<double>(renderer.sortBytes) / kBytesPerMiB,
+	                   static_cast<double>(renderer.rasterBytes) / kBytesPerMiB,
+	                   static_cast<double>(renderer.computeRasterBytes) / kBytesPerMiB);
+}
+
 const std::vector<TimeLine> &TimingAverage::Add(const std::vector<TimeLine> &sample, double seconds)
 {
 	constexpr double kWindow = 0.5;

@@ -152,6 +152,11 @@ class SplatScene
 	{
 		return m_inputs.shDegree;
 	}
+	// Total persistent GPU buffer bytes owned by this scene (0 when empty or destroyed).
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_gpuBytes;
+	}
 	// The world-space centres, for CpuSort. A splat whose centre is not finite, which is never visible, has
 	// the origin instead.
 	const SplatPositions &Positions() const
@@ -161,6 +166,7 @@ class SplatScene
 
   private:
 	std::array<rojoRHI::Buffer, 4> m_buffers;
+	uint64_t                       m_gpuBytes = 0;
 	SplatInputs                    m_inputs{};        // Without the model matrices
 	std::vector<float>             m_modelMatrices;
 	std::vector<uint32_t>          m_firstSplat;           // Of each model

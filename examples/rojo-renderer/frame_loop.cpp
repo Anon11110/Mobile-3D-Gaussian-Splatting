@@ -123,7 +123,9 @@ void FrameLoop::Report(Extent2D extent)
 	std::cout << "Presented " << m_presented << " frames at " << extent.width << "x" << extent.height << std::endl;
 	if (m_options.timings)
 	{
-		std::cout << m_timings.Finish(m_device) << FormatProcessMemory(profiling::GetProcessMemoryStats()) << std::flush;
+		std::cout << m_timings.Finish(m_device)
+		          << FormatProcessMemory(profiling::GetProcessMemoryStats())
+		          << FormatGpuMemory(m_models.Scene().GpuMemoryBytes(), m_models.Renderer().GpuMemoryUsage()) << std::flush;
 	}
 }
 

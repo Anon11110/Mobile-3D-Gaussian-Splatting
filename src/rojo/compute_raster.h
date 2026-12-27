@@ -117,6 +117,11 @@ class ComputeRaster
 	{
 		return m_capacity;
 	}
+	// Total GPU buffer and texture bytes currently allocated (0 before the first Resize or after Destroy).
+	uint64_t GpuMemoryBytes() const
+	{
+		return m_splatBytes + m_sorter.GpuMemoryBytes() + m_targetBytes;
+	}
 
 	// For reading back what the last Rasterize wrote. The buffers are last written by compute shaders, and are
 	// replaced when Resize makes more room. `pairs` holds the sorted pairs after Rasterize.
@@ -194,6 +199,8 @@ class ComputeRaster
 	rojoRHI::Texture   m_output;
 	rojoRHI::ViewIndex m_storageView{};
 	rojoRHI::ViewIndex m_sampledView{};
+	uint64_t           m_splatBytes  = 0;
+	uint64_t           m_targetBytes = 0;
 };
 
 }        // namespace msplat::rojo

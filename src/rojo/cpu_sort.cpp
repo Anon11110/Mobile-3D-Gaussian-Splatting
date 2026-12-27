@@ -81,7 +81,8 @@ Result<CpuSort> CpuSort::Create(Device &device, const SplatPositions &positions)
 	{
 		return fail(order.error());
 	}
-	sort.m_order = *order;
+	sort.m_order    = *order;
+	sort.m_gpuBytes = (uint64_t(kRingSize) + 1u) * bytes;
 
 	// The sorter never finishes a sort of nothing
 	if (!positions.empty())

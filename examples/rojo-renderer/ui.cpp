@@ -183,6 +183,18 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 		if (models)
 		{
 			BuildModelSection(*models, scale);
+			const uint64_t       sceneBytes = models->Scene().GpuMemoryBytes();
+			const GpuMemoryStats gpu        = models->Renderer().GpuMemoryUsage();
+			constexpr double     kMiB       = 1024.0 * 1024.0;
+			ImGui::SeparatorText("GPU Memory");
+			ImGui::Text("Total: %.1f MB (scene %.1f MB)",
+			            static_cast<double>(sceneBytes + gpu.Total()) / kMiB,
+			            static_cast<double>(sceneBytes) / kMiB);
+			ImGui::Text("Passes: pre %.1f, sort %.1f, rast %.1f, comp %.1f MB",
+			            static_cast<double>(gpu.precomputeBytes) / kMiB,
+			            static_cast<double>(gpu.sortBytes) / kMiB,
+			            static_cast<double>(gpu.rasterBytes) / kMiB,
+			            static_cast<double>(gpu.computeRasterBytes) / kMiB);
 		}
 	}
 	ImGui::End();

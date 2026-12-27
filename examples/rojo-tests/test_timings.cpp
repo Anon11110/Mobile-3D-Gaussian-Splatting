@@ -453,6 +453,7 @@ ROJO_TEST(TimingsOfACaptureArePrinted)
 			continue;
 		}
 		ROJO_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
+		ROJO_ASSERT(Has(text, "\nGPU memory: total "));
 		for (const char *label : {"precompute ", "sort ", "ranges ", "schedule ", "tile raster ", "splats ", "ui ", "total "})
 		{
 			ROJO_ASSERT(Has(text, std::string("\n") + label));
@@ -594,5 +595,25 @@ ROJO_TEST(TimingsShowInThePanel)
 	ROJO_ASSERT(window.ScrollbarY);
 	ui.SetTimings({});
 	ROJO_ASSERT(std::abs(frame().ContentSize.y - without) < 0.5f);
+	return true;
+}
+
+ROJO_TEST(TimingsFormatGpuMemoryReportsBreakdown)
+{
+	constexpr uint64_t                 kMiB = 1024ull * 1024ull;
+	const msplat::rojo::GpuMemoryStats stats{
+	    .precomputeBytes    = 20 * kMiB,
+	    .sortBytes          = 10 * kMiB,
+	    .rasterBytes        = 5 * kMiB,
+	    .computeRasterBytes = 15 * kMiB,
+	    .cpuSortBytes       = 0,
+	};
+	ROJO_ASSERT_EQ(std::string("GPU memory: total 100.0 MB (scene 50.0 MB, precompute 20.0 MB, sort 10.0 MB, raster 5.0 MB, compute 15.0 MB)\n"),
+	               msplat::rojo::renderer::FormatGpuMemory(50 * kMiB, stats));
+
+	msplat::rojo::GpuMemoryStats withCpu = stats;
+	withCpu.cpuSortBytes                 = 4 * kMiB;
+	ROJO_ASSERT_EQ(std::string("GPU memory: total 104.0 MB (scene 50.0 MB, precompute 20.0 MB, sort 10.0 MB, raster 5.0 MB, compute 15.0 MB, cpu-sort 4.0 MB)\n"),
+	               msplat::rojo::renderer::FormatGpuMemory(50 * kMiB, withCpu));
 	return true;
 }

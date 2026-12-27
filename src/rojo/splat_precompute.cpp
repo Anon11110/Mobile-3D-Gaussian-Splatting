@@ -150,7 +150,8 @@ Result<SplatPrecompute> SplatPrecompute::Create(Device &device, uint32_t maxSpla
 
 Result<void> SplatPrecompute::CreateOutputs(Device &device, uint32_t slot)
 {
-	Result<Buffer> rasterSplats = device.createBuffer({.size = std::max(m_maxSplats, 1u) * sizeof(RasterSplat), .usage = BufferUsage::ShaderWrite, .label = "raster splats"});
+	const uint64_t rasterBytes  = std::max(m_maxSplats, 1u) * sizeof(RasterSplat);
+	Result<Buffer> rasterSplats = device.createBuffer({.size = rasterBytes, .usage = BufferUsage::ShaderWrite, .label = "raster splats"});
 	if (!rasterSplats)
 	{
 		return std::unexpected(rasterSplats.error());
@@ -163,6 +164,7 @@ Result<void> SplatPrecompute::CreateOutputs(Device &device, uint32_t slot)
 	}
 	m_rasterSplats[slot] = *rasterSplats;
 	m_drawArgs[slot]     = *drawArgs;
+	m_slotBytes[slot]    = rasterBytes + sizeof(DrawIndexedIndirectArgs);
 	return {};
 }
 
@@ -185,19 +187,21 @@ void SplatPrecompute::RemoveSlot(Device &device)
 			*buffer = {};
 		}
 	}
-	m_slot = 0;
+	m_slotBytes[1] = 0;
+	m_slot         = 0;
 }
 
 void SplatPrecompute::Destroy(Device &device)
 {
 	// A pass that failed part way through Create holds null handles, which must not be destroyed
-	const auto destroy = [&](auto handle) {
+	const auto destroy = [&](auto &handle) {
 		if (handle.bits != 0)
 		{
 			device.destroy(handle);
+			handle = {};
 		}
 	};
-	for (Pipeline pipeline : m_precompute)
+	for (Pipeline &pipeline : m_precompute)
 	{
 		destroy(pipeline);
 	}
@@ -205,6 +209,7 @@ void SplatPrecompute::Destroy(Device &device)
 	RemoveSlot(device);
 	destroy(m_rasterSplats[0]);
 	destroy(m_drawArgs[0]);
+	m_slotBytes = {};
 }
 
 void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, Buffer pairs, Buffer count, bool keepOrder)

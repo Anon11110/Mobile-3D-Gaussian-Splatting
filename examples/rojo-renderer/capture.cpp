@@ -111,7 +111,9 @@ Result<void> RunCapture(Device &device, SplatRenderer &renderer, const SplatScen
 	std::cout << std::format("Wrote {}: {}x{}, frame {} of {}, camera position {},{},{}", options.capture.string(), extent.width, extent.height, frames, frames, position.x, position.y, position.z) << std::endl;
 	if (options.timings)
 	{
-		std::cout << timings.Finish(device) << FormatProcessMemory(profiling::GetProcessMemoryStats()) << std::flush;
+		std::cout << timings.Finish(device)
+		          << FormatProcessMemory(profiling::GetProcessMemoryStats())
+		          << FormatGpuMemory(scene.GpuMemoryBytes(), renderer.GpuMemoryUsage()) << std::flush;
 	}
 	return {};
 }

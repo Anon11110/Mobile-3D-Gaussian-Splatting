@@ -53,6 +53,34 @@ constexpr std::array<uint32_t, 4> kQuadIndices{0, 1, 2, 3};
 constexpr Format  kDepthStencilFormat = Format::D32FloatS8;        // Only the stencil is used
 constexpr uint8_t kSaturated          = 1;
 
+uint64_t FormatBytesPerPixel(Format format)
+{
+	switch (format)
+	{
+		case Format::R8Unorm:
+		case Format::R8Uint:
+			return 1;
+		case Format::R16Float:
+		case Format::R16Uint:
+		case Format::R16Unorm:
+		case Format::RG8Unorm:
+		case Format::D16Unorm:
+			return 2;
+		case Format::RGBA16Float:
+		case Format::RGBA16Uint:
+		case Format::RGBA16Unorm:
+		case Format::RG32Float:
+		case Format::RG32Uint:
+		case Format::D32FloatS8:
+			return 8;
+		case Format::RGBA32Float:
+		case Format::RGBA32Uint:
+			return 16;
+		default:
+			return 4;
+	}
+}
+
 // Splat chunks draw where the stencil is not kSaturated, and leave it as it is.
 constexpr StencilFaceState kSkipSaturated{.compare = CompareOp::NotEqual};
 // The stencil pass writes kSaturated where its fragment survives.
@@ -147,18 +175,21 @@ Result<void> TransmittanceRaster::CreateResources(Device &device, Format targetF
 		return std::unexpected(quadIndices.error());
 	}
 	m_quadIndices = *quadIndices;
+	m_quadBytes   = sizeof(kQuadIndices);
 
 	return CreateDrawArgs(device, 0);
 }
 
 Result<void> TransmittanceRaster::CreateDrawArgs(Device &device, uint32_t slot)
 {
-	Result<Buffer> drawArgs = device.createBuffer({.size = kMaxChunks * sizeof(DrawIndexedIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "chunk draw arguments"});
+	const uint64_t size     = kMaxChunks * sizeof(DrawIndexedIndirectArgs);
+	Result<Buffer> drawArgs = device.createBuffer({.size = size, .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "chunk draw arguments"});
 	if (!drawArgs)
 	{
 		return std::unexpected(drawArgs.error());
 	}
-	m_drawArgs[slot] = *drawArgs;
+	m_drawArgs[slot]      = *drawArgs;
+	m_drawArgsBytes[slot] = size;
 	return {};
 }
 
@@ -178,26 +209,30 @@ void TransmittanceRaster::RemoveSlot(Device &device)
 		device.destroy(m_drawArgs[1]);
 		m_drawArgs[1] = {};
 	}
-	m_slot = 0;
+	m_drawArgsBytes[1] = 0;
+	m_slot             = 0;
 }
 
 void TransmittanceRaster::Destroy(Device &device)
 {
 	DestroyTextures(device);
 	// A pass that failed part way through Create holds null handles, which must not be destroyed
-	const auto destroy = [&](auto handle) {
+	const auto destroy = [&](auto &handle) {
 		if (handle.bits != 0)
 		{
 			device.destroy(handle);
+			handle = {};
 		}
 	};
-	for (Pipeline pipeline : {m_writeDrawArgs, m_splats, m_markSaturated, m_composite})
+	for (Pipeline *pipeline : {&m_writeDrawArgs, &m_splats, &m_markSaturated, &m_composite})
 	{
-		destroy(pipeline);
+		destroy(*pipeline);
 	}
 	destroy(m_quadIndices);
 	RemoveSlot(device);
 	destroy(m_drawArgs[0]);
+	m_quadBytes     = 0;
+	m_drawArgsBytes = {};
 }
 
 void TransmittanceRaster::DestroyTextures(Device &device)
@@ -217,6 +252,7 @@ void TransmittanceRaster::DestroyTextures(Device &device)
 	m_accumulation = {};
 	m_depthStencil = {};
 	m_extent       = {};
+	m_textureBytes = 0;
 }
 
 Result<void> TransmittanceRaster::Resize(Device &device, Extent2D extent)
@@ -250,7 +286,8 @@ Result<void> TransmittanceRaster::Resize(Device &device, Extent2D extent)
 	}
 	m_accumulationView = *view;
 	// Set last: a size means that all three exist
-	m_extent = extent;
+	m_extent       = extent;
+	m_textureBytes = uint64_t(extent.width) * extent.height * (FormatBytesPerPixel(m_format) + FormatBytesPerPixel(kDepthStencilFormat));
 	return {};
 }
 
