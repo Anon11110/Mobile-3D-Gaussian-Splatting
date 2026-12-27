@@ -15,7 +15,7 @@ import RojoRHI;
 // if (WaveIsFirstLane()), Vulkan promises only then that a wave is whole again.
 
 groupshared uint blockTotalSum;
-groupshared uint waveCounter;
+groupshared Atomic<uint> waveCounter;
 groupshared uint waveSums[WORKGROUP_SIZE]; // By wave number; a wave may hold a single thread
 
 // Returns the number of the thread's wave, below the group's wave count. Includes a group barrier.
@@ -23,14 +23,14 @@ uint takeWaveNumber(uint lid)
 {
     if (lid == 0)
     {
-        waveCounter = 0;
+        waveCounter.store(0);
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint taken = 0;
     if (WaveIsFirstLane())
     {
-        InterlockedAdd(waveCounter, 1u, taken);
+        taken = waveCounter.add(1u);
     }
     return WaveReadLaneFirst(taken);
 }
@@ -48,8 +48,9 @@ uint groupExclusiveSum(uint lid, uint wave, uint value)
 
     if (lid == 0)
     {
+        const uint waveCount = waveCounter.load();
         uint sumOfEarlierWaves = 0;
-        for (uint i = 0; i < waveCounter; ++i)
+        for (uint i = 0; i < waveCount; ++i)
         {
             const uint sum = waveSums[i];
             waveSums[i] = sumOfEarlierWaves;
@@ -67,10 +68,10 @@ uint groupExclusiveSum(uint lid, uint wave, uint value)
 
 // ---- Histogram ----
 
-// Waves add into separate histograms to spread the atomics. A group has 8 waves of 32 lanes; more waves share.
+// Waves add into separate histograms to spread the atomics; groups with more than 8 waves share them.
 #define WAVE_HISTOGRAMS 8
 
-groupshared uint waveHist[RADIX_SORT_BINS * WAVE_HISTOGRAMS];
+groupshared Atomic<uint> waveHist[RADIX_SORT_BINS * WAVE_HISTOGRAMS];
 
 [shader("compute")]
 [numthreads(WORKGROUP_SIZE, 1, 1)]
@@ -84,7 +85,7 @@ void histogramWaves(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_G
 
     for (uint i = lid; i < RADIX_SORT_BINS * WAVE_HISTOGRAMS; i += WORKGROUP_SIZE)
     {
-        waveHist[i] = 0u;
+        waveHist[i].store(0u);
     }
     // Its barrier also covers the zeroes above
     const uint ownHist = takeWaveNumber(lid) % WAVE_HISTOGRAMS;
@@ -99,7 +100,7 @@ void histogramWaves(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_G
         {
             const uint key = rojoRHI::load<uint2>(root.pairs, elemId).x;
             const uint bin = (key >> root.shift) & (RADIX_SORT_BINS - 1);
-            InterlockedAdd(waveHist[bin * WAVE_HISTOGRAMS + ownHist], 1u);
+            waveHist[bin * WAVE_HISTOGRAMS + ownHist].add(1u);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -108,7 +109,7 @@ void histogramWaves(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_G
     uint count = 0;
     for (uint i = 0; i < WAVE_HISTOGRAMS; ++i)
     {
-        count += waveHist[lid * WAVE_HISTOGRAMS + i];
+        count += waveHist[lid * WAVE_HISTOGRAMS + i].load();
     }
     rojoRHI::store<uint>(root.histograms, lid * args.numWorkgroups + wid, count);
 }

@@ -26,7 +26,7 @@ struct DrawIndexedArgs
 
 static const uint GROUP_SIZE = 256;
 
-groupshared uint sVisibleCount;
+groupshared Atomic<uint> sVisibleCount;
 groupshared uint sBaseIndex;
 
 // Basis vectors and capped radii of the 2D ellipse. False when the ellipse is degenerate.
@@ -184,7 +184,7 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
     // Cleared before any thread adds to it
     if (threadIndex == 0)
     {
-        sVisibleCount = 0;
+        sVisibleCount.store(0);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -202,13 +202,13 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
     uint slot = 0;
     if (counted)
     {
-        InterlockedAdd(sVisibleCount, 1, slot);
+        slot = sVisibleCount.add(1);
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (threadIndex == 0)
     {
-        sBaseIndex = rojoRHI::atomicAdd(root.count, 0, sVisibleCount);
+        sBaseIndex = rojoRHI::atomicAdd(root.count, 0, sVisibleCount.load());
     }
     GroupMemoryBarrierWithGroupSync();
 
