@@ -57,7 +57,7 @@ constexpr uint32_t ShRestBlockWords(uint32_t shDegree)
 
 // Packs one 32-splat block of row-major SH-rest floats (row * 32 + lane, row = coeff * 3 + channel) into
 // MXINT8 AoSoA-32 format at `dst` (size ShRestBlockWords(shDegree)).
-// Each row stores a dedicated signed int8 base-2 exponent e in [-126, 126]; dequant = float(q) * ldexp(1.0f, e).
+// Each row stores a dedicated signed int8 base-2 exponent e in [-126, 120]; dequant = float(q) * ldexp(1.0f, e).
 void PackShRestMxInt8Block(std::span<const float> rowMajorValues, uint32_t shDegree, std::span<uint32_t> dst);
 
 // Packs splat-major SH-rest floats (per splat: R.., G.., B.., matching engine::SplatSoA::fRest) into

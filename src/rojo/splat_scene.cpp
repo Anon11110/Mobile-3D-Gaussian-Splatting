@@ -27,7 +27,7 @@ constexpr uint32_t kMaxShCoeffsPerChannel = 15;
 constexpr uint32_t kMortonAxisBits        = 21;
 constexpr uint32_t kMortonMaxCoord        = (1u << kMortonAxisBits) - 1u;
 constexpr int32_t  kMxInt8MinExp          = -126;
-constexpr int32_t  kMxInt8MaxExp          = 126;
+constexpr int32_t  kMxInt8MaxExp          = 120;        // Guarantees 127 * 2^e < FLT_MAX
 
 // FloatToHalf and PackHalf2x16 round towards zero, and give a signed zero below the normal range of a half.
 uint16_t FloatToHalf(float value)
@@ -451,7 +451,7 @@ Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel
 			return std::unexpected(Error{ErrorCategory::Unsupported, "splat scene: there are no splats"});
 		}
 		count += model.splats->numSplats;
-		shDegree = std::max(shDegree, model.splats->shDegree);
+		shDegree = std::max(shDegree, std::min(model.splats->shDegree, 3u));
 	}
 	const uint32_t limit = SplatPrecompute::MaxSplats(device, shDegree);
 	if (count > limit)
@@ -463,7 +463,7 @@ Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel
 
 	SplatScene scene;
 	scene.m_inputs.count    = static_cast<uint32_t>(count);
-	scene.m_inputs.shDegree = shDegree;
+	scene.m_inputs.shDegree = packed.shDegree;
 	scene.m_modelMatrices   = packed.modelMatrices;
 	scene.m_sourceIndices   = std::move(packed.sourceIndices);
 	scene.m_positions.resize(count);

@@ -400,7 +400,7 @@ ROJO_TEST(SplatScenePacksMxInt8EdgeCases)
 	splats.fRest[0] = 127.0f / 64.0f;
 	// Zero row stays zero
 	splats.fRest[1] = 0.0f;
-	// Extreme small normal & subnormal stay finite and within exponent clamp [-126, 126]
+	// Extreme small normal & subnormal stay finite and within exponent clamp [-126, 120]
 	splats.fRest[2]  = -std::ldexp(1.0f, -15);
 	splats.fRest[3]  = std::ldexp(1.0f, -140);
 	splats.fRest[15] = 1e6f;
