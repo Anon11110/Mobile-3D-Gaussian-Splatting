@@ -215,9 +215,41 @@ with the current renderer apply the projection correction to it (see Known diffe
   techniques: v1.4.1 against v1.4.0 differs by at most 3 levels of 255 (train with transmittance culling), and
   every other picture by at most 1. Commit `ee2b206` against `141e399` stays within the same limits.
 - With commit `ee2b206`, the compiled D3D12 shaders do the same number of half conversions, with 8 to 25 more
-  instructions in the three shaders compared. Nothing was timed.
-- Not run with v1.4.1: Metal, Vulkan (only checked that the packaged shaders no longer declare `Float16`),
-  Android builds, D3D12 GPU-based validation and any timing.
+  instructions in the three shaders compared. D3D12 was not timed.
+- On macOS (Metal, Apple M4 Pro, macOS 27.3, Xcode 27.3, Ninja), from fresh build folders at commit `1cf6703`
+  (code of `ee2b206`): 216 of 216 `rojo-tests` pass in Debug with Metal's API and shader validation and in
+  Release, and 226 of 226 pass on the null backend in Debug. A first configure that fetched both Slang and
+  `metal-cpp` built without the Ninja workaround. There are no C++ warnings; each Metal build prints four
+  "unused variable" warnings from Slang's generated Metal code for the sort shaders, and v1.4.0 prints the
+  same four.
+- Metal pictures at 1280x720 across 8 modes (hardware, hardware with panel, transmittance culling, compute
+  raster, CPU sort, subgroup sort, integrated subgroup sort, async) in 4 views (`flowers_1` from two cameras,
+  garden, train at iteration 30000), one capture each: `1cf6703` against v1.4.0 differs by at most 2 levels of
+  255 in at most 33 of 2.76 million values, and 19 of 32 are identical. Seven differing cases were captured 12
+  times per build: v1.4.0 against itself differs by at most 2 levels in 32 values, v1.4.1 (`141e399`) stays
+  within that, and `1cf6703` reached 4 levels in 42 values in one capture of train with transmittance culling,
+  a difference seen once and only with `1cf6703`.
+- Metal frame times in Release at 1280x720, offscreen, still camera, median of 8 interleaved rounds (each the
+  mean over 500 frames), in whole-frame ms:
+
+  | Scene       | Technique             | v1.4.0 (`1a947ea`) | v1.4.1 (`141e399`) | `1cf6703` |
+  |-------------|-----------------------|--------------------|--------------------|-----------|
+  | `flowers_1` | Hardware              | 6.26               | 6.25               | 6.26      |
+  | `flowers_1` | Transmittance culling | 5.75               | 5.75               | 5.75      |
+  | `flowers_1` | Compute raster        | 8.18               | 8.19               | 8.19      |
+  | garden      | Hardware              | 16.12              | 16.07              | 16.05     |
+  | garden      | Transmittance culling | 12.64              | 12.62              | 12.60     |
+  | garden      | Compute raster        | 18.79              | 18.86              | 18.79     |
+  | train       | Hardware              | 9.09               | 9.09               | 9.09      |
+  | train       | Transmittance culling | 7.65               | 7.67               | 7.66      |
+  | train       | Compute raster        | 17.45              | 17.48              | 17.42     |
+
+  Median change between builds within a round is at most 0.6% in both directions; v1.4.0 against itself gives
+  up to 0.5%. There is no measurable difference; changes well under 1% could not be seen. M4 Pro times are not
+  comparable with the M3 Max times elsewhere in the plan.
+- Not run with v1.4.1: Vulkan (only checked that the packaged shaders no longer declare `Float16`), Android
+  builds, D3D12 GPU-based validation and D3D12 timing; on Metal, a window, the unit tests, several models, and
+  timing of a moving camera, async compute, CPU sort or start time.
 - Known issues and changes of v1.4.1 that matter here: on Metal, `--timings` and the panel can still show too
   little time for compute passes (render passes are not affected); v1.4.1 can present on Vulkan without present
   waits if the swapchain asks for `LatencyBound::Images` and the device has present fences, a second graphics
