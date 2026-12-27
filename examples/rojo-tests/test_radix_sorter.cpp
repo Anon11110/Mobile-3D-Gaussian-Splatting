@@ -619,6 +619,24 @@ ROJO_TEST(RadixSortPairsKeepsSortedKeysAndValues)
 	return true;
 }
 
+// Exercises both aligned-4 and unaligned workgroup counts in coalesced IntegratedScan, plus nearly-uniform
+// waves (31 matching lanes + 1 outlier) and partial tail waves in histogramWaves.
+ROJO_TEST(RadixSortHandlesSkewedAndPartialWaveHistograms)
+{
+	for (uint32_t count : {768u, 787u, 1024u, 1280u, 1792u, 2048u, 65536u})
+	{
+		const std::vector<Pair> pairs = KeyedPairs(count, [](uint32_t i) {
+			const uint32_t wave = i / 32u;
+			const uint32_t lane = i % 32u;
+			// 31 lanes share the wave's high bytes while 1 lane differs, and the low byte varies.
+			const uint32_t base = (lane == 19u) ? ((wave + 7u) & 0xFFu) : (wave & 0x03u);
+			return (base << 24) | ((base ^ 0x5Au) << 16) | ((i * 37u) & 0xFFFFu);
+		});
+		ROJO_ASSERT(SortsLikeStableSort(pairs, count, count));
+	}
+	return true;
+}
+
 #ifdef MSPLAT_ROJO_NULL
 // Only the null backend's limit is small enough to reach: it is D3D12's 536,870,911 bytes per Addr,
 // which holds 67,108,863 pairs of 8 bytes.

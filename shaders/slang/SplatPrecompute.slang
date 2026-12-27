@@ -86,8 +86,9 @@ bool getEllipseBasis(PrecomputeRoot root, float3 cov2d, out float2 axis1, out fl
     float r = length(float2(twoB, diff));
     r = max(r, 1e-20);
 
-    float cosT = sqrt(max(0.0, (r + diff) / (2.0 * r)));
-    float sinT = sqrt(max(0.0, (r - diff) / (2.0 * r)));
+    float inv2R = 0.5 / r;
+    float cosT = sqrt(max(0.0, (r + diff) * inv2R));
+    float sinT = sqrt(max(0.0, (r - diff) * inv2R));
     sinT = (b >= 0.0) ? sinT : -sinT;
 
     axis1 = float2(cosT, sinT);
@@ -96,9 +97,8 @@ bool getEllipseBasis(PrecomputeRoot root, float3 cov2d, out float2 axis1, out fl
     return true;
 }
 
-bool isCulledByFrustum(PrecomputeRoot root, float4 centerClip, float radius1, float radius2)
+bool isCulledByFrustum(PrecomputeRoot root, float2 centerNDC, float radius1, float radius2)
 {
-    float2 centerNDC = centerClip.xy / centerClip.w;
     float maxRadius = max(radius1, radius2);
     float2 ndcMargin = (maxRadius / root.viewport) * 2.0;
 
@@ -145,7 +145,8 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
     // Conservative frustum cull using the capped maximum radius before touching 3D covariance or SH
     float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
     float4 centerClip = mul(projection, viewPos4);
-    if (isCulledByFrustum(root, centerClip, root.maxSplatRadius, root.maxSplatRadius))
+    float2 centerNDC = centerClip.xy / centerClip.w;
+    if (isCulledByFrustum(root, centerNDC, root.maxSplatRadius, root.maxSplatRadius))
     {
         return false;
     }
@@ -172,7 +173,7 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
     // Tight frustum cull with the opacity-adaptive radius (0.5/255 cutoff) before loading SH coefficients
     float tOver8 = min(1.0, 0.17328679514 * log2(max(effectiveAlpha * 510.0, 1.0)));
     float shrink = sqrt(tOver8);
-    if (isCulledByFrustum(root, centerClip, radius1 * shrink, radius2 * shrink))
+    if (isCulledByFrustum(root, centerNDC, radius1 * shrink, radius2 * shrink))
     {
         return false;
     }
@@ -215,15 +216,25 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
         visible = projectSplat<shDegree>(root, splatIndex, projected);
     }
 
-    // Stream compaction: each visible thread takes a slot in the group, and the group takes one range
-    // of the output with a single device atomic. In splat order every splat counts.
+    // Stream compaction: each wave counts its active threads with a ballot and reserves one range in
+    // sVisibleCount, then the group reserves one range of the output with a single device atomic.
+    // In splat order every splat counts.
     bool counted = root.keepSplatOrder != 0 ? inRange : visible;
-    uint slot = 0;
-    if (counted)
+    uint active = counted ? 1u : 0u;
+    uint waveCount = WaveActiveSum(active);
+    uint laneOffset = WavePrefixSum(active);
+    uint waveBase = 0;
+    if (WaveIsFirstLane() && waveCount > 0)
     {
-        InterlockedAdd(sVisibleCount, 1, slot);
+        InterlockedAdd(sVisibleCount, waveCount, waveBase);
     }
+    uint slot = WaveReadLaneFirst(waveBase) + laneOffset;
     GroupMemoryBarrierWithGroupSync();
+
+    if (sVisibleCount == 0)
+    {
+        return;
+    }
 
     if (threadIndex == 0)
     {

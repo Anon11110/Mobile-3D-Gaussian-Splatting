@@ -1119,3 +1119,60 @@ ROJO_TEST(SplatPrecomputeLeavesNothingBehind)
 	ROJO_ASSERT(created);
 	return true;
 }
+
+// Exercises wave-sum compaction edge cases: an entirely culled workgroup (sVisibleCount == 0 early exit),
+// alternating empty/sparse waves with lane 0 culled, a fully visible workgroup, and a partial tail wave.
+ROJO_TEST(SplatPrecomputeWaveCompactionHandlesEmptyAndPartialWaves)
+{
+	constexpr uint32_t kCount = 256 * 3 + 19;        // 3 full groups + 19-thread partial tail
+	const SplatFrame   frame  = MakeFrame();
+
+	Scene       scene;
+	SplatSource source(23);
+	const auto  depths = source.Depths(kCount);
+	for (uint32_t i = 0; i < kCount; ++i)
+	{
+		Splat          splat = source.Visible(depths[i]);
+		const uint32_t group = i / 256;
+		const uint32_t local = i % 256;
+		const uint32_t wave  = local / 32;
+		const uint32_t lane  = local % 32;
+
+		bool keep = false;
+		if (group == 0)
+		{
+			keep = false;        // Whole workgroup culled
+		}
+		else if (group == 1)
+		{
+			if (wave % 2 == 1)
+			{
+				keep = (wave == 1) ? (lane == 0 || lane == 15 || lane == 31) : (lane == 17);
+			}
+		}
+		else if (group == 2)
+		{
+			keep = true;        // Whole workgroup visible
+		}
+		else
+		{
+			keep = (local == 1 || local == 7 || local == 18);        // Partial tail with lane 0 culled
+		}
+		if (!keep)
+		{
+			splat.viewPosition.z = depths[i];        // Behind the camera
+		}
+		scene.Add(splat);
+	}
+
+	const std::vector<Expected> expected = Reference(scene, frame, 0);
+	ROJO_ASSERT_EQ(size_t(3 + 3 + 256 + 3), expected.size());
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	const Output output = RunOnGpu(test.device, scene, frame, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(Matches(output, expected, frame.sortAscending));
+#endif
+	return true;
+}
