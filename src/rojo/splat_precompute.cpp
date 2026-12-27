@@ -31,8 +31,8 @@ struct alignas(16) PrecomputeRoot
 	Addr     count;
 	uint32_t splatCount;
 	uint32_t sortAscending;
-	uint32_t pad0 = 0;
-	uint32_t pad1 = 0;
+	float    shLodPixels = 0.0f;        // Aliases PrecomputeRoot::pad0 in SplatProjection.slang
+	uint32_t pad1        = 0;
 	float    view[16];
 	float    projection[16];
 	float    cameraPos[4];
@@ -49,6 +49,7 @@ struct alignas(16) PrecomputeRoot
 };
 static_assert(sizeof(PrecomputeRoot) == 288);
 static_assert(offsetof(PrecomputeRoot, splatCount) == 64);
+static_assert(offsetof(PrecomputeRoot, shLodPixels) == 72);
 static_assert(offsetof(PrecomputeRoot, view) == 80);
 static_assert(offsetof(PrecomputeRoot, projection) == 144);
 static_assert(offsetof(PrecomputeRoot, cameraPos) == 208);
@@ -69,6 +70,7 @@ PrecomputeRoot FrameRoot(const SplatFrame &frame)
 {
 	PrecomputeRoot root{
 	    .sortAscending      = frame.sortAscending,
+	    .shLodPixels        = frame.shLodPixels,
 	    .splatScale         = frame.splatScale,
 	    .alphaCullThreshold = frame.alphaCullThreshold,
 	    .maxSplatRadius     = frame.maxSplatRadius,

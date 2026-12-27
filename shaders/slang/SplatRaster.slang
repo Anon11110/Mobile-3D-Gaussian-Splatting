@@ -12,7 +12,8 @@ struct SplatRasterRoot
 struct SplatVaryings
 {
     float4 color : COLOR;
-    noperspective float2 uv : TEXCOORD; // -1 to 1 across the quad
+    noperspective float2 uv : TEXCOORD; // -1 to 1 across the opacity-tightened quad
+    nointerpolation float negK : TEXCOORD1;
     float4 position : SV_Position;
 };
 
@@ -32,16 +33,12 @@ SplatVaryings splatVertex(rojoRHI::VertexIds ids)
     uint vertex = rojoRHI::vertexIndex(ids);
     float2 corner = float2((vertex & 1) != 0 ? 1.0 : -1.0, (vertex & 2) != 0 ? 1.0 : -1.0);
 
-    // Opacity-adaptive radius tightening: shrink quad to where alpha * exp(-4 * |uv|^2) == 0.5/255.
-    // 0.17328679514 = 2 * ln(2) / 8.
-    float tOver8 = min(1.0, 0.17328679514 * log2(max(color.a * 510.0, 1.0)));
-    float2 uv = corner * sqrt(tOver8);
-    float2 ndcOffset = uv.x * ndcBasis1 + uv.y * ndcBasis2;
-
+    // Precompute already divided by centerClip.w, applied the opacity shrink to ndcBasis1/2, and computed negK.
     SplatVaryings output;
-    output.position = splat.centerClip + float4(ndcOffset * splat.centerClip.w, 0.0, 0.0);
+    output.position = float4(splat.centerNDC + corner.x * ndcBasis1 + corner.y * ndcBasis2, splat.depthNDC, 1.0);
     output.color = color;
-    output.uv = uv;
+    output.uv = corner;
+    output.negK = splat.negK;
     return output;
 }
 
@@ -54,7 +51,6 @@ float4 splatFragment(SplatVaryings input) : SV_Target
         discard;
     }
 
-    // The canonical radius is sqrt(8) standard deviations; -4.0 * log2(e) = -5.770780163555854.
-    float alpha = input.color.a * exp2(-5.770780163555854 * distSq);
+    float alpha = input.color.a * exp2(distSq * input.negK);
     return float4(input.color.rgb, alpha);
 }

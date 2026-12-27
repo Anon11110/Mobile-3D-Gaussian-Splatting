@@ -44,7 +44,7 @@ using Image = std::vector<uint8_t>;        // Four channels, row 0 at the top
 // A circular splat placed in NDC.
 RasterSplat Disc(float x, float y, float radius, const Color &color)
 {
-	return RasterSplat::Make({x, y, 0.5f, 1.0f}, {radius, 0.0f}, {0.0f, radius}, color);
+	return RasterSplat::Make({x, y}, 0.5f, {radius, 0.0f}, {0.0f, radius}, color);
 }
 
 // Geometric front-loaded chunk ranges matching writeChunkArgs in shaders/slang/TransmittanceRaster.slang.
@@ -210,8 +210,8 @@ std::optional<Color> ExpectedPixel(const Color &clear, const Scene &scene, uint3
 			const auto         basis1 = splat.UnpackBasis1();
 			const auto         basis2 = splat.UnpackBasis2();
 			const auto         color  = splat.UnpackColor();
-			const float        u      = (x - splat.centerClip[0]) / basis1[0];
-			const float        v      = (y - splat.centerClip[1]) / basis2[1];
+			const float        u      = (x - splat.centerNDC[0]) / basis1[0];
+			const float        v      = (y - splat.centerNDC[1]) / basis2[1];
 			const float        distSq = u * u + v * v;
 			if (std::abs(distSq - 1.0f) < kRimBand)
 			{
@@ -221,7 +221,7 @@ std::optional<Color> ExpectedPixel(const Color &clear, const Scene &scene, uint3
 			{
 				continue;
 			}
-			const float alpha = color[3] * std::exp(-4.0f * distSq);
+			const float alpha = color[3] * std::exp2(distSq * splat.negK);
 			for (int channel = 0; channel < 3; ++channel)
 			{
 				result[channel] += transmittance * alpha * color[channel];
@@ -583,7 +583,7 @@ ROJO_TEST(TransmittanceMarksThePixelsThatSaturated)
 ROJO_TEST(TransmittanceDrawsAndSkipsMirroredSplats)
 {
 	const Color       clear{0.0f, 0.0f, 0.0f, 1.0f};
-	const RasterSplat red   = RasterSplat::Make({0.0f, 0.0f, 0.5f, 1.0f}, {0.7f, 0.0f}, {0.0f, -0.7f}, {1.0f, 0.0f, 0.0f, 0.9f});
+	const RasterSplat red   = RasterSplat::Make({0.0f, 0.0f}, 0.5f, {0.7f, 0.0f}, {0.0f, -0.7f}, {1.0f, 0.0f, 0.0f, 0.9f});
 	const Scene       scene = Ordered({red, Disc(0.0f, 0.0f, 0.7f, {0.0f, 1.0f, 0.0f, 0.75f})});
 
 	const std::optional<Image> one = Render(clear, scene, {{.chunkCount = 1, .saturationThreshold = 0.5f}});

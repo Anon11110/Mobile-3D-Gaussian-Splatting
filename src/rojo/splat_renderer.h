@@ -47,6 +47,8 @@ struct SplatSettings
 	// Precompute and sort on the compute queue, while the graphics queue draws what the frame before found. For
 	// Hardware and TransmittanceCulling with the GPU sort; it has no effect otherwise.
 	bool asyncCompute = false;
+	// Adaptive SH degree LOD threshold in pixels for Hardware and TransmittanceCulling (0 disables, full SH).
+	float shLodPixels = 0.0f;
 
 	bool UsesComputeQueue() const
 	{

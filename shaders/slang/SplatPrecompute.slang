@@ -25,6 +25,12 @@ struct DrawIndexedArgs
 };
 
 static const uint GROUP_SIZE = 256;
+// -4.0 * log2(e) = -0.5 * 8.0 * log2(e)
+static const float NEG_FOUR_LOG2_E = -5.770780163555854;
+// 2.0 * ln(2.0) / 8.0
+static const float T_OVER_8_LOG2_SCALE = 0.17328679514;
+// Conservative pre-covariance NDC extent multiplier: sqrt(2) * 2 (covers ellipse and screen rotation)
+static const float PRE_COV_NDC_MARGIN_SCALE = 2.84;
 
 groupshared uint sVisibleCount;
 groupshared uint sBaseIndex;
@@ -97,13 +103,80 @@ bool getEllipseBasis(PrecomputeRoot root, float3 cov2d, out float2 axis1, out fl
     return true;
 }
 
-bool isCulledByFrustum(PrecomputeRoot root, float2 centerNDC, float radius1, float radius2)
+// Evaluates SH up to `effDegree` while indexing the buffer with its true `shDegree` block stride
+// and exponent table offset (avoiding out-of-bounds/misaligned reads when downgrading SH3 to SH1/SH2).
+float3 computeSHWithLod<let shDegree : int>(PrecomputeRoot root, uint splatIndex, float3 dir, float3 baseColor, uint effDegree)
 {
-    float maxRadius = max(radius1, radius2);
-    float2 ndcMargin = (maxRadius / root.viewport) * 2.0;
+    if (shDegree == 0 || effDegree == 0u)
+    {
+        return max(baseColor, float3(0.0, 0.0, 0.0));
+    }
 
-    return any(centerNDC < float2(-1.3, -1.3) - ndcMargin) ||
-           any(centerNDC > float2(1.3, 1.3) + ndcMargin);
+    float x = dir.x, y = dir.y, z = dir.z;
+    float3 result = baseColor;
+
+    uint block = splatIndex >> 5;
+    uint lane = splatIndex & 31u;
+    uint laneWord = lane >> 2;
+    uint laneByte = lane & 3u;
+
+    uint numRows = (shDegree == 1) ? 9u : (shDegree == 2) ? 24u : 45u;
+    uint blockWords = (shDegree == 1) ? 80u : (shDegree == 2) ? 200u : 376u;
+    uint blockWordBase = block * blockWords;
+    uint expWordBase = blockWordBase + numRows * SH_ROW_WORDS;
+    uint expUint4Base = expWordBase >> 2;
+
+    uint4 exp0 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 0u);
+    float3 s0 = float3(shScale(exp0.x, 0u), shScale(exp0.x, 1u), shScale(exp0.x, 2u));
+    float3 s1 = float3(shScale(exp0.x, 3u), shScale(exp0.y, 0u), shScale(exp0.y, 1u));
+    float3 s2 = float3(shScale(exp0.y, 2u), shScale(exp0.y, 3u), shScale(exp0.z, 0u));
+
+    result += SH_C1 * (-y * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 0u, s0)
+                       + z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 1u, s1)
+                       - x * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 2u, s2));
+
+    if (shDegree >= 2 && effDegree >= 2u)
+    {
+        uint2 exp1xy = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 2u);
+
+        float3 s3 = float3(shScale(exp0.z, 1u), shScale(exp0.z, 2u), shScale(exp0.z, 3u));
+        float3 s4 = float3(shScale(exp0.w, 0u), shScale(exp0.w, 1u), shScale(exp0.w, 2u));
+        float3 s5 = float3(shScale(exp0.w, 3u), shScale(exp1xy.x, 0u), shScale(exp1xy.x, 1u));
+        float3 s6 = float3(shScale(exp1xy.x, 2u), shScale(exp1xy.x, 3u), shScale(exp1xy.y, 0u));
+        float3 s7 = float3(shScale(exp1xy.y, 1u), shScale(exp1xy.y, 2u), shScale(exp1xy.y, 3u));
+
+        float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
+
+        result += SH_C2_0 * xy * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 3u, s3) +
+                  SH_C2_1 * yz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 4u, s4) +
+                  SH_C2_2 * (2.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 5u, s5) +
+                  SH_C2_3 * xz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 6u, s6) +
+                  SH_C2_4 * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 7u, s7);
+
+        if (shDegree >= 3 && effDegree >= 3u)
+        {
+            uint2 exp1zw = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 3u);
+            uint4 exp2 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 2u);
+
+            float3 s8  = float3(shScale(exp1zw.x, 0u), shScale(exp1zw.x, 1u), shScale(exp1zw.x, 2u));
+            float3 s9  = float3(shScale(exp1zw.x, 3u), shScale(exp1zw.y, 0u), shScale(exp1zw.y, 1u));
+            float3 s10 = float3(shScale(exp1zw.y, 2u), shScale(exp1zw.y, 3u), shScale(exp2.x, 0u));
+            float3 s11 = float3(shScale(exp2.x, 1u), shScale(exp2.x, 2u), shScale(exp2.x, 3u));
+            float3 s12 = float3(shScale(exp2.y, 0u), shScale(exp2.y, 1u), shScale(exp2.y, 2u));
+            float3 s13 = float3(shScale(exp2.y, 3u), shScale(exp2.z, 0u), shScale(exp2.z, 1u));
+            float3 s14 = float3(shScale(exp2.z, 2u), shScale(exp2.z, 3u), shScale(exp2.w, 0u));
+
+            result += SH_C3_0 * y * (3.0 * xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 8u, s8) +
+                      SH_C3_1 * xy * z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 9u, s9) +
+                      SH_C3_2 * y * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 10u, s10) +
+                      SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 11u, s11) +
+                      SH_C3_4 * x * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 12u, s12) +
+                      SH_C3_5 * z * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 13u, s13) +
+                      SH_C3_6 * x * (xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 14u, s14);
+        }
+    }
+
+    return max(result, float3(0.0, 0.0, 0.0));
 }
 
 struct Projected
@@ -142,11 +215,20 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Conservative frustum cull using the capped maximum radius before touching quatScale, colors or SH
+    // Clip-space depth check matches RojoRHI [0, 1] NDC depth convention before touching quatScale, colors or SH.
     float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
     float4 centerClip = mul(projection, viewPos4);
-    float2 centerNDC = centerClip.xy / centerClip.w;
-    if (isCulledByFrustum(root, centerNDC, root.maxSplatRadius, root.maxSplatRadius))
+    if (!(centerClip.w > 0.0) || centerClip.z < 0.0 || centerClip.z > centerClip.w)
+    {
+        return false;
+    }
+    float invW = 1.0 / centerClip.w;
+    float2 centerNDC = centerClip.xy * invW;
+    float depthNDC = centerClip.z * invW;
+
+    // Conservative pre-covariance guard using maxSplatRadius (covers arbitrary ellipse and screen rotations).
+    float2 maxNdcMargin = abs(root.basisViewport) * (root.maxSplatRadius * PRE_COV_NDC_MARGIN_SCALE * abs(root.inverseFocalAdj));
+    if (abs(centerNDC.x) > 1.0 + maxNdcMargin.x || abs(centerNDC.y) > 1.0 + maxNdcMargin.y)
     {
         return false;
     }
@@ -170,28 +252,56 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Tight frustum cull with the opacity-adaptive radius (0.5/255 cutoff) before loading colors or SH coefficients
-    float tOver8 = min(1.0, 0.17328679514 * log2(max(effectiveAlpha * 510.0, 1.0)));
+    // Precompute opacity-adaptive shrink and Gaussian exponent once per splat (eliminates 4x log2+sqrt in VS).
+    float tOver8 = min(1.0, T_OVER_8_LOG2_SCALE * log2(max(effectiveAlpha * 510.0, 1.0)));
     float shrink = sqrt(tOver8);
-    if (isCulledByFrustum(root, centerNDC, radius1 * shrink, radius2 * shrink))
+    float negK = NEG_FOUR_LOG2_E * tOver8;
+
+    float2 basisScale = root.basisViewport * (2.0 * root.inverseFocalAdj * shrink);
+    float2x2 rotMat = float2x2(root.screenRotation.xy, root.screenRotation.zw);
+    float2 ndcBasis1 = mul(rotMat, radius1 * axis1) * basisScale;
+    float2 ndcBasis2 = mul(rotMat, radius2 * axis2) * basisScale;
+
+    // Exact tight NDC frustum cull against [-1.0, 1.0] using the shrunk quad's exact AABB half-extent.
+    float2 ndcHalfExtent = abs(ndcBasis1) + abs(ndcBasis2);
+    if (abs(centerNDC.x) > 1.0 + ndcHalfExtent.x || abs(centerNDC.y) > 1.0 + ndcHalfExtent.y)
     {
         return false;
     }
 
-    // Load DC color and evaluate SH only for splats that survive every culling test
+    // Load DC color and evaluate SH only for splats that survive every culling test.
+    // PrecomputeRoot::pad0 carries optional shLodPixels (> 0 enables screen-size adaptive SH degree LOD).
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
     float3 baseRgb = float3(unpackHalf2x16ToFloat(colorPacked.x), halfLo(colorPacked.y));
-    float3 viewDir = normalize(root.cameraPos.xyz - center);
-    float3 rgb = computeSH<shDegree>(root, splatIndex, viewDir, baseRgb);
+    float shLodPixels = asfloat(root.pad0);
+    float3 rgb;
+    if (shDegree == 0)
+    {
+        rgb = max(baseRgb, float3(0.0, 0.0, 0.0));
+    }
+    else if (shLodPixels > 0.0)
+    {
+        float rPix = max(radius1, radius2) * shrink;
+        if (rPix < 0.5 * shLodPixels)
+        {
+            rgb = max(baseRgb, float3(0.0, 0.0, 0.0));
+        }
+        else
+        {
+            uint effDegree = (rPix < shLodPixels) ? 1u : (rPix < 2.0 * shLodPixels) ? min(uint(shDegree), 2u) : uint(shDegree);
+            float3 viewDir = normalize(root.cameraPos.xyz - center);
+            rgb = computeSHWithLod<shDegree>(root, splatIndex, viewDir, baseRgb, effDegree);
+        }
+    }
+    else
+    {
+        float3 viewDir = normalize(root.cameraPos.xyz - center);
+        rgb = computeSH<shDegree>(root, splatIndex, viewDir, baseRgb);
+    }
 
-    // NDC basis vectors at canonical sqrt(8)*sigma; the vertex shader applies the opacity-adaptive shrink
-    float2 basis1 = radius1 * axis1;
-    float2 basis2 = radius2 * axis2;
-    float2x2 rotMat = float2x2(root.screenRotation.xy, root.screenRotation.zw);
-    float2 ndcBasis1 = mul(rotMat, basis1) * root.basisViewport * 2.0 * root.inverseFocalAdj;
-    float2 ndcBasis2 = mul(rotMat, basis2) * root.basisViewport * 2.0 * root.inverseFocalAdj;
-
-    result.splat.centerClip = centerClip;
+    result.splat.centerNDC = centerNDC;
+    result.splat.depthNDC = depthNDC;
+    result.splat.negK = negK;
     result.splat.ndcBasis12 = uint2(packHalf2x16(ndcBasis1), packHalf2x16(ndcBasis2));
     result.splat.colorRGBA = uint2(packHalf2x16(rgb.rg), packHalf2x16(float2(rgb.b, effectiveAlpha)));
     result.depth = -viewPos.z;
@@ -261,7 +371,7 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
             if (!visible)
             {
                 projected.splat = {};
-                projected.splat.centerClip = float4(0.0, 0.0, 2.0, 1.0);
+                projected.splat.depthNDC = 2.0;
             }
             rojoRHI::store<RasterSplat>(root.rasterSplats, splatIndex, projected.splat);
         }

@@ -27,10 +27,10 @@ constexpr float kTolerance = 1.5f / 255.0f;
 // precision decides whether the fragment is discarded.
 constexpr float kRimBand = 0.02f;
 
-// A splat placed in NDC; the record holds its centre in clip space, scaled by w.
-RasterSplat MakeSplat(std::array<float, 2> centre, std::array<float, 2> basis1, std::array<float, 2> basis2, const Color &color, float w = 1.0f)
+// A splat placed in NDC; `basis1` and `basis2` are canonical sqrt(8)*sigma axes.
+RasterSplat MakeSplat(std::array<float, 2> centre, std::array<float, 2> basis1, std::array<float, 2> basis2, const Color &color, float depthNDC = 0.5f)
 {
-	return RasterSplat::Make({centre[0] * w, centre[1] * w, 0.5f * w, w}, basis1, basis2, color);
+	return RasterSplat::Make(centre, depthNDC, basis1, basis2, color);
 }
 
 // Draws through the indirect record into a cleared target and returns its pixels.
@@ -102,9 +102,9 @@ std::optional<Color> ExpectedPixel(const Color &clear, std::span<const RasterSpl
 		const auto  a     = splat.UnpackBasis1();
 		const auto  b     = splat.UnpackBasis2();
 		const auto  color = splat.UnpackColor();
-		const float dx    = x - splat.centerClip[0] / splat.centerClip[3];
-		const float dy    = y - splat.centerClip[1] / splat.centerClip[3];
-		// Solve (dx, dy) = u * basis1 + v * basis2.
+		const float dx    = x - splat.centerNDC[0];
+		const float dy    = y - splat.centerNDC[1];
+		// Solve (dx, dy) = u * basis1 + v * basis2 (shrunk bases, canonical [-1, 1] UV).
 		const float det    = a[0] * b[1] - b[0] * a[1];
 		const float u      = (dx * b[1] - b[0] * dy) / det;
 		const float v      = (a[0] * dy - dx * a[1]) / det;
@@ -117,7 +117,7 @@ std::optional<Color> ExpectedPixel(const Color &clear, std::span<const RasterSpl
 		{
 			continue;
 		}
-		const float alpha = color[3] * std::exp(-4.0f * distSq);
+		const float alpha = color[3] * std::exp2(distSq * splat.negK);
 		for (int channel = 0; channel < 3; ++channel)
 		{
 			result[channel] = color[channel] * alpha + result[channel] * (1.0f - alpha);
@@ -175,10 +175,10 @@ ROJO_TEST(SplatRasterPutsPositiveClipYAtTheTop)
 {
 	const Color      clear{0.0f, 0.0f, 0.0f, 1.0f};
 	const std::array indices{0u};
-	// The same splat with w = 1 and w = 2.5 must give the same picture.
-	for (float w : {1.0f, 2.5f})
+	// Check valid NDC depths across [0, 1] render identically.
+	for (float depth : {0.0f, 0.5f, 1.0f})
 	{
-		const std::array     splats{MakeSplat({0.0f, 0.5f}, {0.25f, 0.0f}, {0.0f, 0.25f}, {1.0f, 1.0f, 1.0f, 1.0f}, w)};
+		const std::array     splats{MakeSplat({0.0f, 0.5f}, {0.25f, 0.0f}, {0.0f, 0.25f}, {1.0f, 1.0f, 1.0f, 1.0f}, depth)};
 		std::optional<Image> image = Render(clear, splats, indices, 1);
 		ROJO_ASSERT(image.has_value());
 		ROJO_ASSERT(Matches(*image, clear, splats));
@@ -262,14 +262,23 @@ ROJO_TEST(SplatRasterDrawsTheRecordedInstanceCount)
 }
 
 // A translucent splat shrinks its proxy quad tightly via the opacity-adaptive radius while matching
-// the exact Gaussian falloff everywhere inside its visible footprint.
+// the exact Gaussian falloff everywhere inside its visible footprint and discarding dead quad corners.
 ROJO_TEST(SplatRasterDrawsTranslucentSplatWithTightQuad)
 {
-	const Color          clear{0.1f, 0.2f, 0.3f, 0.5f};
-	const std::array     splats{MakeSplat({0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.45f}, {1.0f, 0.8f, 0.2f, 0.04f})};
-	const std::array     indices{0u};
-	std::optional<Image> image = Render(clear, splats, indices, 1);
-	ROJO_ASSERT(image.has_value());
-	ROJO_ASSERT(Matches(*image, clear, splats));
+	const Color clear{0.1f, 0.2f, 0.3f, 0.5f};
+	for (float alpha : {0.04f, 0.015f})
+	{
+		const std::array     splats{MakeSplat({0.0f, 0.0f}, {0.7f, 0.0f}, {0.0f, 0.45f}, {1.0f, 0.8f, 0.2f, alpha})};
+		const std::array     indices{0u};
+		std::optional<Image> image = Render(clear, splats, indices, 1);
+		ROJO_ASSERT(image.has_value());
+		ROJO_ASSERT(Matches(*image, clear, splats));
+#ifndef MSPLAT_ROJO_NULL
+		// Corner pixel lies outside the unit disc in canonical [-1, 1] UV and must remain exact clear colour.
+		ROJO_ASSERT_EQ(26, int((*image)[0]));
+		ROJO_ASSERT_EQ(51, int((*image)[1]));
+		ROJO_ASSERT_EQ(77, int((*image)[2]));
+#endif
+	}
 	return true;
 }

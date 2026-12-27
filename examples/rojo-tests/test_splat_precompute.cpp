@@ -183,7 +183,9 @@ class SplatSource
 struct Expected
 {
 	double     depth;
-	glm::dvec4 centerClip;
+	glm::dvec2 centerNDC;
+	double     depthNDC;
+	double     negK;
 	glm::dvec2 basis1;
 	glm::dvec2 basis2;
 	glm::dvec4 color;
@@ -301,16 +303,16 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const double radius1 = radius(mid + spread);
 	const double radius2 = radius(mid - spread);
 
-	const double     tOver8    = std::min(1.0, 2.0 * std::log(std::max(effectiveAlpha * 510.0, 1.0)) / 8.0);
-	const double     shrink    = std::sqrt(tOver8);
-	const glm::dvec4 clip      = projection * viewPosition;
-	const double     largest   = std::max(radius1, radius2) * shrink;
-	const double     boundaryX = 1.3 + 2.0 * largest / frame.viewport[0];
-	const double     boundaryY = 1.3 + 2.0 * largest / frame.viewport[1];
-	if (std::abs(clip.x / clip.w) > boundaryX || std::abs(clip.y / clip.w) > boundaryY)
+	const double     tOver8 = std::min(1.0, 2.0 * std::log(std::max(effectiveAlpha * 510.0, 1.0)) / 8.0);
+	const double     shrink = std::sqrt(tOver8);
+	const double     negK   = -4.0 * std::log2(std::exp(1.0)) * tOver8;
+	const glm::dvec4 clip   = projection * viewPosition;
+	if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w)
 	{
 		return std::nullopt;
 	}
+	const glm::dvec2 centerNDC = glm::dvec2(clip.x, clip.y) / clip.w;
+	const double     depthNDC  = clip.z / clip.w;
 
 	// Major axis direction of the ellipse
 	const double     angle = 0.5 * std::atan2(2.0 * b, a - c);
@@ -320,16 +322,41 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const auto toNdc = [&](const glm::dvec2 &pixels) {
 		const glm::dvec2 turned(frame.screenRotation[0] * pixels.x + frame.screenRotation[1] * pixels.y,
 		                        frame.screenRotation[2] * pixels.x + frame.screenRotation[3] * pixels.y);
-		return turned * glm::dvec2(frame.basisViewport[0], frame.basisViewport[1]) * (2.0 * frame.inverseFocalAdj);
+		return turned * glm::dvec2(frame.basisViewport[0], frame.basisViewport[1]) * (2.0 * frame.inverseFocalAdj * shrink);
 	};
+
+	const glm::dvec2 ndcBasis1 = toNdc(radius1 * major);
+	const glm::dvec2 ndcBasis2 = toNdc(radius2 * minor);
+	const glm::dvec2 extent    = glm::abs(ndcBasis1) + glm::abs(ndcBasis2);
+	if (std::abs(centerNDC.x) > 1.0 + extent.x || std::abs(centerNDC.y) > 1.0 + extent.y)
+	{
+		return std::nullopt;
+	}
 
 	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
 	glm::dvec3       rgb(rg.x, rg.y, ba.x);
-	const auto       basis = ShBasis(direction);
-	if (shDegree > 0)
+	uint32_t         effDegree = shDegree;
+	if (frame.shLodPixels > 0.0f && shDegree > 0)
+	{
+		const double rPix = std::max(radius1, radius2) * shrink;
+		if (rPix < 0.5 * double(frame.shLodPixels))
+		{
+			effDegree = 0;
+		}
+		else if (rPix < double(frame.shLodPixels))
+		{
+			effDegree = std::min(shDegree, 1u);
+		}
+		else if (rPix < 2.0 * double(frame.shLodPixels))
+		{
+			effDegree = std::min(shDegree, 2u);
+		}
+	}
+	const auto basis = ShBasis(direction);
+	if (effDegree > 0)
 	{
 		const std::vector<uint32_t> shRest = scene.PackSh(shDegree);
-		for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
+		for (uint32_t i = 0; i < (effDegree + 1) * (effDegree + 1) - 1; ++i)
 		{
 			for (int channel = 0; channel < 3; ++channel)
 			{
@@ -338,11 +365,13 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		}
 	}
 
-	return Expected{.depth      = -viewPosition.z,
-	                .centerClip = clip,
-	                .basis1     = toNdc(radius1 * major),
-	                .basis2     = toNdc(radius2 * minor),
-	                .color      = glm::dvec4(glm::max(rgb, glm::dvec3(0.0)), ba.y * alphaScale)};
+	return Expected{.depth     = -viewPosition.z,
+	                .centerNDC = centerNDC,
+	                .depthNDC  = depthNDC,
+	                .negK      = negK,
+	                .basis1    = ndcBasis1,
+	                .basis2    = ndcBasis2,
+	                .color     = glm::dvec4(glm::max(rgb, glm::dvec3(0.0)), ba.y * alphaScale)};
 }
 
 // The visible ones among the first `drawn` splats.
@@ -497,9 +526,14 @@ bool RecordMatches(size_t place, const Expected &e, const RasterSplat &s)
 	const auto basis1 = s.UnpackBasis1();
 	const auto basis2 = s.UnpackBasis2();
 	const auto color  = s.UnpackColor();
+	for (int k = 0; k < 2; ++k)
+	{
+		ROJO_ASSERT(Near("centerNDC", place, e.centerNDC[k], s.centerNDC[k], kTolerance * std::max(1.0, std::abs(e.centerNDC[k]))));
+	}
+	ROJO_ASSERT(Near("depthNDC", place, e.depthNDC, s.depthNDC, kTolerance * std::max(1.0, std::abs(e.depthNDC))));
+	ROJO_ASSERT(Near("negK", place, e.negK, s.negK, kTolerance * std::max(1.0, std::abs(e.negK))));
 	for (int k = 0; k < 4; ++k)
 	{
-		ROJO_ASSERT(Near("centre", place, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
 		ROJO_ASSERT(Near("color", place, e.color[k], color[k], kTolerance * std::max(1.0, std::abs(e.color[k]))));
 	}
 	for (int k = 0; k < 2; ++k)
@@ -614,8 +648,8 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 			case 2:        // Nearer than the depth limit of 0.1
 				splat.viewPosition = {0.0f, 0.0f, -0.09f};
 				break;
-			case 3:        // Outside the frustum margin of 1.3
-				splat.viewPosition = SplatSource::ViewPosition(side * 1.6f, depth);
+			case 3:        // Outside the exact [-1, 1] frustum
+				splat.viewPosition = SplatSource::ViewPosition(side * 1.4f, depth);
 				break;
 			case 4:        // Degenerate ellipse
 				splat.scale = glm::vec3(0.0f);
@@ -624,8 +658,8 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 				splat.color.a = 0.5f;
 				++visible;
 				break;
-			case 6:        // Off screen but inside the margin stays
-				splat.viewPosition = SplatSource::ViewPosition(side * 1.2f, depth);
+			case 6:        // Near edge inside [-1, 1] stays
+				splat.viewPosition = SplatSource::ViewPosition(side * 0.9f, depth);
 				++visible;
 				break;
 			default:
@@ -635,26 +669,32 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 		scene.Add(splat);
 	}
 
-	// Just beyond the depth limit
-	Splat near        = source.Visible(0.12f);
+	// Just inside NDC depth [0, 1] stays (perspective near=0.1, far=100 has depthNDC=0 at z=-0.1998).
+	Splat near        = source.Visible(0.22f);
 	near.color.a      = 0.75f;
-	near.viewPosition = {0.0f, 0.0f, -0.12f};
+	near.viewPosition = {0.0f, 0.0f, -0.22f};
 	scene.Add(near);
-	// Beyond 1.3, but large enough that its radius widens the margin
+	// Outside NDC depth [0, 1] is culled.
+	Splat nearClipped        = near;
+	nearClipped.viewPosition = {0.0f, 0.0f, -0.12f};
+	scene.Add(nearClipped);
+	Splat farClipped        = near;
+	farClipped.viewPosition = {0.0f, 0.0f, -105.0f};
+	scene.Add(farClipped);
+	// Beyond 1.0, but large enough that its shrunk AABB reaches into [-1, 1].
 	Splat wide        = source.Visible(1.5f);
 	wide.color.a      = 0.75f;
-	wide.viewPosition = SplatSource::ViewPosition({1.35f, 0.0f}, 1.5f);
+	wide.viewPosition = SplatSource::ViewPosition({1.05f, 0.0f}, 1.5f);
 	wide.scale        = {0.3f, 0.1f, 0.2f};        // Not round, so its axes are defined
 	wide.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
 	wide.mesh         = 0;
 	scene.Add(wide);
 	visible += 2;
 
-	// The margin is wider in y than in x, as the viewport is wider than high: with the radius at its cap of 60,
-	// the limit is 1.394 in x and 1.467 in y.
-	wide.viewPosition = SplatSource::ViewPosition({1.43f, 0.0f}, 1.55f);
+	// With max radius 60 px, inverseFocalAdj 1.1 and 30 deg screen rotation, the x extent is ~0.141 and y is ~0.250.
+	wide.viewPosition = SplatSource::ViewPosition({1.17f, 0.0f}, 1.55f);
 	scene.Add(wide);
-	wide.viewPosition = SplatSource::ViewPosition({0.0f, 1.43f}, 1.6f);
+	wide.viewPosition = SplatSource::ViewPosition({0.0f, 1.17f}, 1.6f);
 	scene.Add(wide);
 	visible += 1;
 
@@ -769,14 +809,14 @@ ROJO_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 		const std::vector<Expected> expected = Reference(scene, each, 0);
 		ROJO_ASSERT_EQ(size_t(scene.Count()), expected.size());
 
-		// The quads of the splats outside the view do reach into it
+		// The shrunk quads of the splats outside the view do reach into it
 		for (uint32_t i = inside; i < scene.Count(); ++i)
 		{
 			const Expected  &splat  = expected[i];
-			const glm::dvec2 centre = glm::dvec2(splat.centerClip) / splat.centerClip.w;
+			const glm::dvec2 centre = splat.centerNDC;
 			for (int k = 0; k < 2; ++k)
 			{
-				ROJO_ASSERT(std::abs(centre[k]) - std::hypot(splat.basis1[k], splat.basis2[k]) < 1.0);
+				ROJO_ASSERT(std::abs(centre[k]) - (std::abs(splat.basis1[k]) + std::abs(splat.basis2[k])) < 1.0);
 			}
 		}
 
@@ -835,19 +875,21 @@ ROJO_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 		const double     focal = std::abs(double(each.focal[0]));
 		for (uint32_t i = 0; i < output.count; ++i)
 		{
-			const RasterSplat &record = output.splats[i];
-			const double       depth  = record.centerClip[3];
+			const uint32_t     index  = output.pairs[i].y;
+			const RasterSplat &record = output.splats[index];
+			const double       depth  = KeyDepth(output.pairs[i].x, each.sortAscending);
 			const size_t       sphere = static_cast<size_t>(std::lround(depth - 4.0));
 			ROJO_ASSERT(sphere < tangents.size());
 
-			// The quad's half axes and the splat's offset from the image centre, in pixels
+			// The shrunk quad's half axes and the splat's offset from the image centre, in pixels
 			const auto       basis1  = record.UnpackBasis1();
 			const auto       basis2  = record.UnpackBasis2();
+			const double     shrink  = RasterSplat::ComputeShrink(record.UnpackColor()[3]);
 			const glm::dvec2 major   = glm::dvec2(basis1[0], basis1[1]) * halfViewport;
 			const glm::dvec2 minor   = glm::dvec2(basis2[0], basis2[1]) * halfViewport;
-			const glm::dvec2 outward = glm::normalize(glm::dvec2(record.centerClip[0], record.centerClip[1]) / depth * halfViewport);
+			const glm::dvec2 outward = glm::normalize(glm::dvec2(record.centerNDC[0], record.centerNDC[1]) * halfViewport);
 
-			const double flat    = std::sqrt(8.0) * kSigma * focal / depth;
+			const double flat    = std::sqrt(8.0) * kSigma * focal / depth * shrink;
 			const double stretch = std::sqrt(1.0 + glm::dot(glm::dvec2(tangents[sphere]), glm::dvec2(tangents[sphere])));
 			ROJO_ASSERT(Near("major radius", sphere, flat * stretch, glm::length(major), kTolerance * flat));
 			ROJO_ASSERT(Near("minor radius", sphere, flat, glm::length(minor), kTolerance * flat));
@@ -874,13 +916,13 @@ ROJO_TEST(SplatPrecomputeKeysOrderByDepth)
 #ifndef MSPLAT_ROJO_NULL
 		ROJO_ASSERT(Matches(output, Reference(scene, frame, 0), sortAscending));
 
-		// centerClip.w is the view depth
+		// depthNDC increases monotonically with view depth for perspective projections
 		std::vector<glm::uvec2> pairs(output.pairs.begin(), output.pairs.begin() + output.count);
 		std::sort(pairs.begin(), pairs.end(), [](const glm::uvec2 &a, const glm::uvec2 &b) { return a.x < b.x; });
 		for (size_t i = 1; i < pairs.size(); ++i)
 		{
-			const float previous = output.splats[pairs[i - 1].y].centerClip[3];
-			const float current  = output.splats[pairs[i].y].centerClip[3];
+			const float previous = output.splats[pairs[i - 1].y].depthNDC;
+			const float current  = output.splats[pairs[i].y].depthNDC;
 			ROJO_ASSERT(sortAscending != 0 ? previous < current : previous > current);
 		}
 #endif
@@ -964,7 +1006,7 @@ ROJO_TEST(SplatPrecomputeKeepsEverySplatAcrossGroupsAndFrames)
 }
 
 // The record of a culled splat without compaction: behind the far plane, with no area and no alpha.
-constexpr RasterSplat kCulled{.centerClip = {0.0f, 0.0f, 2.0f, 1.0f}};
+constexpr RasterSplat kCulled{.depthNDC = 2.0f};
 
 // Without compaction record i is that of splat i, the same bytes as compaction writes somewhere. Half the
 // splats are culled, among them whole workgroups' worth.
@@ -1234,18 +1276,156 @@ ROJO_TEST(SplatPrecomputeFactoredProjectionMatchesFullCovariance)
 			const auto         basis1 = s.UnpackBasis1();
 			const auto         basis2 = s.UnpackBasis2();
 			const auto         color  = s.UnpackColor();
-			for (int k = 0; k < 4; ++k)
-			{
-				ROJO_ASSERT(Near("centre", i, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
-				ROJO_ASSERT(Near("color", i, e.color[k], color[k], 5e-3 * std::max(1.0, std::abs(e.color[k]))));
-			}
 			for (int k = 0; k < 2; ++k)
 			{
-				ROJO_ASSERT(Near("basis 1", i, e.basis1[k], basis1[k], 2e-3 * std::max(1e-2, glm::length(e.basis1))));
-				ROJO_ASSERT(Near("basis 2", i, e.basis2[k], basis2[k], 5e-3 * std::max(1e-2, glm::length(e.basis2))));
+				ROJO_ASSERT(Near("centerNDC", i, e.centerNDC[k], s.centerNDC[k], kTolerance * std::max(1.0, std::abs(e.centerNDC[k]))));
+			}
+			ROJO_ASSERT(Near("depthNDC", i, e.depthNDC, s.depthNDC, kTolerance * std::max(1.0, std::abs(e.depthNDC))));
+			for (int k = 0; k < 4; ++k)
+			{
+				ROJO_ASSERT(Near("color", i, e.color[k], color[k], 5e-3 * std::max(1.0, std::abs(e.color[k]))));
+			}
+			// Needle splats (scale ~1e-4) suffer catastrophic cancellation in FP32 detOrig = a*c - b*b
+			// (collinear k0/k1), so derive negK/shrink tolerance from the GPU's own effective alpha and
+			// verify strict internal consistency (negK == ComputeNegK(color.a) to 1e-2).
+			const double gpuAlpha    = color[3];
+			const double gpuTOver8   = RasterSplat::ComputeTOver8(float(gpuAlpha));
+			const double refTOver8   = RasterSplat::ComputeTOver8(float(e.color[3]));
+			const double shrinkRatio = std::sqrt(gpuTOver8 / refTOver8);
+			ROJO_ASSERT(Near("negK vs alpha", i, RasterSplat::ComputeNegK(float(gpuAlpha)), s.negK, 1e-2));
+			for (int k = 0; k < 2; ++k)
+			{
+				// Compare canonical (unshrunk) basis vectors to keep the tight 2e-3/5e-3 geometry check intact.
+				const double unshrunk1 = basis1[k] / shrinkRatio;
+				const double unshrunk2 = basis2[k] / shrinkRatio;
+				ROJO_ASSERT(Near("basis 1", i, e.basis1[k], unshrunk1, 2e-3 * std::max(1e-2, glm::length(e.basis1))));
+				ROJO_ASSERT(Near("basis 2", i, e.basis2[k], unshrunk2, 5e-3 * std::max(1e-2, glm::length(e.basis2))));
 			}
 		}
 #endif
 	}
+	return true;
+}
+
+// Verifies exact [-1.0, 1.0] NDC frustum culling using abs(ndcBasis1) + abs(ndcBasis2) and [0, 1] NDC depth.
+ROJO_TEST(SplatPrecomputeExactNdcFrustumAndDepthCull)
+{
+	SplatFrame frame        = MakeFrame();
+	frame.enableSplatFilter = 0;
+	frame.splatScale        = 1.0f;
+	frame.maxSplatRadius    = 2048.0f;
+	frame.inverseFocalAdj   = 1.0f;
+	std::ranges::copy(std::array{1.0f, 0.0f, 0.0f, 1.0f}, frame.screenRotation);
+
+	Scene       scene;
+	SplatSource source(31);
+	const auto  addAt = [&](glm::vec2 ndc, float depth, glm::vec3 scale) {
+		Splat splat        = source.Visible(depth);
+		splat.viewPosition = SplatSource::ViewPosition(ndc, depth);
+		splat.scale        = scale;
+		splat.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
+		splat.color.a      = 1.0f;
+		splat.mesh         = 0;
+		scene.Add(splat);
+	};
+
+	// Small splats at +/-1.08 are strictly outside [-1, 1] (previously kept by +/-1.3!).
+	addAt({1.08f, 0.0f}, 5.0f, glm::vec3(0.01f));
+	addAt({-1.08f, 0.0f}, 5.0f, glm::vec3(0.01f));
+	addAt({0.0f, 1.08f}, 5.0f, glm::vec3(0.01f));
+	addAt({0.0f, -1.08f}, 5.0f, glm::vec3(0.01f));
+	// Depth outside [0, 1] NDC (near=0.1, far=100 -> depthNDC=0 at z=-0.1998).
+	addAt({0.0f, 0.0f}, 0.15f, glm::vec3(0.05f));
+	addAt({0.0f, 0.0f}, 105.0f, glm::vec3(0.5f));
+	// Depth inside [0, 1] NDC and off-screen splat whose extent touches [-1, 1].
+	addAt({0.0f, 0.0f}, 0.25f, glm::vec3(0.01f));
+	addAt({0.0f, 0.0f}, 95.0f, glm::vec3(0.5f));
+	addAt({1.08f, 0.0f}, 2.0f, glm::vec3(0.2f));
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	const std::vector<Expected> expected = Reference(scene, frame, 0);
+	ROJO_ASSERT_EQ(size_t(3), expected.size());
+	const Output output = RunOnGpu(test.device, scene, frame, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(Matches(output, expected, frame.sortAscending));
+#endif
+	return true;
+}
+
+// Verifies adaptive SH degree LOD downgrades an SH3 scene cleanly to SH0/SH1/SH2/SH3 across
+// the 0.5x / 1.0x / 2.0x shLodPixels radius thresholds while keeping the SH3 block stride intact.
+ROJO_TEST(SplatPrecomputeAdaptiveShLod)
+{
+	SplatFrame frame        = MakeFrame();
+	frame.enableSplatFilter = 0;
+	frame.splatScale        = 1.0f;
+	frame.maxSplatRadius    = 2048.0f;
+	frame.inverseFocalAdj   = 1.0f;
+	frame.shLodPixels       = 8.0f;        // Thresholds: <4 => SH0, [4,8) => SH1, [8,16) => SH2, >=16 => SH3
+	std::ranges::copy(std::array{1.0f, 0.0f, 0.0f, 1.0f}, frame.screenRotation);
+
+	Scene       scene;
+	SplatSource source(99);
+	// Choose view depth = 5.0 (focal.y = 623.54 px -> rPix = sqrt(8) * sigma * 623.54 / 5 ~= 352.7 * sigma)
+	const std::array<float, 4>    sigmas{0.006f, 0.017f, 0.034f, 0.08f};        // rPix ~= 2.1, 6.0, 12.0, 28.2 px
+	const std::array<uint32_t, 4> wantDegrees{0u, 1u, 2u, 3u};
+	for (size_t i = 0; i < sigmas.size(); ++i)
+	{
+		Splat splat        = source.Visible(5.0f + float(i) * 0.25f);
+		splat.viewPosition = {0.0f, 0.0f, -(5.0f + float(i) * 0.25f)};
+		splat.scale        = glm::vec3(sigmas[i]);
+		splat.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
+		splat.color        = {0.5f, 0.5f, 0.5f, 1.0f};
+		splat.mesh         = 0;
+		// Distinct SH coefficients at every band so wrong degree or wrong block stride fails immediately.
+		for (uint32_t c = 0; c < kShCoeffs; ++c)
+		{
+			splat.sh[c] = {0.15f, -0.1f, 0.2f};
+		}
+		scene.Add(splat);
+	}
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	const std::vector<Expected> expectedLod = Reference(scene, frame, 3);
+	ROJO_ASSERT_EQ(size_t(4), expectedLod.size());
+	const Output outLod = RunOnGpu(test.device, scene, frame, 3).front();
+
+	// Also verify default (shLodPixels = 0) matches full SH3 on all 4 splats.
+	SplatFrame fullFrame                     = frame;
+	fullFrame.shLodPixels                    = 0.0f;
+	const std::vector<Expected> expectedFull = Reference(scene, fullFrame, 3);
+	const Output                outFull      = RunOnGpu(test.device, scene, fullFrame, 3).front();
+
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(Matches(outLod, expectedLod, frame.sortAscending));
+	ROJO_ASSERT(Matches(outFull, expectedFull, fullFrame.sortAscending));
+
+	// Confirm the 4 distinct bands actually differ from full SH3 on splats 0, 1, 2 and match on splat 3.
+	std::vector<glm::uvec2> lodPairs(outLod.pairs.begin(), outLod.pairs.begin() + outLod.count);
+	std::vector<glm::uvec2> fullPairs(outFull.pairs.begin(), outFull.pairs.begin() + outFull.count);
+	std::sort(lodPairs.begin(), lodPairs.end(), [](const glm::uvec2 &a, const glm::uvec2 &b) { return a.x < b.x; });
+	std::sort(fullPairs.begin(), fullPairs.end(), [](const glm::uvec2 &a, const glm::uvec2 &b) { return a.x < b.x; });
+	// Sort is far-to-near, so index 0 is sigma[3] (SH3) and index 3 is sigma[0] (SH0).
+	for (size_t i = 0; i < 4; ++i)
+	{
+		const auto lodCol  = outLod.splats[lodPairs[3 - i].y].UnpackColor();
+		const auto fullCol = outFull.splats[fullPairs[3 - i].y].UnpackColor();
+		double     diff    = 0.0;
+		for (int c = 0; c < 3; ++c)
+		{
+			diff = std::max(diff, std::abs(double(lodCol[c]) - double(fullCol[c])));
+		}
+		if (wantDegrees[i] < 3u)
+		{
+			ROJO_ASSERT(diff > 1e-2);
+		}
+		else
+		{
+			ROJO_ASSERT(diff < 1e-3);
+		}
+	}
+#endif
 	return true;
 }

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -86,9 +88,25 @@ inline std::array<float, 2> UnpackHalf2x16(uint32_t packed)
 // Mirrors RasterSplat in shaders/slang/SplatTypes.slang.
 struct RasterSplat
 {
-	float    centerClip[4];
+	float    centerNDC[2];
+	float    depthNDC;
+	float    negK;
 	uint32_t ndcBasis12[2];
 	uint32_t colorRGBA[2];
+
+	static float ComputeTOver8(float alpha)
+	{
+		return std::min(1.0f, 0.25f * std::log(std::max(alpha * 510.0f, 1.0f)));
+	}
+	static float ComputeShrink(float alpha)
+	{
+		return std::sqrt(ComputeTOver8(alpha));
+	}
+	static float ComputeNegK(float alpha)
+	{
+		constexpr float kNeg4Log2E = -5.770780163555854f;
+		return kNeg4Log2E * ComputeTOver8(alpha);
+	}
 
 	std::array<float, 2> UnpackBasis1() const
 	{
@@ -105,14 +123,23 @@ struct RasterSplat
 		return {rg[0], rg[1], ba[0], ba[1]};
 	}
 
-	static RasterSplat Make(std::array<float, 4> centerClip, std::array<float, 2> basis1, std::array<float, 2> basis2, std::array<float, 4> color)
+	// basis1 and basis2 are canonical sqrt(8)*sigma NDC vectors; Make applies the opacity-adaptive shrink
+	// and precomputes negK so tests match SplatPrecompute's output layout.
+	static RasterSplat Make(std::array<float, 2> centerNDC, float depthNDC, std::array<float, 2> basis1, std::array<float, 2> basis2, std::array<float, 4> color)
 	{
-		return {.centerClip = {centerClip[0], centerClip[1], centerClip[2], centerClip[3]},
-		        .ndcBasis12 = {PackHalf2x16(basis1[0], basis1[1]), PackHalf2x16(basis2[0], basis2[1])},
+		const float tOver8 = ComputeTOver8(color[3]);
+		const float shrink = std::sqrt(tOver8);
+		const float negK   = -5.770780163555854f * tOver8;
+		return {.centerNDC  = {centerNDC[0], centerNDC[1]},
+		        .depthNDC   = depthNDC,
+		        .negK       = negK,
+		        .ndcBasis12 = {PackHalf2x16(basis1[0] * shrink, basis1[1] * shrink), PackHalf2x16(basis2[0] * shrink, basis2[1] * shrink)},
 		        .colorRGBA  = {PackHalf2x16(color[0], color[1]), PackHalf2x16(color[2], color[3])}};
 	}
 };
 static_assert(sizeof(RasterSplat) == 32);
+static_assert(offsetof(RasterSplat, depthNDC) == 8);
+static_assert(offsetof(RasterSplat, negK) == 12);
 static_assert(offsetof(RasterSplat, ndcBasis12) == 16);
 static_assert(offsetof(RasterSplat, colorRGBA) == 24);
 static_assert(std::is_trivially_copyable_v<RasterSplat>);

@@ -178,7 +178,7 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			continue;
 		}
 		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture" &&
-		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold" && name != "--sort" && name != "--sort-method" &&
+		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold" && name != "--sh-lod-px" && name != "--sort" && name != "--sort-method" &&
 		    name != "--sort-variant")
 		{
 			return std::unexpected(std::format("unknown option {}", name));
@@ -246,6 +246,12 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			const std::optional<float> threshold             = ParseNumber(std::string(value));
 			valid                                            = threshold && *threshold >= kMinSaturationThreshold && *threshold <= kMaxSaturationThreshold;
 			options.splats.transmittance.saturationThreshold = threshold.value_or(0.0f);
+		}
+		else if (name == "--sh-lod-px")
+		{
+			const std::optional<float> pixels = ParseNumber(std::string(value));
+			valid                             = pixels && *pixels >= 0.0f && *pixels <= 64.0f;
+			options.splats.shLodPixels        = pixels.value_or(0.0f);
 		}
 		else
 		{

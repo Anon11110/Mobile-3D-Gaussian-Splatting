@@ -37,7 +37,8 @@ struct SplatFrame
 	float    screenRotation[4];
 	float    basisViewport[2];
 	float    inverseFocalAdj;
-	uint32_t sortAscending;        // 0 = far-to-near, 1 = near-to-far
+	uint32_t sortAscending;             // 0 = far-to-near, 1 = near-to-far
+	float    shLodPixels = 0.0f;        // Adaptive SH degree LOD threshold in pixels; 0 disables (full SH degree)
 };
 
 // Culls and projects splats. Visible splats are written densely, in no particular order.

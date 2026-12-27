@@ -38,7 +38,9 @@ std::expected<void, std::string> CheckSwapchainFormat(Format sdrSwapchainFormat)
 void RecordSplats(Device &device, CommandList &list, SplatRenderer &renderer, const SplatScene &scene, const app::Camera &camera,
                   Texture target, Extent2D extent, const SplatSettings &settings)
 {
-	renderer.Prepare(device, list, scene.Inputs(list), MakeSplatFrame(camera.GetViewMatrix(), camera.GetProjectionMatrix(), camera.GetPosition(), extent), settings);
+	SplatFrame splatFrame  = MakeSplatFrame(camera.GetViewMatrix(), camera.GetProjectionMatrix(), camera.GetPosition(), extent);
+	splatFrame.shLodPixels = settings.shLodPixels;
+	renderer.Prepare(device, list, scene.Inputs(list), splatFrame, settings);
 	renderer.Rasterize(device, list);
 
 	const std::array toTarget{TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment}};

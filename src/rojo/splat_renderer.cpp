@@ -312,8 +312,13 @@ void SplatRenderer::Record(Device &device, CommandList &list, const SplatInputs 
 	const bool cpu = m_settings.sort == SortDevice::Cpu;
 	// Also what orders a copy of a new CPU order after the earlier frames' reads of the old one
 	list.barrier(std::array{computeQueue ? kComputeFrameStart : kFrameStart});
+	SplatFrame precomputeFrame = frame;
+	if (m_settings.shLodPixels > 0.0f)
+	{
+		precomputeFrame.shLodPixels = m_settings.shLodPixels;
+	}
 	list.beginScope("precompute");
-	m_precompute.Record(device, list, inputs, frame, m_sorter.Pairs(), m_sorter.Count(), cpu);
+	m_precompute.Record(device, list, inputs, precomputeFrame, m_sorter.Pairs(), m_sorter.Count(), cpu);
 	list.endScope();
 	list.barrier(std::array{kPrecomputeToSort});
 	if (cpu)

@@ -196,6 +196,11 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 			            static_cast<double>(gpu.rasterBytes) / kMiB,
 			            static_cast<double>(gpu.computeRasterBytes) / kMiB);
 		}
+		if (settings.technique != SplatTechnique::ComputeRaster)
+		{
+			ImGui::SetNextItemWidth(180.0f * scale);
+			ImGui::SliderFloat("SH LOD px", &settings.shLodPixels, 0.0f, 8.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		}
 	}
 	ImGui::End();
 	return reset;

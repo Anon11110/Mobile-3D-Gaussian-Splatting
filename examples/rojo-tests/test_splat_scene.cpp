@@ -867,9 +867,10 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 		const RasterSplat &record = records[order[i]];
 		const std::string  name   = i == 0 ? "splat b" : "splat a";
 
-		ROJO_ASSERT(Near(record.centerClip[0], cot * splat.x, 1e-4, name + " clip x"));
-		ROJO_ASSERT(Near(record.centerClip[1], -cot * splat.y, 1e-4, name + " clip y"));
-		ROJO_ASSERT(Near(record.centerClip[3], splat.depth, 1e-4, name + " clip w"));
+		ROJO_ASSERT(Near(record.centerNDC[0], cot * splat.x / splat.depth, 1e-4, name + " ndc x"));
+		ROJO_ASSERT(Near(record.centerNDC[1], -cot * splat.y / splat.depth, 1e-4, name + " ndc y"));
+		const math::vec4 clip = CameraProjection() * math::vec4(float(splat.x), float(splat.y), float(-splat.depth), 1.0f);
+		ROJO_ASSERT(Near(record.depthNDC, double(clip.z) / double(clip.w), 1e-4, name + " depthNDC"));
 
 		// Screen covariance in pixels. Off the axis, the depth extent shows through x / depth and y / depth,
 		// and the y flip makes the covariance of the two negative.
@@ -880,11 +881,15 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 		const double varY  = focal * focal * (splat.sigmaY * splat.sigmaY + ty * ty * splat.sigmaZ * splat.sigmaZ);
 		const double covXY = -focal * focal * tx * ty * splat.sigmaZ * splat.sigmaZ;
 
-		// 0.3 of filter blur; the ellipse's radii are sqrt(8) sigma along the covariance's eigenvectors
+		const double alpha  = splat.opacity * std::sqrt((varX * varY - covXY * covXY) / ((varX + 0.3) * (varY + 0.3) - covXY * covXY));
+		const double shrink = RasterSplat::ComputeShrink(float(alpha));
+		ROJO_ASSERT(Near(record.negK, RasterSplat::ComputeNegK(float(alpha)), 1e-4, name + " negK"));
+
+		// 0.3 of filter blur; the ellipse's radii are sqrt(8) sigma along the covariance's eigenvectors, scaled by shrink
 		const double mid    = 0.5 * (varX + varY) + 0.3;
 		const double spread = std::hypot(0.5 * (varX - varY), covXY);
-		const double major  = std::sqrt(8.0 * (mid + spread)) * 2.0 / kWidth;
-		const double minor  = std::sqrt(8.0 * (mid - spread)) * 2.0 / kWidth;
+		const double major  = std::sqrt(8.0 * (mid + spread)) * 2.0 / kWidth * shrink;
+		const double minor  = std::sqrt(8.0 * (mid - spread)) * 2.0 / kWidth * shrink;
 		const double angle  = 0.5 * std::atan2(2.0 * covXY, varX - varY);
 		// The first axis is the longer one and the second is a quarter turn from it
 		const std::array<double, 4> basis{major * std::cos(angle), major * std::sin(angle), -minor * std::sin(angle), minor * std::cos(angle)};
@@ -917,7 +922,6 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 			color[1] += 0.5 * -k(15, 4) * y * z;
 			color[2] += 0.5 * k(105, 16) * z * (x * x - y * y);
 		}
-		const double alpha = splat.opacity * std::sqrt((varX * varY - covXY * covXY) / ((varX + 0.3) * (varY + 0.3) - covXY * covXY));
 		// The colour is stored in half floats, good to about 1e-3
 		const auto actualColor = record.UnpackColor();
 		for (int channel = 0; channel < 3; ++channel)
