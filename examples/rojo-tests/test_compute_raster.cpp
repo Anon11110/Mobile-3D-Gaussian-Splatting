@@ -86,8 +86,9 @@ SplatFrame MakeFrame(Extent2D extent, float up = 1.0f, const glm::mat4 &view = V
 
 struct Splat
 {
-	glm::vec3                        position;          // In mesh space
-	glm::mat3                        covariance;        // In mesh space
+	glm::vec3                        position;        // In mesh space
+	glm::vec3                        scale{1.0f};
+	glm::quat                        rotation{1.0f, 0.0f, 0.0f, 0.0f};
 	glm::vec4                        color;
 	std::array<glm::vec3, kShCoeffs> sh{};
 	uint32_t                         mesh = 0;
@@ -96,12 +97,11 @@ struct Splat
 // The input buffers, in the layout the renderer uploads.
 struct Scene
 {
-	std::vector<glm::vec4>  positions;
-	std::vector<glm::vec4>  covariances;
-	std::vector<glm::uvec2> colors;
-	std::vector<float>      shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
-	std::vector<uint32_t>   meshIndices;
-	std::vector<glm::mat4>  modelMatrices{glm::mat4(1.0f)};
+	std::vector<msplat::rojo::PackedPosition>  positions;
+	std::vector<msplat::rojo::PackedQuatScale> quatScale;
+	std::vector<glm::uvec2>                    colors;
+	std::vector<float>                         shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
+	std::vector<glm::mat4>                     modelMatrices{glm::mat4(1.0f)};
 
 	std::vector<uint32_t> PackSh(uint32_t shDegree) const
 	{
@@ -115,11 +115,10 @@ struct Scene
 
 	void Add(const Splat &splat)
 	{
-		positions.emplace_back(splat.position, 0.0f);
-		const glm::mat3 &c = splat.covariance;
-		covariances.emplace_back(c[0][0], c[1][0], c[2][0], 0.0f);
-		covariances.emplace_back(c[1][1], c[2][1], c[2][2], 0.0f);
-		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
+		const uint32_t colorBA = glm::packHalf2x16({splat.color.b, splat.color.a});
+		positions.push_back({splat.position.x, splat.position.y, splat.position.z, (colorBA >> 16) | ((splat.mesh & 0xFFFFu) << 16)});
+		quatScale.push_back(msplat::rojo::PackQuatScale(splat.scale, {splat.rotation.x, splat.rotation.y, splat.rotation.z, splat.rotation.w}));
+		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), colorBA);
 
 		for (int channel = 0; channel < 3; ++channel)
 		{
@@ -128,7 +127,6 @@ struct Scene
 				shRestFloat.push_back(splat.sh[i][channel]);
 			}
 		}
-		meshIndices.push_back(splat.mesh);
 	}
 };
 
@@ -144,7 +142,7 @@ glm::vec3 AtPixel(const SplatFrame &frame, glm::vec2 pixel, float depth)
 Splat Round(const SplatFrame &frame, glm::vec2 pixel, float depth, float sigma, glm::vec4 color)
 {
 	const float world = sigma * depth / std::abs(frame.focal[0]);
-	return {.position = AtPixel(frame, pixel, depth), .covariance = glm::mat3(world * world), .color = color};
+	return {.position = AtPixel(frame, pixel, depth), .scale = glm::vec3(world), .color = color};
 }
 
 // A splat that faces the camera, `major` by `minor` pixels, turned by `angle` in view space.
@@ -153,8 +151,10 @@ Splat Stroke(const SplatFrame &frame, glm::vec2 pixel, float depth, float major,
 	const float     perPixel = depth / std::abs(frame.focal[0]);
 	const glm::mat3 toWorld  = glm::transpose(glm::mat3(glm::make_mat4(frame.view)));
 	const glm::mat3 turn     = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::vec3(0.0f, 0.0f, 1.0f)));
-	const glm::mat3 basis    = toWorld * turn * glm::mat3(glm::scale(glm::mat4(1.0f), glm::vec3(major, minor, minor) * perPixel));
-	return {.position = AtPixel(frame, pixel, depth), .covariance = basis * glm::transpose(basis), .color = color};
+	return {.position = AtPixel(frame, pixel, depth),
+	        .scale    = glm::vec3(major, minor, minor) * perPixel,
+	        .rotation = glm::normalize(glm::quat_cast(toWorld * turn)),
+	        .color    = color};
 }
 
 // Splats all around the view: most visible, some past each of the culling tests, over three meshes.
@@ -183,10 +183,9 @@ Scene RandomScene(const SplatFrame &frame, uint32_t count, uint32_t seed)
 		const glm::vec4 viewPosition(ndc.x * std::abs(depth) / frame.projection[0], ndc.y * std::abs(depth) / frame.projection[5], -depth, 1.0f);
 		splat.position = glm::vec3(glm::inverse(scene.modelMatrices[splat.mesh]) * toWorld * viewPosition);
 
-		const glm::quat rotation = glm::normalize(glm::quat(uniform(-1, 1), uniform(-1, 1), uniform(-1, 1), uniform(-1, 1)));
-		const float     size     = i % 13 == 1 ? 0.6f : 0.12f;
-		const glm::mat3 basis    = glm::mat3_cast(rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), {uniform(0.2f, 1) * size, uniform(0.2f, 1) * size, uniform(0.2f, 1) * size}));
-		splat.covariance         = basis * glm::transpose(basis);
+		splat.rotation   = glm::normalize(glm::quat(uniform(-1, 1), uniform(-1, 1), uniform(-1, 1), uniform(-1, 1)));
+		const float size = i % 13 == 1 ? 0.6f : 0.12f;
+		splat.scale      = {uniform(0.2f, 1) * size, uniform(0.2f, 1) * size, uniform(0.2f, 1) * size};
 
 		splat.color = {uniform(0, 1), uniform(0, 1), uniform(0, 1), i % 17 == 2 ? 0.001f : uniform(0.2f, 1)};
 		for (glm::vec3 &coefficient : splat.sh)
@@ -238,23 +237,31 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 {
 	const glm::dmat4 view(glm::make_mat4(frame.view));
 	const glm::dmat4 projection(glm::make_mat4(frame.projection));
-	const glm::dmat4 model(scene.modelMatrices[scene.meshIndices[index]]);
+	const auto      &pos = scene.positions[index];
+	const glm::dmat4 model(scene.modelMatrices[pos.opacityMesh >> 16]);
 
-	const glm::vec2 rg = glm::unpackHalf2x16(scene.colors[index].x);
-	const glm::vec2 ba = glm::unpackHalf2x16(scene.colors[index].y);
-	if (ba.y < frame.alphaCullThreshold)
+	const glm::vec2 rg       = glm::unpackHalf2x16(scene.colors[index].x);
+	const glm::vec2 ba       = glm::unpackHalf2x16(scene.colors[index].y);
+	const double    rawAlpha = glm::unpackHalf2x16(pos.opacityMesh & 0xFFFFu).x;
+	if (!(rawAlpha >= frame.alphaCullThreshold))
 	{
 		return std::nullopt;
 	}
-	const glm::dvec4 world        = model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0);
+	const glm::dvec4 world        = model * glm::dvec4(double(pos.x), double(pos.y), double(pos.z), 1.0);
 	const glm::dvec4 viewPosition = view * world;
-	if (-viewPosition.z < 0.1)
+	if (!(-viewPosition.z >= 0.1))
 	{
 		return std::nullopt;
 	}
 	const glm::dvec4 clip = projection * viewPosition;
 	const glm::dvec2 ndc  = glm::dvec2(clip) / clip.w;
-	if (std::abs(ndc.x) > 1.5 || std::abs(ndc.y) > 1.5)
+	if (!(std::abs(ndc.x) <= 1.5 && std::abs(ndc.y) <= 1.5))
+	{
+		return std::nullopt;
+	}
+
+	const auto &qs = scene.quatScale[index];
+	if (!std::isfinite(qs.scaleX) || !std::isfinite(qs.scaleY) || !std::isfinite(qs.scaleZ))
 	{
 		return std::nullopt;
 	}
@@ -283,14 +290,15 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		jacobian[axis] = (pixel(at + offset) - pixel(at - offset)) / (2.0 * step);
 	}
 
-	const glm::dvec3 upper(scene.covariances[index * 2]);
-	const glm::dvec3 lower(scene.covariances[index * 2 + 1]);
-	const glm::dmat3 mesh(upper.x, upper.y, upper.z, upper.y, lower.x, lower.y, upper.z, lower.y, lower.z);
-	const glm::dmat3 toView = glm::dmat3(view) * glm::dmat3(model);
-	const glm::dmat2 screen = jacobian * (toView * mesh * glm::transpose(toView)) * glm::transpose(jacobian);
-	double           a      = screen[0][0];
-	const double     b      = screen[1][0];
-	double           c      = screen[1][1];
+	const glm::vec4  q = msplat::rojo::UnpackQuatSmallestThree(qs.quat);
+	const glm::dquat dq(q.w, q.x, q.y, q.z);
+	const glm::dmat3 rotScale = glm::mat3_cast(dq) * glm::dmat3(glm::dvec3(qs.scaleX, 0.0, 0.0), glm::dvec3(0.0, qs.scaleY, 0.0), glm::dvec3(0.0, 0.0, qs.scaleZ));
+	const glm::dmat3 mesh     = rotScale * glm::transpose(rotScale);
+	const glm::dmat3 toView   = glm::dmat3(view) * glm::dmat3(model);
+	const glm::dmat2 screen   = jacobian * (toView * mesh * glm::transpose(toView)) * glm::transpose(jacobian);
+	double           a        = screen[0][0];
+	const double     b        = screen[1][0];
+	double           c        = screen[1][1];
 
 	double alphaScale = 1.0;
 	if (frame.enableSplatFilter != 0)
@@ -389,8 +397,9 @@ glm::dvec4 Color(const Gaussian2D &gaussian)
 double SplatDepth(const Scene &scene, const SplatFrame &frame, uint32_t index)
 {
 	const glm::dmat4 view(glm::make_mat4(frame.view));
-	const glm::dmat4 model(scene.modelMatrices[scene.meshIndices[index]]);
-	return -(view * model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0)).z;
+	const auto      &pos = scene.positions[index];
+	const glm::dmat4 model(scene.modelMatrices[pos.opacityMesh >> 16]);
+	return -(view * model * glm::dvec4(double(pos.x), double(pos.y), double(pos.z), 1.0)).z;
 }
 
 uint32_t QuantizeDepthRef(double depth, uint32_t depthBits, double depthScale = ComputeRaster::kDepthScale)
@@ -506,10 +515,9 @@ class Inputs
 				return m_device.address(m_buffers.back());
 			};
 			m_inputs = {.positions     = upload(m_scene.positions),
-			            .covariances   = upload(m_scene.covariances),
+			            .quatScale     = upload(m_scene.quatScale),
 			            .colors        = upload(m_scene.colors),
 			            .shRest        = m_shDegree > 0 ? upload(m_scene.PackSh(m_shDegree)) : Addr{},
-			            .meshIndices   = upload(m_scene.meshIndices),
 			            .modelMatrices = upload(m_scene.modelMatrices),
 			            .count         = m_scene.Count(),
 			            .shDegree      = m_shDegree};
@@ -976,8 +984,10 @@ Splat Disk(const SplatFrame &frame, glm::vec2 pixel, float depth, float sigmaX, 
 	const float     perPixel = depth / std::abs(frame.focal[0]);
 	const glm::mat3 toWorld  = glm::transpose(glm::mat3(glm::make_mat4(frame.view)));
 	const float     sigmaZ   = std::min(sigmaX, sigmaY) * 1e-3f;
-	const glm::mat3 basis    = toWorld * glm::mat3(glm::scale(glm::mat4(1.0f), glm::vec3(sigmaX, sigmaY, sigmaZ) * perPixel));
-	return {.position = AtPixel(frame, pixel, depth), .covariance = basis * glm::transpose(basis), .color = color};
+	return {.position = AtPixel(frame, pixel, depth),
+	        .scale    = glm::vec3(sigmaX, sigmaY, sigmaZ) * perPixel,
+	        .rotation = glm::normalize(glm::quat_cast(toWorld)),
+	        .color    = color};
 }
 
 // A circular splat whose tight ellipse AABB has this radius in pixels, found with the reference.
@@ -1873,15 +1883,15 @@ ROJO_TEST(ComputePreprocessCullsWhatIsNotFinite)
 	const float      nan   = std::numeric_limits<float>::quiet_NaN();
 
 	std::vector<Splat> bad(6, good);
-	bad[0].position.x    = nan;
-	bad[1].covariance    = glm::mat3(nan);
-	bad[2].covariance[0] = glm::vec3(nan, 0.0f, 0.0f);
-	bad[3].color.a       = nan;
+	bad[0].position.x = nan;
+	bad[1].scale      = glm::vec3(nan);
+	bad[2].rotation   = glm::quat(nan, 0.0f, 0.0f, 0.0f);
+	bad[3].color.a    = nan;
 	// Log-scales of 43: finite, but not on screen
-	bad[4].covariance = glm::mat3(std::exp(2.0f * 43.0f));
+	bad[4].scale = glm::vec3(std::exp(43.0f));
 	// Finite on screen too, but not the determinant. At the centre of the target, where its off-diagonal term is zero.
-	bad[5]            = Round(frame, {75.0f, 45.0f}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f});
-	bad[5].covariance = glm::mat3(1e20f);
+	bad[5]       = Round(frame, {75.0f, 45.0f}, 4.0f, 3.0f, {1.0f, 1.0f, 1.0f, 0.9f});
+	bad[5].scale = glm::vec3(1e10f);
 
 	Scene scene;
 	scene.Add(good);

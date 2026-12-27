@@ -10,6 +10,8 @@
 #include <format>
 #include <fstream>
 #include <glm/gtc/packing.hpp>
+#include <limits>
+#include <msplat/engine/splat/splat_math.h>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -330,14 +332,37 @@ ROJO_TEST(SplatScenePacksSplatsWithoutSh)
 
 	const PackedSplats packed = msplat::rojo::PackSplats(splats, glm::translate(math::mat4(1.0f), math::vec3(1.0f, 2.0f, 3.0f)));
 
-	ROJO_ASSERT(AllNear(packed.positions, {1.5, -2, 3, 0, 4, 5, -6, 0, 0, 0, 0, 0}, 0.0, "positions"));
-	// (M11, M12, M13, 0), (M22, M23, M33, 0). Turning the axes of variances p and q by 45 degrees gives
-	// both (p + q) / 2, and (p - q) / 2 between them, negated when the second axis turns towards the first.
-	ROJO_ASSERT(AllNear(packed.covariances,
-	                    {6.5, -2.5, 0, 0, 6.5, 0, 0.25, 0,
-	                     0.25, 0, 0, 0, 6.5, -2.5, 6.5, 0,
-	                     6.5, 0, 2.5, 0, 0.25, 0, 6.5, 0},
-	                    1e-5, "covariances"));
+	ROJO_ASSERT_EQ(size_t(3), packed.positions.size());
+	ROJO_ASSERT(AllNear(std::array{packed.positions[0].x, packed.positions[0].y, packed.positions[0].z,
+	                               packed.positions[1].x, packed.positions[1].y, packed.positions[1].z,
+	                               packed.positions[2].x, packed.positions[2].y, packed.positions[2].z},
+	                    {1.5, -2, 3, 4, 5, -6, 0, 0, 0}, 0.0, "positions"));
+	// Low 16 bits hold base opacity half (0.5=0x3800, 1.0=0x3c00, 0.0=0x0000); high 16 bits hold mesh index 0.
+	ROJO_ASSERT(SameWords(std::vector<uint32_t>{packed.positions[0].opacityMesh, packed.positions[1].opacityMesh, packed.positions[2].opacityMesh},
+	                      {0x00003800u, 0x00003c00u, 0x00000000u}, "opacityMesh"));
+
+	// Compact 16-byte (scale, smallest-three quat): exact FP32 scale, and reconstructed R * S^2 * R^T matches
+	// the expected rotated covariances within smallest-three 10-bit quantization (~0.1% on 45-degree rotations).
+	ROJO_ASSERT_EQ(size_t(3), packed.quatScale.size());
+	ROJO_ASSERT(AllNear(std::array{packed.quatScale[0].scaleX, packed.quatScale[0].scaleY, packed.quatScale[0].scaleZ,
+	                               packed.quatScale[1].scaleX, packed.quatScale[1].scaleY, packed.quatScale[1].scaleZ,
+	                               packed.quatScale[2].scaleX, packed.quatScale[2].scaleY, packed.quatScale[2].scaleZ},
+	                    {2.0, 3.0, 0.5, 0.5, 2.0, 3.0, 2.0, 0.5, 3.0}, 1e-6, "scales"));
+	const std::array<std::array<double, 6>, 3> expectedCov{{
+	    {6.5, -2.5, 0.0, 6.5, 0.0, 0.25},
+	    {0.25, 0.0, 0.0, 6.5, -2.5, 6.5},
+	    {6.5, 0.0, 2.5, 0.25, 0.0, 6.5},
+	}};
+	for (size_t i = 0; i < 3; ++i)
+	{
+		const math::vec4 q = msplat::rojo::UnpackQuatSmallestThree(packed.quatScale[i].quat);
+		float            cov[6];
+		msplat::engine::ComputeCovariance3D({packed.quatScale[i].scaleX, packed.quatScale[i].scaleY, packed.quatScale[i].scaleZ}, q, cov);
+		for (size_t k = 0; k < 6; ++k)
+		{
+			ROJO_ASSERT(Near(cov[k], expectedCov[i][k], 1e-2, std::format("reconstructed cov[{}][{}]", i, k)));
+		}
+	}
 	// Half floats, red and blue in the low bits. 0.5 is 3800 and 1 is 3c00. Splat 1's red, 0.5 + 0.2820948,
 	// is 1601.7 / 2048: packing rounds towards zero, to 3a41.
 	ROJO_ASSERT(SameWords(packed.colors,
@@ -346,8 +371,45 @@ ROJO_TEST(SplatScenePacksSplatsWithoutSh)
 	                       0x3c003c00, 0x00003c00},
 	                      "colors"));
 	ROJO_ASSERT(packed.shRest.empty());
-	ROJO_ASSERT(SameWords(packed.meshIndices, {0, 0, 0}, "meshIndices"));
 	ROJO_ASSERT(AllNear(packed.modelMatrices, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1}, 0.0, "modelMatrices"));
+	return true;
+}
+
+ROJO_TEST(SplatScenePacksQuatSmallestThreeAccurately)
+{
+	// Identity quaternion and 90-degree axis rotations roundtrip bit-exact (zero angular error).
+	const math::vec4 identity(0.0f, 0.0f, 0.0f, 1.0f);
+	const math::vec4 decodedId = msplat::rojo::UnpackQuatSmallestThree(msplat::rojo::PackQuatSmallestThree(identity));
+	ROJO_ASSERT(Near(decodedId.x, 0.0, 0.0, "id.x") && Near(decodedId.y, 0.0, 0.0, "id.y") &&
+	            Near(decodedId.z, 0.0, 0.0, "id.z") && Near(decodedId.w, 1.0, 0.0, "id.w"));
+	// Negated quaternion represents the same rotation.
+	const math::vec4 decodedNegId = msplat::rojo::UnpackQuatSmallestThree(msplat::rojo::PackQuatSmallestThree(-identity));
+	ROJO_ASSERT(Near(std::abs(glm::dot(decodedNegId, identity)), 1.0, 1e-7, "neg id"));
+
+	// Random unit quaternions: worst-case error < 0.3 deg (0.0052 rad), RMS < 0.1 deg (0.0018 rad).
+	std::mt19937                          rng(77);
+	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+	double                                sqErrSum = 0.0;
+	double                                maxAngle = 0.0;
+	constexpr int                         kSamples = 2000;
+	for (int i = 0; i < kSamples; ++i)
+	{
+		const math::vec4 q = math::Normalize(math::vec4(dist(rng), dist(rng), dist(rng), dist(rng)));
+		const math::vec4 u = msplat::rojo::UnpackQuatSmallestThree(msplat::rojo::PackQuatSmallestThree(q));
+		const double     d = std::clamp(std::abs(double(glm::dot(q, u))), 0.0, 1.0);
+		const double     a = 2.0 * std::acos(d);
+		maxAngle           = std::max(maxAngle, a);
+		sqErrSum += a * a;
+	}
+	const double rmsAngle = std::sqrt(sqErrSum / kSamples);
+	ROJO_ASSERT(maxAngle < 0.0052);
+	ROJO_ASSERT(rmsAngle < 0.0018);
+
+	// Degenerate zero quaternion marks scaleX as NaN so the GPU culls it.
+	const msplat::rojo::PackedQuatScale bad = msplat::rojo::PackQuatScale({1.0f, 2.0f, 3.0f}, {0.0f, 0.0f, 0.0f, 0.0f});
+	ROJO_ASSERT(std::isnan(bad.scaleX));
+	// FloatToHalf preserves quiet NaN for non-finite opacity culling.
+	ROJO_ASSERT_EQ(uint16_t(0x7E00u), msplat::rojo::FloatToHalf(std::numeric_limits<float>::quiet_NaN()));
 	return true;
 }
 
@@ -517,20 +579,20 @@ ROJO_TEST(SplatSceneReordersByMortonPerModel)
 	const std::vector<msplat::rojo::SplatModel> models{{&m0, t0}, {&m1, t1}, {&m2, t2}};
 
 	const PackedSplats packed = msplat::rojo::PackSplats(models);
-	ROJO_ASSERT_EQ(size_t(n0 + n1 + n2), packed.meshIndices.size());
+	ROJO_ASSERT_EQ(size_t(n0 + n1 + n2), packed.positions.size());
 
-	// Per-model ranges stay contiguous and meshIndices remain intact.
+	// Per-model ranges stay contiguous and packed mesh indices in positions.opacityMesh remain intact.
 	for (uint32_t i = 0; i < n0; ++i)
 	{
-		ROJO_ASSERT_EQ(uint32_t(0), packed.meshIndices[i]);
+		ROJO_ASSERT_EQ(uint32_t(0), packed.positions[i].opacityMesh >> 16);
 	}
 	for (uint32_t i = n0; i < n0 + n1; ++i)
 	{
-		ROJO_ASSERT_EQ(uint32_t(1), packed.meshIndices[i]);
+		ROJO_ASSERT_EQ(uint32_t(1), packed.positions[i].opacityMesh >> 16);
 	}
 	for (uint32_t i = n0 + n1; i < n0 + n1 + n2; ++i)
 	{
-		ROJO_ASSERT_EQ(uint32_t(2), packed.meshIndices[i]);
+		ROJO_ASSERT_EQ(uint32_t(2), packed.positions[i].opacityMesh >> 16);
 		ROJO_ASSERT_EQ(i - (n0 + n1), packed.sourceIndices[i]);        // Tiny model keeps input order
 	}
 
@@ -542,15 +604,15 @@ ROJO_TEST(SplatSceneReordersByMortonPerModel)
 		const uint32_t src = packed.sourceIndices[i];
 		ROJO_ASSERT(src < n0 && !seen[src]);
 		seen[src] = true;
-		ROJO_ASSERT(packed.positions[i * 4 + 0] == m0.posX[src]);
-		ROJO_ASSERT(packed.positions[i * 4 + 1] == m0.posY[src]);
-		ROJO_ASSERT(packed.positions[i * 4 + 2] == m0.posZ[src]);
+		ROJO_ASSERT(packed.positions[i].x == m0.posX[src]);
+		ROJO_ASSERT(packed.positions[i].y == m0.posY[src]);
+		ROJO_ASSERT(packed.positions[i].z == m0.posZ[src]);
 		if (i > 0)
 		{
 			const math::vec3 a0(m0.posX[i - 1], m0.posY[i - 1], m0.posZ[i - 1]);
 			const math::vec3 b0(m0.posX[i], m0.posY[i], m0.posZ[i]);
-			const math::vec3 a1(packed.positions[(i - 1) * 4], packed.positions[(i - 1) * 4 + 1], packed.positions[(i - 1) * 4 + 2]);
-			const math::vec3 b1(packed.positions[i * 4], packed.positions[i * 4 + 1], packed.positions[i * 4 + 2]);
+			const math::vec3 a1(packed.positions[i - 1].x, packed.positions[i - 1].y, packed.positions[i - 1].z);
+			const math::vec3 b1(packed.positions[i].x, packed.positions[i].y, packed.positions[i].z);
 			origStep += math::Length(b0 - a0);
 			sortedStep += math::Length(b1 - a1);
 		}
@@ -560,15 +622,15 @@ ROJO_TEST(SplatSceneReordersByMortonPerModel)
 	// Model 1: degenerate axes sorted cleanly by Z with the 2 non-finite splats sunk to the end.
 	for (uint32_t i = 0; i < n1 - 2; ++i)
 	{
-		const float z = packed.positions[(n0 + i) * 4 + 2];
+		const float z = packed.positions[n0 + i].z;
 		ROJO_ASSERT(std::isfinite(z));
 		if (i > 0)
 		{
-			ROJO_ASSERT(z >= packed.positions[(n0 + i - 1) * 4 + 2]);
+			ROJO_ASSERT(z >= packed.positions[n0 + i - 1].z);
 		}
 	}
-	ROJO_ASSERT(!std::isfinite(packed.positions[(n0 + n1 - 2) * 4 + 0]) || !std::isfinite(packed.positions[(n0 + n1 - 2) * 4 + 2]));
-	ROJO_ASSERT(!std::isfinite(packed.positions[(n0 + n1 - 1) * 4 + 0]) || !std::isfinite(packed.positions[(n0 + n1 - 1) * 4 + 2]));
+	ROJO_ASSERT(!std::isfinite(packed.positions[n0 + n1 - 2].x) || !std::isfinite(packed.positions[n0 + n1 - 2].z));
+	ROJO_ASSERT(!std::isfinite(packed.positions[n0 + n1 - 1].x) || !std::isfinite(packed.positions[n0 + n1 - 1].z));
 
 	// Verify SplatScene::SetMatrix preserves exact permutation matching packed GPU positions.
 	TestDevice test;
@@ -579,7 +641,7 @@ ROJO_TEST(SplatSceneReordersByMortonPerModel)
 	scene->SetMatrix(0, m0, moved);
 	for (uint32_t i = 0; i < n0; ++i)
 	{
-		const math::vec3 local(packed.positions[i * 4], packed.positions[i * 4 + 1], packed.positions[i * 4 + 2]);
+		const math::vec3 local(packed.positions[i].x, packed.positions[i].y, packed.positions[i].z);
 		const math::vec3 expected(moved * math::vec4(local, 1.0f));
 		ROJO_ASSERT(math::Length(scene->Positions()[i] - expected) < 1e-4f);
 	}
@@ -674,6 +736,13 @@ ROJO_TEST(SplatSceneRejectsWhatItCannotHold)
 	ROJO_ASSERT(!refused);
 	ROJO_ASSERT(refused.error().category == ErrorCategory::Unsupported);
 	ROJO_ASSERT(refused.error().message.find(std::to_string(limit)) != std::string::npos);
+
+	// More models than the 16-bit packed mesh index allows.
+	const SplatSoA                        one = MakeSplats(1);
+	std::vector<msplat::rojo::SplatModel> tooMany(msplat::rojo::kMaxModels + 1, {&one, math::Identity()});
+	const Result<SplatScene>              refusedModels = SplatScene::Create(test.device, tooMany);
+	ROJO_ASSERT(!refusedModels);
+	ROJO_ASSERT(refusedModels.error().category == ErrorCategory::Unsupported);
 	return true;
 }
 
@@ -681,7 +750,7 @@ ROJO_TEST(SplatSceneLeavesNothingBehind)
 {
 	bool       created  = false;
 	const auto messages = MessagesFrom([&](Device &device) {
-		// With SH, so that all six buffers exist
+		// With SH, so that all four static buffers exist
 		Result<SplatScene> scene = SplatScene::Create(device, MakeSplats(1, 45));
 		created                  = scene.has_value();
 		if (scene)
@@ -753,7 +822,7 @@ ROJO_TEST(SplatSceneUploadsEveryInput)
 		device.beginFrame();
 		CommandList                     list   = device.acquireCommandList(QueueType::Graphics, "upload");
 		const msplat::rojo::SplatInputs inputs = scene->Inputs(list);
-		for (Addr address : {inputs.positions, inputs.covariances, inputs.colors, inputs.shRest, inputs.meshIndices, inputs.modelMatrices})
+		for (Addr address : {inputs.positions, inputs.quatScale, inputs.colors, inputs.shRest, inputs.modelMatrices})
 		{
 			ROJO_ASSERT(address.lo != 0 || address.hi != 0);
 		}

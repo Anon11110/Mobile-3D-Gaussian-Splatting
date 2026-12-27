@@ -27,29 +27,9 @@ constexpr uint32_t kMaxShCoeffsPerChannel = 15;
 constexpr uint32_t kMortonAxisBits        = 21;
 constexpr uint32_t kMortonMaxCoord        = (1u << kMortonAxisBits) - 1u;
 constexpr int32_t  kMxInt8MinExp          = -126;
-constexpr int32_t  kMxInt8MaxExp          = 120;        // Guarantees 127 * 2^e < FLT_MAX
-
-// FloatToHalf and PackHalf2x16 round towards zero, and give a signed zero below the normal range of a half.
-uint16_t FloatToHalf(float value)
-{
-	uint32_t f;
-	std::memcpy(&f, &value, sizeof(f));
-
-	uint32_t sign = (f >> 31) & 1;
-	int32_t  exp  = static_cast<int32_t>((f >> 23) & 0xFF) - 127;
-	uint32_t mant = f & 0x7FFFFF;
-
-	if (exp > 15)
-	{
-		return static_cast<uint16_t>((sign << 15) | 0x7BFF);        // Max finite half
-	}
-	if (exp < -14)
-	{
-		return static_cast<uint16_t>(sign << 15);
-	}
-
-	return static_cast<uint16_t>((sign << 15) | ((exp + 15) << 10) | (mant >> 13));
-}
+constexpr int32_t  kMxInt8MaxExp          = 120;                      // Guarantees 127 * 2^e < FLT_MAX
+constexpr double   kQuatPackScale         = 722.6631303726516;        // sqrt(2.0) * 511.0
+constexpr double   kQuatInvScale          = 1.0 / kQuatPackScale;
 
 // Low 16 bits = half(a), high 16 bits = half(b)
 uint32_t PackHalf2x16(float a, float b)
@@ -155,6 +135,111 @@ int8_t UnpackSignedByte(uint32_t word, uint32_t byteIndex)
 }
 
 }        // namespace
+
+// FloatToHalf rounds towards zero, gives a signed zero below the normal range of a half, and preserves quiet NaN.
+uint16_t FloatToHalf(float value)
+{
+	uint32_t f;
+	std::memcpy(&f, &value, sizeof(f));
+
+	const uint32_t sign = (f >> 31) & 1u;
+	const uint32_t bits = (f >> 23) & 0xFFu;
+	const uint32_t mant = f & 0x7FFFFFu;
+
+	if (bits == 0xFFu && mant != 0u)
+	{
+		return 0x7E00u;        // Quiet NaN
+	}
+	const int32_t exp = static_cast<int32_t>(bits) - 127;
+	if (exp > 15)
+	{
+		return static_cast<uint16_t>((sign << 15) | 0x7BFFu);        // Max finite half
+	}
+	if (exp < -14)
+	{
+		return static_cast<uint16_t>(sign << 15);
+	}
+
+	return static_cast<uint16_t>((sign << 15) | ((exp + 15) << 10) | (mant >> 13));
+}
+
+uint32_t PackOpacityMesh(float opacity, uint32_t meshIndex)
+{
+	return static_cast<uint32_t>(FloatToHalf(opacity)) | ((meshIndex & 0xFFFFu) << 16);
+}
+
+uint32_t PackQuatSmallestThree(const math::vec4 &rotation)
+{
+	const float c[4]    = {rotation.x, rotation.y, rotation.z, rotation.w};
+	uint32_t    largest = 0;
+	float       maxAbs  = std::abs(c[0]);
+	for (uint32_t i = 1; i < 4; ++i)
+	{
+		const float a = std::abs(c[i]);
+		if (a > maxAbs)
+		{
+			maxAbs  = a;
+			largest = i;
+		}
+	}
+
+	const double sign   = c[largest] < 0.0f ? -1.0 : 1.0;
+	uint32_t     packed = largest << 30;
+	uint32_t     shift  = 0;
+	for (uint32_t i = 0; i < 4; ++i)
+	{
+		if (i == largest)
+		{
+			continue;
+		}
+		const int32_t q = std::clamp(static_cast<int32_t>(std::lround(double(c[i]) * sign * kQuatPackScale)), -511, 511);
+		packed |= static_cast<uint32_t>(q + 511) << shift;
+		shift += 10;
+	}
+	return packed;
+}
+
+math::vec4 UnpackQuatSmallestThree(uint32_t packed)
+{
+	const uint32_t largest = packed >> 30;
+	const float    a       = static_cast<float>(static_cast<double>(static_cast<int32_t>(packed & 0x3FFu) - 511) * kQuatInvScale);
+	const float    b       = static_cast<float>(static_cast<double>(static_cast<int32_t>((packed >> 10) & 0x3FFu) - 511) * kQuatInvScale);
+	const float    c       = static_cast<float>(static_cast<double>(static_cast<int32_t>((packed >> 20) & 0x3FFu) - 511) * kQuatInvScale);
+	const float    d       = std::sqrt(std::max(0.0f, 1.0f - (a * a + b * b + c * c)));
+	switch (largest)
+	{
+		case 0:
+			return math::vec4(d, a, b, c);
+		case 1:
+			return math::vec4(a, d, b, c);
+		case 2:
+			return math::vec4(a, b, d, c);
+		default:
+			return math::vec4(a, b, c, d);
+	}
+}
+
+PackedQuatScale PackQuatScale(const math::vec3 &scale, const math::vec4 &rotation)
+{
+	const double lenSq = double(rotation.x) * rotation.x + double(rotation.y) * rotation.y +
+	                     double(rotation.z) * rotation.z + double(rotation.w) * rotation.w;
+	if (!std::isfinite(lenSq) || !(lenSq > 0.0))
+	{
+		return {.scaleX = std::numeric_limits<float>::quiet_NaN(),
+		        .scaleY = scale.y,
+		        .scaleZ = scale.z,
+		        .quat   = PackQuatSmallestThree(math::vec4(0.0f, 0.0f, 0.0f, 1.0f))};
+	}
+	const double     invLen = 1.0 / std::sqrt(lenSq);
+	const math::vec4 unit(static_cast<float>(rotation.x * invLen),
+	                      static_cast<float>(rotation.y * invLen),
+	                      static_cast<float>(rotation.z * invLen),
+	                      static_cast<float>(rotation.w * invLen));
+	return {.scaleX = scale.x,
+	        .scaleY = scale.y,
+	        .scaleZ = scale.z,
+	        .quat   = PackQuatSmallestThree(unit)};
+}
 
 void PackShRestMxInt8Block(std::span<const float> rowMajorValues, uint32_t shDegree, std::span<uint32_t> dst)
 {
@@ -298,10 +383,9 @@ PackedSplats PackSplats(std::span<const SplatModel> models)
 	}
 
 	PackedSplats packed;
-	packed.positions.resize(count * 4);
-	packed.covariances.resize(count * 8);
+	packed.positions.resize(count);
+	packed.quatScale.resize(count);
 	packed.colors.resize(count * 2);
-	packed.meshIndices.resize(count);
 	packed.sourceIndices.resize(count);
 	packed.modelMatrices.reserve(models.size() * 16);
 	packed.shDegree = shDegree;
@@ -313,37 +397,30 @@ PackedSplats PackSplats(std::span<const SplatModel> models)
 		const float *const      matrix = &models[mesh].matrix[0][0];
 		packed.modelMatrices.insert(packed.modelMatrices.end(), matrix, matrix + 16);
 
-		std::fill(packed.meshIndices.begin() + first, packed.meshIndices.begin() + first + splats.numSplats, mesh);
 		ComputeModelOrder(splats, std::span(packed.sourceIndices).subspan(first, splats.numSplats));
 
 		core::ParallelFor(size_t(splats.numSplats), [&](size_t begin, size_t end) {
 			for (size_t i = begin; i < end; ++i)
 			{
-				const size_t   dst = size_t(first) + i;
-				const uint32_t src = packed.sourceIndices[dst];
+				const size_t   dst     = size_t(first) + i;
+				const uint32_t src     = packed.sourceIndices[dst];
+				const float    opacity = engine::TransformOpacity(splats.opacity[src]);
 
-				packed.positions[dst * 4 + 0] = splats.posX[src];
-				packed.positions[dst * 4 + 1] = splats.posY[src];
-				packed.positions[dst * 4 + 2] = splats.posZ[src];
-				packed.positions[dst * 4 + 3] = 0.0f;
+				packed.positions[dst] = {
+				    .x           = splats.posX[src],
+				    .y           = splats.posY[src],
+				    .z           = splats.posZ[src],
+				    .opacityMesh = PackOpacityMesh(opacity, mesh),
+				};
 
 				const math::vec3 scale = engine::TransformScale({splats.scaleX[src], splats.scaleY[src], splats.scaleZ[src]});
 				// The file's rot_0 to rot_3 are (w, x, y, z)
-				const math::vec4 rotation = math::Normalize(math::vec4(splats.rotY[src], splats.rotZ[src], splats.rotW[src], splats.rotX[src]));
-				float            covariance[6];
-				engine::ComputeCovariance3D(scale, rotation, covariance);
-				packed.covariances[dst * 8 + 0] = covariance[0];
-				packed.covariances[dst * 8 + 1] = covariance[1];
-				packed.covariances[dst * 8 + 2] = covariance[2];
-				packed.covariances[dst * 8 + 3] = 0.0f;
-				packed.covariances[dst * 8 + 4] = covariance[3];
-				packed.covariances[dst * 8 + 5] = covariance[4];
-				packed.covariances[dst * 8 + 6] = covariance[5];
-				packed.covariances[dst * 8 + 7] = 0.0f;
+				const math::vec4 rotation(splats.rotY[src], splats.rotZ[src], splats.rotW[src], splats.rotX[src]);
+				packed.quatScale[dst] = PackQuatScale(scale, rotation);
 
 				const math::vec3 rgb       = engine::ComputeSHDegree0Color(splats.fDc0[src], splats.fDc1[src], splats.fDc2[src]);
 				packed.colors[dst * 2 + 0] = PackHalf2x16(rgb.x, rgb.y);
-				packed.colors[dst * 2 + 1] = PackHalf2x16(rgb.z, engine::TransformOpacity(splats.opacity[src]));
+				packed.colors[dst * 2 + 1] = PackHalf2x16(rgb.z, opacity);
 			}
 		});
 
@@ -369,7 +446,7 @@ PackedSplats PackSplats(std::span<const SplatModel> models)
 				for (uint32_t lane = 0; lane < laneCount; ++lane)
 				{
 					const uint32_t          global     = blockFirst + lane;
-					const uint32_t          mesh       = packed.meshIndices[global];
+					const uint32_t          mesh       = packed.positions[global].opacityMesh >> 16;
 					const engine::SplatSoA &splats     = *models[mesh].splats;
 					const uint32_t          perSplat   = splats.shCoeffsPerSplat;
 					const uint32_t          perChannel = perSplat / 3u;
@@ -442,6 +519,11 @@ Result<SplatScene> SplatScene::Create(Device &device, const engine::SplatSoA &sp
 
 Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel> models)
 {
+	if (models.size() > kMaxModels)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("splat scene: {} models exceed the limit of {}", models.size(), kMaxModels)});
+	}
+
 	uint64_t count    = 0;
 	uint32_t shDegree = 0;
 	for (const SplatModel &model : models)
@@ -483,10 +565,9 @@ Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel
 	};
 	const std::array uploads{
 	    Upload{scene.m_inputs.positions, std::as_bytes(std::span(packed.positions)), "splat positions"},
-	    Upload{scene.m_inputs.covariances, std::as_bytes(std::span(packed.covariances)), "splat covariances"},
+	    Upload{scene.m_inputs.quatScale, std::as_bytes(std::span(packed.quatScale)), "splat quat-scale"},
 	    Upload{scene.m_inputs.colors, std::as_bytes(std::span(packed.colors)), "splat colours"},
 	    Upload{scene.m_inputs.shRest, std::as_bytes(std::span(packed.shRest)), "splat SH"},
-	    Upload{scene.m_inputs.meshIndices, std::as_bytes(std::span(packed.meshIndices)), "splat mesh indices"},
 	};
 	for (size_t i = 0; i < uploads.size(); ++i)
 	{

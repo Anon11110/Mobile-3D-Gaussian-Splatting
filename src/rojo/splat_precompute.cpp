@@ -22,16 +22,17 @@ constexpr uint32_t kGroupSize = 256;        // numthreads of the precompute entr
 struct alignas(16) PrecomputeRoot
 {
 	Addr     positions;
-	Addr     covariances;
+	Addr     quatScale;
 	Addr     colors;
 	Addr     shRest;
-	Addr     meshIndices;
 	Addr     modelMatrices;
 	Addr     rasterSplats;
 	Addr     pairs;
 	Addr     count;
 	uint32_t splatCount;
 	uint32_t sortAscending;
+	uint32_t pad0 = 0;
+	uint32_t pad1 = 0;
 	float    view[16];
 	float    projection[16];
 	float    cameraPos[4];
@@ -47,7 +48,7 @@ struct alignas(16) PrecomputeRoot
 	uint32_t keepSplatOrder = 0;
 };
 static_assert(sizeof(PrecomputeRoot) == 288);
-static_assert(offsetof(PrecomputeRoot, splatCount) == 72);
+static_assert(offsetof(PrecomputeRoot, splatCount) == 64);
 static_assert(offsetof(PrecomputeRoot, view) == 80);
 static_assert(offsetof(PrecomputeRoot, projection) == 144);
 static_assert(offsetof(PrecomputeRoot, cameraPos) == 208);
@@ -94,7 +95,7 @@ uint32_t SplatPrecompute::MaxSplats(const Limits &limits, uint32_t shDegree)
 {
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * kGroupSize;
 	// Each per-splat buffer is one buffer that an address has to reach all of. SH3 MXINT8 AoSoA-32 blocks
-	// take 1,504 B / 32 splats (47 B/splat); SH1/SH2 are smaller than the 32 B RasterSplat and covariance.
+	// take 1,504 B / 32 splats (47 B/splat); SH1/SH2 and 16 B quatScale are smaller than the 32 B RasterSplat.
 	const uint64_t bytes     = std::min(limits.maxAddrOffset, limits.maxBufferSize);
 	const uint64_t plain     = bytes / sizeof(RasterSplat);
 	uint64_t       addressed = plain;
@@ -217,10 +218,9 @@ void SplatPrecompute::Record(Device &device, CommandList &list, const SplatInput
 
 	PrecomputeRoot root = FrameRoot(frame);
 	root.positions      = inputs.positions;
-	root.covariances    = inputs.covariances;
+	root.quatScale      = inputs.quatScale;
 	root.colors         = inputs.colors;
 	root.shRest         = inputs.shRest;
-	root.meshIndices    = inputs.meshIndices;
 	root.modelMatrices  = inputs.modelMatrices;
 	root.rasterSplats   = device.address(RasterSplats());
 	root.pairs          = device.address(pairs);

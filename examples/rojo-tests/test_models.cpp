@@ -274,12 +274,18 @@ bool SameImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &e
 	return false;
 }
 
-// Same image up to rounding and AoSoA-32 block-exponent grouping: merging two models changes which 31
-// neighbours share each MXINT8 SH row's base-2 exponent.
-bool SameMergedImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &expected, const std::string &what)
+// Same image up to rounding, AoSoA-32 block-exponent grouping (merging two models changes which 31
+// neighbours share each MXINT8 SH row's base-2 exponent), and smallest-three 10-bit quaternion quantization
+// (quantizing placement.rotation * splat.rotation on CPU vs. multiplying modelRS * quatToMatrix(quant(q)) on GPU).
+// TransmittanceCulling accumulates nearest-first ("under") directly into 8-bit UNORM, where per-splat rounding
+// steps do not decay as they do in "over" blending or FP16 ComputeRaster, amplifying tiny alpha shifts slightly.
+bool SameMergedImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &expected, const std::string &what,
+                     SplatTechnique technique)
 {
 	const auto [largest, above] = Difference(actual, expected);
-	if (largest <= 2 && above <= 256)
+	const int    maxDiff        = technique == SplatTechnique::TransmittanceCulling ? 6 : 3;
+	const size_t maxAbove       = technique == SplatTechnique::TransmittanceCulling ? 1500 : 256;
+	if (largest <= maxDiff && above <= maxAbove)
 	{
 		return true;
 	}
@@ -399,10 +405,13 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 		}
 		const PackedSplats packed = msplat::rojo::PackSplats(models);
 
-		std::vector<float>    positions, covariances, modelMatrices;
-		std::vector<uint32_t> colors, meshIndices;
-		std::vector<float>    fRest45;
-		uint32_t              totalSplats = 0;
+		std::vector<msplat::rojo::PackedPosition>  positions;
+		std::vector<msplat::rojo::PackedQuatScale> quatScale;
+		std::vector<float>                         modelMatrices;
+		std::vector<uint32_t>                      colors;
+		std::vector<float>                         fRest45;
+		uint32_t                                   totalSplats = 0;
+		const uint32_t                             idQuat      = msplat::rojo::PackQuatSmallestThree({0.0f, 0.0f, 0.0f, 1.0f});
 		for (size_t m = 0; m < used; ++m)
 		{
 			const float *values = &matrices[m][0][0];
@@ -410,11 +419,10 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 			for (uint32_t i = 0; i < counts[m]; ++i)
 			{
 				const float tag = float(10 * m + i);
-				positions.insert(positions.end(), {tag, tag + 0.25f, tag + 0.5f, 0.0f});
-				covariances.insert(covariances.end(), {(1.0f + tag) * (1.0f + tag), 0.0f, 0.0f, 0.0f, 4.0f, 0.0f, 9.0f, 0.0f});
+				positions.push_back({tag, tag + 0.25f, tag + 0.5f, msplat::rojo::PackOpacityMesh(0.5f, uint32_t(m))});
+				quatScale.push_back({1.0f + tag, 2.0f, 3.0f, idQuat});
 				colors.push_back(glm::packHalf2x16({0.5f, 0.5f}));
 				colors.push_back(glm::packHalf2x16({0.5f, 0.5f}));
-				meshIndices.push_back(uint32_t(m));
 				++totalSplats;
 
 				std::array<float, 45> rest{};
@@ -430,16 +438,23 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 			}
 		}
 		const std::vector<uint32_t> shRest = msplat::rojo::PackShRestMxInt8(fRest45, totalSplats, 45, 3);
-		ROJO_ASSERT(packed.positions == positions);
-		ROJO_ASSERT(packed.meshIndices == meshIndices);
+		ROJO_ASSERT_EQ(positions.size(), packed.positions.size());
+		for (size_t i = 0; i < positions.size(); ++i)
+		{
+			ROJO_ASSERT(packed.positions[i].x == positions[i].x && packed.positions[i].y == positions[i].y &&
+			            packed.positions[i].z == positions[i].z && packed.positions[i].opacityMesh == positions[i].opacityMesh);
+		}
 		ROJO_ASSERT(packed.modelMatrices == modelMatrices);
 		ROJO_ASSERT(packed.colors == colors);
 		ROJO_ASSERT(packed.shRest == shRest);
 		ROJO_ASSERT_EQ(uint32_t(3), packed.shDegree);
-		ROJO_ASSERT_EQ(covariances.size(), packed.covariances.size());
-		for (size_t i = 0; i < covariances.size(); ++i)
+		ROJO_ASSERT_EQ(quatScale.size(), packed.quatScale.size());
+		for (size_t i = 0; i < quatScale.size(); ++i)
 		{
-			ROJO_ASSERT(std::abs(packed.covariances[i] - covariances[i]) <= 1e-5f * std::max(1.0f, covariances[i]));
+			ROJO_ASSERT(std::abs(packed.quatScale[i].scaleX - quatScale[i].scaleX) <= 1e-5f * std::max(1.0f, quatScale[i].scaleX));
+			ROJO_ASSERT(std::abs(packed.quatScale[i].scaleY - quatScale[i].scaleY) <= 1e-5f * std::max(1.0f, quatScale[i].scaleY));
+			ROJO_ASSERT(std::abs(packed.quatScale[i].scaleZ - quatScale[i].scaleZ) <= 1e-5f * std::max(1.0f, quatScale[i].scaleZ));
+			ROJO_ASSERT_EQ(quatScale[i].quat, packed.quatScale[i].quat);
 		}
 	}
 
@@ -552,7 +567,7 @@ ROJO_TEST(RojoModelsDrawAsOneMergedModel)
 		ROJO_ASSERT(!expected.empty() && !actual.empty());
 #ifndef MSPLAT_ROJO_NULL
 		ROJO_ASSERT(NotBackground(expected) > 2000);
-		ROJO_ASSERT(SameMergedImage(actual, expected, name));
+		ROJO_ASSERT(SameMergedImage(actual, expected, name, settings.technique));
 #endif
 	}
 	return true;

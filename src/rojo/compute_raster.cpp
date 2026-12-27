@@ -21,16 +21,17 @@ constexpr uint32_t kScheduleBins = 256;        // Log-linear splat-count bins in
 struct alignas(16) PreprocessRoot
 {
 	Addr     positions;
-	Addr     covariances;
+	Addr     quatScale;
 	Addr     colors;
 	Addr     shRest;
-	Addr     meshIndices;
 	Addr     modelMatrices;
 	Addr     gaussians;
 	Addr     pairs;
 	Addr     counter;
 	uint32_t splatCount;
 	uint32_t capacity;
+	uint32_t enableSplatFilter;
+	uint32_t depthBits;
 	float    view[16];
 	float    projection[16];
 	float    cameraPos[4];
@@ -40,18 +41,17 @@ struct alignas(16) PreprocessRoot
 	float    splatScale;
 	float    alphaCullThreshold;
 	float    maxSplatRadius;
-	uint32_t enableSplatFilter;
-	uint32_t depthBits;
 	float    depthScale;
+	uint32_t pad[2] = {};
 };
 static_assert(sizeof(PreprocessRoot) == 272);
-static_assert(offsetof(PreprocessRoot, splatCount) == 72);
+static_assert(offsetof(PreprocessRoot, splatCount) == 64);
+static_assert(offsetof(PreprocessRoot, enableSplatFilter) == 72);
+static_assert(offsetof(PreprocessRoot, depthBits) == 76);
 static_assert(offsetof(PreprocessRoot, view) == 80);
 static_assert(offsetof(PreprocessRoot, cameraPos) == 208);
 static_assert(offsetof(PreprocessRoot, tileCount) == 240);
-static_assert(offsetof(PreprocessRoot, enableSplatFilter) == 260);
-static_assert(offsetof(PreprocessRoot, depthBits) == 264);
-static_assert(offsetof(PreprocessRoot, depthScale) == 268);
+static_assert(offsetof(PreprocessRoot, depthScale) == 260);
 
 // Matches InstanceArgsRoot in shaders/slang/ComputeRaster.slang.
 struct alignas(16) InstanceArgsRoot
@@ -527,22 +527,21 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 
 	PreprocessRoot root{
 	    .positions          = inputs.positions,
-	    .covariances        = inputs.covariances,
+	    .quatScale          = inputs.quatScale,
 	    .colors             = inputs.colors,
 	    .shRest             = inputs.shRest,
-	    .meshIndices        = inputs.meshIndices,
 	    .modelMatrices      = inputs.modelMatrices,
 	    .gaussians          = device.address(outputs.gaussians),
 	    .pairs              = device.address(outputs.pairs),
 	    .counter            = device.address(outputs.counter),
 	    .splatCount         = inputs.count,
 	    .capacity           = outputs.capacity,
+	    .enableSplatFilter  = frame.enableSplatFilter,
+	    .depthBits          = depthBits,
 	    .tileCount          = {tilesX, tilesY},
 	    .splatScale         = frame.splatScale,
 	    .alphaCullThreshold = frame.alphaCullThreshold,
 	    .maxSplatRadius     = frame.maxSplatRadius,
-	    .enableSplatFilter  = frame.enableSplatFilter,
-	    .depthBits          = depthBits,
 	    .depthScale         = kDepthScale};
 	std::memcpy(root.view, frame.view, sizeof(root.view));
 	std::memcpy(root.projection, frame.projection, sizeof(root.projection));

@@ -1,6 +1,7 @@
 // Precompute, sort and draw chained on one command list by SplatRenderer.
 
 #include "splat_renderer.h"
+#include "splat_scene.h"
 #include "splat_types.h"
 #include "test_support.h"
 #include <algorithm>
@@ -84,18 +85,23 @@ std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &spla
 	Fence          fence    = device.createFence(0, "chain").value();
 	Texture        target   = device.createTexture({.format = Format::RGBA8Unorm, .extent = {kSize, kSize, 1}, .usage = TextureUsage::RenderTarget, .label = "target"}).value();
 
-	std::vector<glm::vec4>  positions, covariances;
-	std::vector<glm::uvec2> colors;
+	std::vector<msplat::rojo::PackedPosition>  positions;
+	std::vector<msplat::rojo::PackedQuatScale> quatScale;
+	std::vector<glm::uvec2>                    colors;
+	positions.reserve(count);
+	quatScale.reserve(count);
+	colors.reserve(count);
 	for (const Splat &splat : splats)
 	{
-		const float variance = splat.sigma * splat.sigma;
-		positions.emplace_back(splat.position, 0.0f);
-		covariances.emplace_back(variance, 0.0f, 0.0f, 0.0f);
-		covariances.emplace_back(variance, 0.0f, variance, 0.0f);
+		positions.push_back(msplat::rojo::PackedPosition{
+		    splat.position.x,
+		    splat.position.y,
+		    splat.position.z,
+		    msplat::rojo::PackOpacityMesh(splat.color.a, 0)});
+		quatScale.push_back(msplat::rojo::PackQuatScale({splat.sigma, splat.sigma, splat.sigma}, {1.0f, 0.0f, 0.0f, 0.0f}));
 		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
 	}
-	const std::vector<uint32_t> meshIndices(count, 0);
-	const std::array            modelMatrices{glm::mat4(1.0f)};
+	const std::array modelMatrices{glm::mat4(1.0f)};
 
 	std::vector<Buffer> buffers;
 	const auto          upload = [&](const auto &data) {
@@ -104,9 +110,8 @@ std::vector<FrameResult> RunChain(Device &device, const std::vector<Splat> &spla
 		return device.address(buffers.back());
 	};
 	const SplatInputs inputs{.positions     = upload(positions),
-	                         .covariances   = upload(covariances),
+	                         .quatScale     = upload(quatScale),
 	                         .colors        = upload(colors),
-	                         .meshIndices   = upload(meshIndices),
 	                         .modelMatrices = upload(modelMatrices),
 	                         .count         = count};
 

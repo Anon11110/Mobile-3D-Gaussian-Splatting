@@ -4,20 +4,21 @@
 import RojoRHI;
 
 // Matches PrecomputeRoot in src/rojo/splat_precompute.cpp. ComputeRaster.slang fills in the fields that the
-// functions below read: covariances, shRest, viewport, focal and enableSplatFilter.
+// functions below read: quatScale, shRest, viewport, focal and enableSplatFilter.
 struct PrecomputeRoot
 {
-    rojoRHI::Addr positions;
-    rojoRHI::Addr covariances;   // 2 float4 per splat
+    rojoRHI::Addr positions;     // uint4 per splat: float3 pos + (half opacity | uint16 meshIndex)
+    rojoRHI::Addr quatScale;     // uint4 per splat: float3 scale + uint32 smallest-three unit quat
     rojoRHI::Addr colors;        // uint2 per splat: half RGBA
     rojoRHI::Addr shRest;        // MXINT8 AoSoA-32 blocks: per-row int8 values + signed int8 base-2 exponents
-    rojoRHI::Addr meshIndices;
     rojoRHI::Addr modelMatrices; // 4 float4 columns per mesh
     rojoRHI::Addr rasterSplats;
     rojoRHI::Addr pairs;
     rojoRHI::Addr count;
     uint splatCount;
     uint sortAscending;          // 0 = far-to-near, 1 = near-to-far
+    uint pad0;
+    uint pad1;
     float4 view0;                // Matrix columns
     float4 view1;
     float4 view2;
@@ -55,6 +56,7 @@ static const float SH_C3_5 = 1.445305721320277;
 static const float SH_C3_6 = -0.5900435899266435;
 
 static const uint SH_ROW_WORDS = 8; // 32 signed int8 lanes packed 4 per uint32 word
+static const float QUAT_INV_SCALE = 0.0013837706101342848; // 1.0 / (sqrt(2.0) * 511.0)
 
 // Halves are converted with unpackHalf2x16ToFloat and packHalf2x16, not f16tof32 and f32tof16: on Vulkan those two
 // need a device feature, shaderFloat16, that these do without.
@@ -94,8 +96,37 @@ struct Covariance2D
     float alphaScale; // Determinant-based anti-aliasing compensation
 };
 
-// Projects the 3D covariance to 2D with Mip-Splat anti-aliasing.
-Covariance2D projectCovariance3D(PrecomputeRoot root, float4x4 view, float3x3 cov3D, float3 viewPos)
+// Unpacks a smallest-three unit quaternion (x, y, z, w) from a 32-bit word.
+float4 unpackQuatSmallestThree(uint packed)
+{
+    uint largest = packed >> 30;
+    float a = float(int(packed & 0x3FFu) - 511) * QUAT_INV_SCALE;
+    float b = float(int((packed >> 10) & 0x3FFu) - 511) * QUAT_INV_SCALE;
+    float c = float(int((packed >> 20) & 0x3FFu) - 511) * QUAT_INV_SCALE;
+    float d = sqrt(max(0.0, 1.0 - (a * a + b * b + c * c)));
+    if (largest == 0u) return float4(d, a, b, c);
+    if (largest == 1u) return float4(a, d, b, c);
+    if (largest == 2u) return float4(a, b, d, c);
+    return float4(a, b, c, d);
+}
+
+// Row-major rotation matrix matching engine::ComputeCovariance3D for unit quaternion (x, y, z, w).
+float3x3 quatToMatrix(float4 q)
+{
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    return float3x3(
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),
+        2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+        2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy)
+    );
+}
+
+// Factored 2x3 projection of a 3D Gaussian (scale, unit quat) in model space to 2D pixel covariance
+// with Mip-Splat anti-aliasing: K = ((J * W) * modelRS) * R * diag(scale), cov2D = K * K^T.
+Covariance2D projectQuatScaleToCov2D(PrecomputeRoot root, float4x4 view, float3x3 modelRS, float3 scale, float4 quat, float3 viewPos)
 {
     float rz = 1.0 / viewPos.z;
     float fx = root.focal.x;
@@ -105,21 +136,22 @@ Covariance2D projectCovariance3D(PrecomputeRoot root, float4x4 view, float3x3 co
     float2 lim = 1.3 * 0.5 * root.viewport / abs(root.focal);
     float  tx  = clamp(viewPos.x * rz, -lim.x, lim.x);
     float  ty  = clamp(viewPos.y * rz, -lim.y, lim.y);
-    // Jacobian of the pixel projection, negated: the sign cancels in J T J^T
-    float3x3 J = float3x3(
-        fx * rz, 0.0,     -fx * rz * tx,
-        0.0,     fy * rz, -fy * rz * ty,
-        0.0,     0.0,     0.0
-    );
 
-    float3x3 W = float3x3(view[0].xyz, view[1].xyz, view[2].xyz);
-    float3x3 T = mul(mul(W, cov3D), transpose(W));
-    float3x3 cov2Dm = mul(mul(J, T), transpose(J));
+    // Non-zero rows of J * W (negated Jacobian; sign cancels in K * K^T)
+    float3 jw0 = (fx * rz) * (view[0].xyz - tx * view[2].xyz);
+    float3 jw1 = (fy * rz) * (view[1].xyz - ty * view[2].xyz);
 
-    // Before blur
-    float a = cov2Dm[0][0];
-    float b = cov2Dm[0][1];
-    float c = cov2Dm[1][1];
+    // P = (J * W) * modelRS, K = P * R * diag(scale)
+    float3 p0 = mul(jw0, modelRS);
+    float3 p1 = mul(jw1, modelRS);
+    float3x3 R = quatToMatrix(quat);
+    float3 k0 = mul(p0, R) * scale;
+    float3 k1 = mul(p1, R) * scale;
+
+    // Before blur (guaranteed PSD by Cauchy-Schwarz)
+    float a = dot(k0, k0);
+    float b = dot(k0, k1);
+    float c = dot(k1, k1);
 
     // After blur
     float aBlur = a;
@@ -248,14 +280,9 @@ float3 computeSH<let shDegree : int>(PrecomputeRoot root, uint splatIndex, float
     return max(result, float3(0.0, 0.0, 0.0));
 }
 
-float3x3 getCovariance3D(PrecomputeRoot root, uint splatIndex)
+void loadQuatScale(rojoRHI::Addr quatScaleAddr, uint splatIndex, out float3 scale, out float4 quat)
 {
-    float3 upper = rojoRHI::load<float4>(root.covariances, splatIndex * 2).xyz;     // M11, M12, M13
-    float3 lower = rojoRHI::load<float4>(root.covariances, splatIndex * 2 + 1).xyz; // M22, M23, M33
-
-    return float3x3(
-        upper.x, upper.y, upper.z,
-        upper.y, lower.x, lower.y,
-        upper.z, lower.y, lower.z
-    );
+    uint4 raw = rojoRHI::load<uint4>(quatScaleAddr, splatIndex);
+    scale = asfloat(raw.xyz);
+    quat = unpackQuatSmallestThree(raw.w);
 }

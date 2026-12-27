@@ -117,16 +117,16 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
 {
     result = {};
 
-    // Check raw opacity before loading positions, covariances or SH coefficients
-    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
-    float2 ba = unpackHalf2x16ToFloat(colorPacked.y);
-    if (!(ba.y >= root.alphaCullThreshold))
+    // Load position, raw opacity and mesh index in one 16-byte uint4 load (asuint/asfloat avoids float-register NaN/FTZ hazards).
+    uint4 posRaw = rojoRHI::load<uint4>(root.positions, splatIndex);
+    float rawAlpha = halfLo(posRaw.w & 0xFFFFu);
+    if (!(rawAlpha >= root.alphaCullThreshold))
     {
         return false;
     }
 
-    float3 localCenter = rojoRHI::load<float4>(root.positions, splatIndex).xyz;
-    uint meshColumn = rojoRHI::load<uint>(root.meshIndices, splatIndex) * 4;
+    float3 localCenter = asfloat(posRaw.xyz);
+    uint meshColumn = (posRaw.w >> 16) * 4u;
     float4x4 modelMat = matrixFromColumns(
         rojoRHI::load<float4>(root.modelMatrices, meshColumn + 0),
         rojoRHI::load<float4>(root.modelMatrices, meshColumn + 1),
@@ -142,7 +142,7 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Conservative frustum cull using the capped maximum radius before touching 3D covariance or SH
+    // Conservative frustum cull using the capped maximum radius before touching quatScale, colors or SH
     float4x4 projection = matrixFromColumns(root.projection0, root.projection1, root.projection2, root.projection3);
     float4 centerClip = mul(projection, viewPos4);
     float2 centerNDC = centerClip.xy / centerClip.w;
@@ -151,13 +151,13 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Covariance in world space and 2D projection
-    float3x3 cov3D = getCovariance3D(root, splatIndex);
+    // Factored 2x3 projection from compact 16-byte (scale, smallest-three quat)
+    float3 scale;
+    float4 quat;
+    loadQuatScale(root.quatScale, splatIndex, scale, quat);
     float3x3 modelRS = float3x3(modelMat[0].xyz, modelMat[1].xyz, modelMat[2].xyz);
-    cov3D = mul(mul(modelRS, cov3D), transpose(modelRS));
-
-    Covariance2D projected = projectCovariance3D(root, view, cov3D, viewPos);
-    float effectiveAlpha = ba.y * projected.alphaScale;
+    Covariance2D projected = projectQuatScaleToCov2D(root, view, modelRS, scale, quat, viewPos);
+    float effectiveAlpha = rawAlpha * projected.alphaScale;
     if (!(effectiveAlpha >= root.alphaCullThreshold))
     {
         return false;
@@ -170,7 +170,7 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Tight frustum cull with the opacity-adaptive radius (0.5/255 cutoff) before loading SH coefficients
+    // Tight frustum cull with the opacity-adaptive radius (0.5/255 cutoff) before loading colors or SH coefficients
     float tOver8 = min(1.0, 0.17328679514 * log2(max(effectiveAlpha * 510.0, 1.0)));
     float shrink = sqrt(tOver8);
     if (isCulledByFrustum(root, centerNDC, radius1 * shrink, radius2 * shrink))
@@ -178,10 +178,11 @@ bool projectSplat<let shDegree : int>(PrecomputeRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Evaluate SH only for splats that survive every culling test
-    float2 rg = unpackHalf2x16ToFloat(colorPacked.x);
+    // Load DC color and evaluate SH only for splats that survive every culling test
+    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
+    float3 baseRgb = float3(unpackHalf2x16ToFloat(colorPacked.x), halfLo(colorPacked.y));
     float3 viewDir = normalize(root.cameraPos.xyz - center);
-    float3 rgb = computeSH<shDegree>(root, splatIndex, viewDir, float3(rg, ba.x));
+    float3 rgb = computeSH<shDegree>(root, splatIndex, viewDir, baseRgb);
 
     // NDC basis vectors at canonical sqrt(8)*sigma; the vertex shader applies the opacity-adaptive shrink
     float2 basis1 = radius1 * axis1;

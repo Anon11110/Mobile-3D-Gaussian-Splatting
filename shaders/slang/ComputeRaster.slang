@@ -64,17 +64,18 @@ struct TileBounds
 // Matches PreprocessRoot in src/rojo/compute_raster.cpp.
 struct PreprocessRoot
 {
-    rojoRHI::Addr positions;
-    rojoRHI::Addr covariances;   // 2 float4 per splat
+    rojoRHI::Addr positions;     // uint4 per splat: float3 pos + (half opacity | uint16 meshIndex)
+    rojoRHI::Addr quatScale;     // uint4 per splat: float3 scale + uint32 smallest-three unit quat
     rojoRHI::Addr colors;        // uint2 per splat: half RGBA
     rojoRHI::Addr shRest;        // MXINT8 AoSoA-32 blocks per 32 splats
-    rojoRHI::Addr meshIndices;
     rojoRHI::Addr modelMatrices; // 4 float4 columns per mesh
     rojoRHI::Addr gaussians;     // Gaussian2D per splat
     rojoRHI::Addr pairs;         // uint2((tile << depthBits) | quantizedDepth, splatIndex) per instance
     rojoRHI::Addr counter;       // One uint: instances of the frame, which can exceed the capacity
     uint splatCount;
     uint capacity;               // Room for instances
+    uint enableSplatFilter;
+    uint depthBits;              // Low bits of the sort key holding quantized depth
     float4 view0;                // Matrix columns
     float4 view1;
     float4 view2;
@@ -90,16 +91,16 @@ struct PreprocessRoot
     float splatScale;
     float alphaCullThreshold;
     float maxSplatRadius;
-    uint enableSplatFilter;
-    uint depthBits;              // Low bits of the sort key holding quantized depth
     float depthScale;            // Monotonic depth mapping scale: q = z / (z + depthScale)
+    uint pad0;
+    uint pad1;
 };
 
 // What the functions shared with the precompute pass read.
 PrecomputeRoot sharedSettings(PreprocessRoot root)
 {
     PrecomputeRoot settings = {};
-    settings.covariances = root.covariances;
+    settings.quatScale = root.quatScale;
     settings.shRest = root.shRest;
     settings.viewport = root.viewport;
     settings.focal = root.focal;
@@ -323,16 +324,16 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
     bounds = {};
     depth = 0.0;
 
-    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
-    float4 baseColor = float4(halfLo(colorPacked.x), halfHi(colorPacked.x), halfLo(colorPacked.y), halfHi(colorPacked.y));
-    float opacity = baseColor.a;
+    // Load position, raw opacity and mesh index in one 16-byte uint4 load (avoids float-register NaN/FTZ hazards).
+    uint4 posRaw = rojoRHI::load<uint4>(root.positions, splatIndex);
+    float opacity = halfLo(posRaw.w & 0xFFFFu);
     if (!(opacity >= root.alphaCullThreshold))
     {
         return false;
     }
 
-    float3 localCenter = rojoRHI::load<float4>(root.positions, splatIndex).xyz;
-    uint meshColumn = rojoRHI::load<uint>(root.meshIndices, splatIndex) * 4;
+    float3 localCenter = asfloat(posRaw.xyz);
+    uint meshColumn = (posRaw.w >> 16) * 4u;
     float4x4 modelMat = matrixFromColumns(
         rojoRHI::load<float4>(root.modelMatrices, meshColumn + 0),
         rojoRHI::load<float4>(root.modelMatrices, meshColumn + 1),
@@ -358,10 +359,17 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
         return false;
     }
 
+    float3 scale;
+    float4 quat;
+    loadQuatScale(root.quatScale, splatIndex, scale, quat);
+    if (!isFiniteBits(scale.x) || !isFiniteBits(scale.y) || !isFiniteBits(scale.z))
+    {
+        return false;
+    }
+
     PrecomputeRoot settings = sharedSettings(root);
     float3x3 modelRS = float3x3(modelMat[0].xyz, modelMat[1].xyz, modelMat[2].xyz);
-    float3x3 cov3D = mul(mul(modelRS, getCovariance3D(settings, splatIndex)), transpose(modelRS));
-    Covariance2D projected = projectCovariance3D(settings, view, cov3D, viewPos);
+    Covariance2D projected = projectQuatScaleToCov2D(settings, view, modelRS, scale, quat, viewPos);
     opacity *= projected.alphaScale;
     if (!(opacity >= root.alphaCullThreshold))
     {
@@ -431,9 +439,12 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
         factor *= MAX_HALF / largest;
     }
 
+    // Load DC color and evaluate SH only for splats that overlap at least one tile
+    uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
+    float3 baseRgb = float3(unpackHalf2x16ToFloat(colorPacked.x), halfLo(colorPacked.y));
     float log2Opacity = log2(opacity);
     float3 viewDir = normalize(root.cameraPos.xyz - center);
-    float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseColor.rgb);
+    float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseRgb);
 
     result.screenPos = screenPos;
     result.factorXY = packHalf2x16(factor.xy);

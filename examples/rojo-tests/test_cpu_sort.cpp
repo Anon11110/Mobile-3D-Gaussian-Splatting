@@ -688,7 +688,7 @@ ROJO_TEST(CpuSortTakesNoSplats)
 	const SplatPositions            positions;
 	const msplat::rojo::SplatFrame  frame = msplat::rojo::MakeSplatFrame(math::Identity(), math::Identity(), math::vec3(0.0f), kSmall);
 	Buffer                          input = device.createBuffer({.size = 64, .label = "no splats"}).value();
-	const msplat::rojo::SplatInputs inputs{.positions = device.address(input), .covariances = device.address(input), .colors = device.address(input), .meshIndices = device.address(input), .modelMatrices = device.address(input)};
+	const msplat::rojo::SplatInputs inputs{.positions = device.address(input), .quatScale = device.address(input), .colors = device.address(input), .modelMatrices = device.address(input)};
 	for (uint64_t value = 1; value <= 2; ++value)
 	{
 		ROJO_ASSERT(renderer.Resize(device, kSmall, Cpu(value == 1), &positions).has_value());

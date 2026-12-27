@@ -26,6 +26,41 @@ struct SplatModel
 constexpr uint32_t kShBlockSplats   = 32;
 constexpr uint32_t kShRowWords      = kShBlockSplats / 4;        // 8 uint32 words (32 signed int8 lanes) per row
 constexpr uint32_t kMortonMinSplats = 64;                        // Reorder models with at least two full SH blocks
+constexpr uint32_t kMaxModels       = 65536;                     // Mesh index packed into high 16 bits of PackedPosition::opacityMesh
+
+// Mirrors uint4 position records read by SplatPrecompute.slang and ComputeRaster.slang.
+struct PackedPosition
+{
+	float    x;
+	float    y;
+	float    z;
+	uint32_t opacityMesh;        // Low 16 bits: half(baseOpacity), high 16 bits: uint16(meshIndex)
+};
+static_assert(sizeof(PackedPosition) == 16);
+
+// Mirrors uint4 quatScale records read by SplatProjection.slang.
+struct PackedQuatScale
+{
+	float    scaleX;
+	float    scaleY;
+	float    scaleZ;
+	uint32_t quat;        // Smallest-three unit quaternion: [31:30]=largestIdx, [29:20]=u2, [19:10]=u1, [9:0]=u0
+};
+static_assert(sizeof(PackedQuatScale) == 16);
+
+// Converts float32 to IEEE-754 binary16 (round towards zero, preserving quiet NaN as 0x7E00).
+uint16_t FloatToHalf(float value);
+
+// Packs base opacity (half in low 16 bits) and mesh index (uint16 in high 16 bits) into PackedPosition::opacityMesh.
+uint32_t PackOpacityMesh(float opacity, uint32_t meshIndex);
+
+// Encodes/decodes a unit quaternion (x, y, z, w) in smallest-three 2+3x10-bit format (~0.06 deg RMS, identity exact).
+uint32_t   PackQuatSmallestThree(const math::vec4 &rotation);
+math::vec4 UnpackQuatSmallestThree(uint32_t packed);
+
+// Packs linear scale and (unnormalized) quaternion (x, y, z, w) into 16 B. Non-finite or zero-length rotations
+// mark scaleX as NaN so the GPU preprocess culls the splat cleanly.
+PackedQuatScale PackQuatScale(const math::vec3 &scale, const math::vec4 &rotation);
 
 // Scalar SH-rest rows (3 channels per coefficient) for SH degrees 0..3: 0, 9, 24, 45.
 constexpr uint32_t ShRestRowCount(uint32_t shDegree)
@@ -71,14 +106,13 @@ float UnpackShRestMxInt8(std::span<const uint32_t> shRest, uint32_t shDegree, ui
 // reordered independently by 63-bit Morton code).
 struct PackedSplats
 {
-	std::vector<float>    positions;            // 4 per splat
-	std::vector<float>    covariances;          // 8 per splat
-	std::vector<uint32_t> colors;               // 2 per splat
-	std::vector<uint32_t> shRest;               // MXINT8 AoSoA-32 blocks; empty when no model has SH coefficients
-	std::vector<uint32_t> meshIndices;          // 1 per splat: its model
-	std::vector<uint32_t> sourceIndices;        // 1 per splat: source index inside its model
-	std::vector<float>    modelMatrices;        // 16 per model, column-major
-	uint32_t              shDegree = 0;         // Highest SH degree across models (0..3)
+	std::vector<PackedPosition>  positions;            // 16 B per splat: xyz + (half opacity | uint16 meshIndex)
+	std::vector<PackedQuatScale> quatScale;            // 16 B per splat: float3 scale + uint32 smallest-three quat
+	std::vector<uint32_t>        colors;               // 2 per splat: half RGBA
+	std::vector<uint32_t>        shRest;               // MXINT8 AoSoA-32 blocks; empty when no model has SH coefficients
+	std::vector<uint32_t>        sourceIndices;        // 1 per splat: source index inside its model
+	std::vector<float>           modelMatrices;        // 16 per model, column-major
+	uint32_t                     shDegree = 0;         // Highest SH degree across models (0..3)
 };
 
 // A model without SH coefficients among models with them gets zeros.
@@ -126,7 +160,7 @@ class SplatScene
 	}
 
   private:
-	std::array<rojoRHI::Buffer, 5> m_buffers;
+	std::array<rojoRHI::Buffer, 4> m_buffers;
 	SplatInputs                    m_inputs{};        // Without the model matrices
 	std::vector<float>             m_modelMatrices;
 	std::vector<uint32_t>          m_firstSplat;           // Of each model

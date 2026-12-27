@@ -70,7 +70,8 @@ SplatFrame MakeFrame()
 struct Splat
 {
 	glm::vec3                        viewPosition;        // Where the splat should end up in view space
-	glm::mat3                        covariance;          // In mesh space
+	glm::vec3                        scale{1.0f};         // Linear scale in mesh space
+	glm::quat                        rotation{1.0f, 0.0f, 0.0f, 0.0f};
 	glm::vec4                        color;
 	std::array<glm::vec3, kShCoeffs> sh{};
 	uint32_t                         mesh = 0;
@@ -79,12 +80,11 @@ struct Splat
 // The input buffers, in the layout the renderer uploads.
 struct Scene
 {
-	std::vector<glm::vec4>  positions;
-	std::vector<glm::vec4>  covariances;
-	std::vector<glm::uvec2> colors;
-	std::vector<float>      shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
-	std::vector<uint32_t>   meshIndices;
-	std::vector<glm::mat4>  modelMatrices;
+	std::vector<msplat::rojo::PackedPosition>  positions;
+	std::vector<msplat::rojo::PackedQuatScale> quatScale;
+	std::vector<glm::uvec2>                    colors;
+	std::vector<float>                         shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
+	std::vector<glm::mat4>                     modelMatrices;
 
 	std::vector<uint32_t> PackSh(uint32_t shDegree) const
 	{
@@ -109,11 +109,11 @@ struct Scene
 	void Add(const Splat &splat)
 	{
 		const glm::mat4 toMesh = glm::inverse(ViewMatrix() * modelMatrices[splat.mesh]);
-		positions.emplace_back(glm::vec3(toMesh * glm::vec4(splat.viewPosition, 1.0f)), 0.0f);
-		const glm::mat3 &c = splat.covariance;
-		covariances.emplace_back(c[0][0], c[1][0], c[2][0], 0.0f);
-		covariances.emplace_back(c[1][1], c[2][1], c[2][2], 0.0f);
-		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
+		const glm::vec3 local(toMesh * glm::vec4(splat.viewPosition, 1.0f));
+		const uint32_t  colorBA = glm::packHalf2x16({splat.color.b, splat.color.a});
+		positions.push_back({local.x, local.y, local.z, (colorBA >> 16) | ((splat.mesh & 0xFFFFu) << 16)});
+		quatScale.push_back(msplat::rojo::PackQuatScale(splat.scale, {splat.rotation.x, splat.rotation.y, splat.rotation.z, splat.rotation.w}));
+		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), colorBA);
 
 		for (int channel = 0; channel < 3; ++channel)
 		{
@@ -122,7 +122,6 @@ struct Scene
 				shRestFloat.push_back(splat.sh[i][channel]);
 			}
 		}
-		meshIndices.push_back(splat.mesh);
 	}
 };
 
@@ -151,9 +150,8 @@ class SplatSource
 		Splat splat;
 		splat.viewPosition = ViewPosition({Uniform(-0.7f, 0.7f), Uniform(-0.7f, 0.7f)}, depth);
 
-		const glm::quat rotation = glm::normalize(glm::quat(Uniform(-1, 1), Uniform(-1, 1), Uniform(-1, 1), Uniform(-1, 1)));
-		const glm::mat3 basis    = glm::mat3_cast(rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), {Uniform(0.03f, 0.2f), Uniform(0.03f, 0.2f), Uniform(0.03f, 0.2f)}));
-		splat.covariance         = basis * glm::transpose(basis);
+		splat.rotation = glm::normalize(glm::quat(Uniform(-1, 1), Uniform(-1, 1), Uniform(-1, 1), Uniform(-1, 1)));
+		splat.scale    = {Uniform(0.03f, 0.2f), Uniform(0.03f, 0.2f), Uniform(0.03f, 0.2f)};
 
 		splat.color = {Uniform(0, 1), Uniform(0, 1), Uniform(0, 1), Uniform(0.2f, 1)};
 		for (glm::vec3 &coefficient : splat.sh)
@@ -242,23 +240,27 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 {
 	const glm::dmat4 view(glm::make_mat4(frame.view));
 	const glm::dmat4 projection(glm::make_mat4(frame.projection));
-	const glm::dmat4 model(scene.modelMatrices[scene.meshIndices[index]]);
+	const auto      &pos = scene.positions[index];
+	const glm::dmat4 model(scene.modelMatrices[pos.opacityMesh >> 16]);
 
-	const glm::dvec4 world        = model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0);
+	const glm::dvec4 world        = model * glm::dvec4(double(pos.x), double(pos.y), double(pos.z), 1.0);
 	const glm::dvec4 viewPosition = view * world;
 	const glm::vec2  rg           = glm::unpackHalf2x16(scene.colors[index].x);
 	const glm::vec2  ba           = glm::unpackHalf2x16(scene.colors[index].y);
-	if (ba.y < frame.alphaCullThreshold || viewPosition.z > -0.1)
+	const double     rawAlpha     = glm::unpackHalf2x16(pos.opacityMesh & 0xFFFFu).x;
+	if (rawAlpha < frame.alphaCullThreshold || viewPosition.z > -0.1)
 	{
 		return std::nullopt;
 	}
 
-	// Covariance from mesh space to view space, then to the screen
-	const glm::dvec3 upper(scene.covariances[index * 2]);
-	const glm::dvec3 lower(scene.covariances[index * 2 + 1]);
-	const glm::dmat3 mesh(upper.x, upper.y, upper.z, upper.y, lower.x, lower.y, upper.z, lower.y, lower.z);
-	const glm::dmat3 toView  = glm::dmat3(view) * glm::dmat3(model);
-	const glm::dmat3 rotated = toView * mesh * glm::transpose(toView);
+	// Covariance from mesh space (unpacked compact quatScale) to view space, then to the screen
+	const auto      &qs = scene.quatScale[index];
+	const glm::vec4  q  = msplat::rojo::UnpackQuatSmallestThree(qs.quat);
+	const glm::dquat dq(q.w, q.x, q.y, q.z);
+	const glm::dmat3 rotScale = glm::mat3_cast(dq) * glm::dmat3(glm::dvec3(qs.scaleX, 0.0, 0.0), glm::dvec3(0.0, qs.scaleY, 0.0), glm::dvec3(0.0, 0.0, qs.scaleZ));
+	const glm::dmat3 mesh     = rotScale * glm::transpose(rotScale);
+	const glm::dmat3 toView   = glm::dmat3(view) * glm::dmat3(model);
+	const glm::dmat3 rotated  = toView * mesh * glm::transpose(toView);
 
 	const glm::dmat3x2 jacobian = ScreenJacobian(frame, glm::dvec3(viewPosition));
 	const glm::dmat2   screen   = jacobian * rotated * glm::transpose(jacobian);
@@ -414,10 +416,9 @@ std::vector<Output> RunOnGpu(Device &device, const Scene &scene, const SplatFram
 					return device.address(buffer);
 				};
 				inputs = {.positions     = input(scene.positions),
-				          .covariances   = input(scene.covariances),
+				          .quatScale     = input(scene.quatScale),
 				          .colors        = input(scene.colors),
 				          .shRest        = {},
-				          .meshIndices   = input(scene.meshIndices),
 				          .modelMatrices = input(scene.modelMatrices),
 				          .count         = std::min(schedule.drawn, scene.Count()),
 				          .shDegree      = shDegree};
@@ -617,7 +618,7 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 				splat.viewPosition = SplatSource::ViewPosition(side * 1.6f, depth);
 				break;
 			case 4:        // Degenerate ellipse
-				splat.covariance = glm::mat3(0.0f);
+				splat.scale = glm::vec3(0.0f);
 				break;
 			case 5:        // Alpha exactly at the threshold stays
 				splat.color.a = 0.5f;
@@ -643,7 +644,8 @@ ROJO_TEST(SplatPrecomputeCullsInvisibleSplats)
 	Splat wide        = source.Visible(1.5f);
 	wide.color.a      = 0.75f;
 	wide.viewPosition = SplatSource::ViewPosition({1.35f, 0.0f}, 1.5f);
-	wide.covariance   = glm::mat3(glm::scale(glm::mat4(1.0f), {0.09f, 0.01f, 0.04f}));        // Not round, so its axes are defined
+	wide.scale        = {0.3f, 0.1f, 0.2f};        // Not round, so its axes are defined
+	wide.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
 	wide.mesh         = 0;
 	scene.Add(wide);
 	visible += 2;
@@ -692,7 +694,8 @@ ROJO_TEST(SplatPrecomputeCullsSplatsDimmedByFilter)
 	// Tiny sigma -> detOrig << detBlur -> alphaScale << 1 -> effectiveAlpha < 0.05 (culled)
 	Splat tiny        = source.Visible(5.0f);
 	tiny.viewPosition = {0.0f, 0.0f, -5.0f};
-	tiny.covariance   = glm::mat3(1e-8f);
+	tiny.scale        = glm::vec3(1e-4f);
+	tiny.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
 	tiny.color.a      = 0.1f;
 	tiny.mesh         = 0;
 	scene.Add(tiny);
@@ -700,7 +703,8 @@ ROJO_TEST(SplatPrecomputeCullsSplatsDimmedByFilter)
 	// Large sigma -> alphaScale ~= 1 -> effectiveAlpha ~= 0.1 >= 0.05 (kept)
 	Splat large        = source.Visible(4.0f);
 	large.viewPosition = {0.0f, 0.0f, -4.0f};
-	large.covariance   = glm::mat3(0.04f);
+	large.scale        = glm::vec3(0.2f);
+	large.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
 	large.color.a      = 0.1f;
 	large.mesh         = 0;
 	scene.Add(large);
@@ -730,12 +734,11 @@ ROJO_TEST(SplatPrecomputeProjectsOffAxisSplatsWithPerspective)
 	SplatSource source(7);
 	float       depth = 3.0f;
 	const auto  add   = [&](glm::vec2 ndc, glm::vec3 sigma, std::optional<uint32_t> mesh) {
-		Splat splat              = source.Visible(depth);
-		splat.viewPosition       = SplatSource::ViewPosition(ndc, depth);
-		const glm::quat rotation = glm::normalize(glm::quat(source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1)));
-		const glm::mat3 basis    = glm::mat3_cast(rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), sigma * depth));
-		splat.covariance         = basis * glm::transpose(basis);
-		splat.mesh               = mesh.value_or(splat.mesh);
+		Splat splat        = source.Visible(depth);
+		splat.viewPosition = SplatSource::ViewPosition(ndc, depth);
+		splat.rotation     = glm::normalize(glm::quat(source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1), source.Uniform(-1, 1)));
+		splat.scale        = sigma * depth;
+		splat.mesh         = mesh.value_or(splat.mesh);
 		scene.Add(splat);
 		depth += 0.05f;
 	};
@@ -815,7 +818,8 @@ ROJO_TEST(SplatPrecomputeStretchesAnOffAxisSphereAwayFromTheCentre)
 		const float depth  = 4.0f + static_cast<float>(i);
 		Splat       splat  = source.Visible(depth);
 		splat.viewPosition = glm::vec3(tangents[i] * depth, -depth);
-		splat.covariance   = glm::mat3(kSigma * kSigma);
+		splat.scale        = glm::vec3(kSigma);
+		splat.rotation     = {1.0f, 0.0f, 0.0f, 0.0f};
 		splat.mesh         = 0;        // Its model matrix does not scale
 		scene.Add(splat);
 	}
@@ -1040,8 +1044,9 @@ ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * 256;
 
 #ifdef MSPLAT_ROJO_NULL
-	// The null backend reports the reach of D3D12, 2^29 - 1
-	const uint64_t plain  = 16'777'215;
+	// The null backend reports the D3D12 floor: maxDispatchGroups = 65535 (16,776,960 splats < (2^29 - 1) / 32),
+	// and maxAddrOffset = 2^29 - 1 (11,422,784 SH3 splats at 1,504 B / 32 splats).
+	const uint64_t plain  = 16'776'960;
 	const uint64_t sh3Max = 11'422'784;
 #else
 	const uint64_t bytes  = std::min(limits.maxAddrOffset, limits.maxBufferSize);
@@ -1174,5 +1179,73 @@ ROJO_TEST(SplatPrecomputeWaveCompactionHandlesEmptyAndPartialWaves)
 #ifndef MSPLAT_ROJO_NULL
 	ROJO_ASSERT(Matches(output, expected, frame.sortAscending));
 #endif
+	return true;
+}
+
+// Factored 2x3 projection K = ((J * W) * modelRS) * R * diag(scale) matches full double-precision
+// J * W * modelRS * (R * S^2 * R^T) * modelRS^T * W^T * J^T on anisotropic splats, arbitrary rotations,
+// non-identity model matrices, and extreme scales (both tiny and huge) with and without EWA filtering.
+ROJO_TEST(SplatPrecomputeFactoredProjectionMatchesFullCovariance)
+{
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	for (uint32_t filter : {0u, 1u})
+	{
+		SplatSource              source(1337);
+		Scene                    scene;
+		const std::vector<float> depths = source.Depths(64);
+		for (uint32_t i = 0; i < 64; ++i)
+		{
+			Splat splat = source.Visible(depths[i]);
+			if (i % 8 == 0)
+			{
+				splat.scale = {1e-4f, 0.25f, 2e-4f};        // Needle with tiny scales (no FP16 underflow)
+			}
+			else if (i % 8 == 1)
+			{
+				splat.scale = {0.4f, 0.01f, 0.005f};        // Strongly anisotropic blade
+			}
+			else if (i % 8 == 2)
+			{
+				splat.scale = {15.0f, 0.2f, 0.05f};        // Very large scale (capped at maxSplatRadius)
+			}
+			else
+			{
+				splat.scale = {source.Uniform(0.12f, 0.28f), source.Uniform(0.03f, 0.07f), source.Uniform(0.01f, 0.025f)};
+			}
+			splat.mesh = i % 3;        // Cycles across identity, rotated+scaled, and translated+rotated meshes
+			scene.Add(splat);
+		}
+
+		SplatFrame frame        = MakeFrame();
+		frame.enableSplatFilter = filter;
+		auto expected           = Reference(scene, frame, 0);
+		ROJO_ASSERT(!expected.empty());
+		const Output output = RunOnGpu(test.device, scene, frame, 0).front();
+#ifndef MSPLAT_ROJO_NULL
+		ROJO_ASSERT_EQ(expected.size(), size_t(output.count));
+		std::sort(expected.begin(), expected.end(), [](const Expected &a, const Expected &b) { return a.depth > b.depth; });
+		std::vector<glm::uvec2> pairs(output.pairs.begin(), output.pairs.begin() + output.count);
+		std::sort(pairs.begin(), pairs.end(), [](const glm::uvec2 &a, const glm::uvec2 &b) { return a.x < b.x; });
+		for (size_t i = 0; i < pairs.size(); ++i)
+		{
+			const Expected    &e      = expected[i];
+			const RasterSplat &s      = output.splats[pairs[i].y];
+			const auto         basis1 = s.UnpackBasis1();
+			const auto         basis2 = s.UnpackBasis2();
+			const auto         color  = s.UnpackColor();
+			for (int k = 0; k < 4; ++k)
+			{
+				ROJO_ASSERT(Near("centre", i, e.centerClip[k], s.centerClip[k], kTolerance * std::max(1.0, std::abs(e.centerClip[k]))));
+				ROJO_ASSERT(Near("color", i, e.color[k], color[k], 5e-3 * std::max(1.0, std::abs(e.color[k]))));
+			}
+			for (int k = 0; k < 2; ++k)
+			{
+				ROJO_ASSERT(Near("basis 1", i, e.basis1[k], basis1[k], 2e-3 * std::max(1e-2, glm::length(e.basis1))));
+				ROJO_ASSERT(Near("basis 2", i, e.basis2[k], basis2[k], 5e-3 * std::max(1e-2, glm::length(e.basis2))));
+			}
+		}
+#endif
+	}
 	return true;
 }

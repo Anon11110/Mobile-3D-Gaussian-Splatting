@@ -10,11 +10,10 @@ namespace msplat::rojo
 // Per-splat inputs, the buffers that SplatScene fills.
 struct SplatInputs
 {
-	rojoRHI::Addr positions;            // float4 per splat
-	rojoRHI::Addr covariances;          // 2 float4 per splat: (M11, M12, M13, 0), (M22, M23, M33, 0)
+	rojoRHI::Addr positions;            // PackedPosition per splat: float3 pos + (half opacity | uint16 meshIndex)
+	rojoRHI::Addr quatScale;            // PackedQuatScale per splat: float3 scale + uint32 smallest-three quat
 	rojoRHI::Addr colors;               // uint2 per splat: half RGBA
-	rojoRHI::Addr shRest;               // 24 uints per splat: half RGB per coefficient; unused when shDegree is 0
-	rojoRHI::Addr meshIndices;          // uint per splat
+	rojoRHI::Addr shRest;               // MXINT8 AoSoA-32 blocks; unused when shDegree is 0
 	rojoRHI::Addr modelMatrices;        // column-major float4x4 per mesh
 	uint32_t      count    = 0;
 	uint32_t      shDegree = 0;        // 0 to 3; higher values count as 3
