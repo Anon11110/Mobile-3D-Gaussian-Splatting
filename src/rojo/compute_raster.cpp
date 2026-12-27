@@ -42,7 +42,8 @@ struct alignas(16) PreprocessRoot
 	float    alphaCullThreshold;
 	float    maxSplatRadius;
 	float    depthScale;
-	uint32_t pad[2] = {};
+	float    shLodPixels = 0.0f;
+	uint32_t pad         = 0;
 };
 static_assert(sizeof(PreprocessRoot) == 272);
 static_assert(offsetof(PreprocessRoot, splatCount) == 64);
@@ -52,6 +53,7 @@ static_assert(offsetof(PreprocessRoot, view) == 80);
 static_assert(offsetof(PreprocessRoot, cameraPos) == 208);
 static_assert(offsetof(PreprocessRoot, tileCount) == 240);
 static_assert(offsetof(PreprocessRoot, depthScale) == 260);
+static_assert(offsetof(PreprocessRoot, shLodPixels) == 264);
 
 // Matches InstanceArgsRoot in shaders/slang/ComputeRaster.slang.
 struct alignas(16) InstanceArgsRoot
@@ -564,7 +566,8 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	    .splatScale         = frame.splatScale,
 	    .alphaCullThreshold = frame.alphaCullThreshold,
 	    .maxSplatRadius     = frame.maxSplatRadius,
-	    .depthScale         = kDepthScale};
+	    .depthScale         = kDepthScale,
+	    .shLodPixels        = frame.shLodPixels};
 	std::memcpy(root.view, frame.view, sizeof(root.view));
 	std::memcpy(root.projection, frame.projection, sizeof(root.projection));
 	std::memcpy(root.cameraPos, frame.cameraPos, sizeof(root.cameraPos));

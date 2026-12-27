@@ -98,7 +98,7 @@ struct PreprocessRoot
     float alphaCullThreshold;
     float maxSplatRadius;
     float depthScale;            // Monotonic depth mapping scale: q = z / (z + depthScale)
-    uint pad0;
+    float shLodPixels;           // Adaptive SH degree LOD threshold in pixels; 0 disables (full SH degree)
     uint pad1;
 };
 
@@ -414,6 +414,82 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     return bounds;
 }
 
+// Evaluates SH up to `effDegree` while indexing the buffer with its true `shDegree` block stride
+// and exponent table offset (avoiding out-of-bounds/misaligned reads when downgrading SH3 to SH1/SH2).
+float3 computeSHWithLod<let shDegree : int>(PrecomputeRoot root, uint splatIndex, float3 dir, float3 baseColor, uint effDegree)
+{
+    if (shDegree == 0 || effDegree == 0u)
+    {
+        return max(baseColor, float3(0.0, 0.0, 0.0));
+    }
+
+    float x = dir.x, y = dir.y, z = dir.z;
+    float3 result = baseColor;
+
+    uint block = splatIndex >> 5;
+    uint lane = splatIndex & 31u;
+    uint laneWord = lane >> 2;
+    uint laneByte = lane & 3u;
+
+    uint numRows = (shDegree == 1) ? 9u : (shDegree == 2) ? 24u : 45u;
+    uint blockWords = (shDegree == 1) ? 80u : (shDegree == 2) ? 200u : 376u;
+    uint blockWordBase = block * blockWords;
+    uint expWordBase = blockWordBase + numRows * SH_ROW_WORDS;
+    uint expUint4Base = expWordBase >> 2;
+
+    uint4 exp0 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 0u);
+    float3 s0 = float3(shScale(exp0.x, 0u), shScale(exp0.x, 1u), shScale(exp0.x, 2u));
+    float3 s1 = float3(shScale(exp0.x, 3u), shScale(exp0.y, 0u), shScale(exp0.y, 1u));
+    float3 s2 = float3(shScale(exp0.y, 2u), shScale(exp0.y, 3u), shScale(exp0.z, 0u));
+
+    result += SH_C1 * (-y * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 0u, s0)
+                       + z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 1u, s1)
+                       - x * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 2u, s2));
+
+    if (shDegree >= 2 && effDegree >= 2u)
+    {
+        uint2 exp1xy = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 2u);
+
+        float3 s3 = float3(shScale(exp0.z, 1u), shScale(exp0.z, 2u), shScale(exp0.z, 3u));
+        float3 s4 = float3(shScale(exp0.w, 0u), shScale(exp0.w, 1u), shScale(exp0.w, 2u));
+        float3 s5 = float3(shScale(exp0.w, 3u), shScale(exp1xy.x, 0u), shScale(exp1xy.x, 1u));
+        float3 s6 = float3(shScale(exp1xy.x, 2u), shScale(exp1xy.x, 3u), shScale(exp1xy.y, 0u));
+        float3 s7 = float3(shScale(exp1xy.y, 1u), shScale(exp1xy.y, 2u), shScale(exp1xy.y, 3u));
+
+        float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
+
+        result += SH_C2_0 * xy * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 3u, s3) +
+                  SH_C2_1 * yz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 4u, s4) +
+                  SH_C2_2 * (2.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 5u, s5) +
+                  SH_C2_3 * xz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 6u, s6) +
+                  SH_C2_4 * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 7u, s7);
+
+        if (shDegree >= 3 && effDegree >= 3u)
+        {
+            uint2 exp1zw = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 3u);
+            uint4 exp2 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 2u);
+
+            float3 s8  = float3(shScale(exp1zw.x, 0u), shScale(exp1zw.x, 1u), shScale(exp1zw.x, 2u));
+            float3 s9  = float3(shScale(exp1zw.x, 3u), shScale(exp1zw.y, 0u), shScale(exp1zw.y, 1u));
+            float3 s10 = float3(shScale(exp1zw.y, 2u), shScale(exp1zw.y, 3u), shScale(exp2.x, 0u));
+            float3 s11 = float3(shScale(exp2.x, 1u), shScale(exp2.x, 2u), shScale(exp2.x, 3u));
+            float3 s12 = float3(shScale(exp2.y, 0u), shScale(exp2.y, 1u), shScale(exp2.y, 2u));
+            float3 s13 = float3(shScale(exp2.y, 3u), shScale(exp2.z, 0u), shScale(exp2.z, 1u));
+            float3 s14 = float3(shScale(exp2.z, 2u), shScale(exp2.z, 3u), shScale(exp2.w, 0u));
+
+            result += SH_C3_0 * y * (3.0 * xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 8u, s8) +
+                      SH_C3_1 * xy * z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 9u, s9) +
+                      SH_C3_2 * y * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 10u, s10) +
+                      SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 11u, s11) +
+                      SH_C3_4 * x * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 12u, s12) +
+                      SH_C3_5 * z * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 13u, s13) +
+                      SH_C3_6 * x * (xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 14u, s14);
+        }
+    }
+
+    return max(result, float3(0.0, 0.0, 0.0));
+}
+
 // False when the splat is culled or misses the target, leaving `result` and `bounds` untouched.
 bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBounds bounds, out float depth)
 {
@@ -500,7 +576,8 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
     // Check positive definiteness of the 2x2 covariance
     float mid = 0.5 * (a + c);
     float discriminant = max(0.1, mid * mid - det);
-    float lambda2 = mid - sqrt(discriminant);
+    float halfSpan = sqrt(discriminant);
+    float lambda2 = mid - halfSpan;
     if (!(lambda2 > 0.0))
     {
         return false;
@@ -540,8 +617,31 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
     float3 baseRgb = float3(unpackHalf2x16ToFloat(colorPacked.x), halfLo(colorPacked.y));
     float log2Opacity = log2(opacity);
-    float3 viewDir = normalize(root.cameraPos.xyz - center);
-    float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseRgb);
+    float3 color;
+    if (shDegree == 0)
+    {
+        color = max(baseRgb, float3(0.0, 0.0, 0.0));
+    }
+    else if (root.shLodPixels > 0.0)
+    {
+        float lambda1 = max(mid + halfSpan, 1e-8);
+        float rPix = min(sqrt(t * lambda1), root.maxSplatRadius);
+        if (rPix < 0.5 * root.shLodPixels)
+        {
+            color = max(baseRgb, float3(0.0, 0.0, 0.0));
+        }
+        else
+        {
+            uint effDegree = (rPix < root.shLodPixels) ? 1u : (rPix < 2.0 * root.shLodPixels) ? min(uint(shDegree), 2u) : uint(shDegree);
+            float3 viewDir = normalize(root.cameraPos.xyz - center);
+            color = computeSHWithLod<shDegree>(settings, splatIndex, viewDir, baseRgb, effDegree);
+        }
+    }
+    else
+    {
+        float3 viewDir = normalize(root.cameraPos.xyz - center);
+        color = computeSH<shDegree>(settings, splatIndex, viewDir, baseRgb);
+    }
 
     result.screenPos = screenPos;
     result.factorXY = packHalf2x16(factor.xy);

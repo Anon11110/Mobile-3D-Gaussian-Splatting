@@ -263,6 +263,10 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	{
 		m_inputs = inputs;
 		m_frame  = frame;
+		if (m_settings.shLodPixels > 0.0f)
+		{
+			m_frame.shLodPixels = m_settings.shLodPixels;
+		}
 		m_cpu.Invalidate();
 		m_last.reset();
 		return;

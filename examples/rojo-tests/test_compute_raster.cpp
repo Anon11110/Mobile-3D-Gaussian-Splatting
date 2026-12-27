@@ -337,27 +337,45 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		return std::nullopt;
 	}
 
-	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
-	glm::dvec3       rgb(rg.x, rg.y, ba.x);
-	const auto       basis = ShBasis(direction);
-	if (shDegree > 0)
-	{
-		const std::vector<uint32_t> shRest = scene.PackSh(shDegree);
-		for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
-		{
-			for (int channel = 0; channel < 3; ++channel)
-			{
-				rgb[channel] += basis[i] * msplat::rojo::UnpackShRestMxInt8(shRest, shDegree, index, i, channel);
-			}
-		}
-	}
-
 	const double opacity = ba.y * alphaScale;
 	const double tBase   = std::min(8.0, 2.0 * std::log(std::max(opacity * 255.0, 1.0)));
 	const double t       = tBase * double(frame.splatScale) * double(frame.splatScale);
 	if (t <= 0.0)
 	{
 		return std::nullopt;
+	}
+
+	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
+	glm::dvec3       rgb(rg.x, rg.y, ba.x);
+	uint32_t         effDegree = shDegree;
+	if (frame.shLodPixels > 0.0f && shDegree > 0)
+	{
+		const double lambda1 = std::max(mid + spread, 1e-8);
+		const double rPix    = std::min(std::sqrt(t * lambda1), double(frame.maxSplatRadius));
+		if (rPix < 0.5 * double(frame.shLodPixels))
+		{
+			effDegree = 0;
+		}
+		else if (rPix < double(frame.shLodPixels))
+		{
+			effDegree = std::min(shDegree, 1u);
+		}
+		else if (rPix < 2.0 * double(frame.shLodPixels))
+		{
+			effDegree = std::min(shDegree, 2u);
+		}
+	}
+	const auto basis = ShBasis(direction);
+	if (effDegree > 0)
+	{
+		const std::vector<uint32_t> shRest = scene.PackSh(shDegree);
+		for (uint32_t i = 0; i < (effDegree + 1) * (effDegree + 1) - 1; ++i)
+		{
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				rgb[channel] += basis[i] * msplat::rojo::UnpackShRestMxInt8(shRest, shDegree, index, i, channel);
+			}
+		}
 	}
 
 	return Expected{.screen  = pixel(glm::dvec3(viewPosition)),
@@ -2494,6 +2512,77 @@ ROJO_TEST(ComputeCaptureUsesTheOptions)
 #ifndef MSPLAT_ROJO_NULL
 	ROJO_ASSERT(static_cast<uint8_t>(image[header.size() + (32 * 96 + 48) * 3]) > 200);
 	ROJO_ASSERT_EQ(0, int(image[header.size()]));
+#endif
+	return true;
+}
+
+// Verifies adaptive SH degree LOD in ComputeRaster::Preprocess downgrades an SH3 scene cleanly to
+// SH0/SH1/SH2/SH3 across the 0.5x / 1.0x / 2.0x shLodPixels radius thresholds while keeping the SH3
+// block stride intact, matching SplatPrecomputeAdaptiveShLod.
+ROJO_TEST(ComputePreprocessAdaptiveShLod)
+{
+	const Extent2D extent{256, 256};
+	SplatFrame     frame    = MakeFrame(extent, -1.0f, glm::mat4(1.0f));
+	frame.enableSplatFilter = 0;
+	frame.splatScale        = 1.0f;
+	frame.maxSplatRadius    = 2048.0f;
+	frame.shLodPixels       = 8.0f;        // Thresholds: <4 => SH0, [4,8) => SH1, [8,16) => SH2, >=16 => SH3
+
+	Scene scene;
+	// Four splats at view depth 5.0..5.75 with projected major radii ~= 2.1, 6.0, 12.0, 28.2 px.
+	const std::array<float, 4>    radiiPx{2.1f, 6.0f, 12.0f, 28.2f};
+	const std::array<uint32_t, 4> wantDegrees{0u, 1u, 2u, 3u};
+	for (size_t i = 0; i < radiiPx.size(); ++i)
+	{
+		const float depth = 5.0f + float(i) * 0.25f;
+		const float sigma = radiiPx[i] / std::sqrt(8.0f);
+		Splat       splat = Round(frame, {128.0f, 128.0f}, depth, sigma, {0.5f, 0.5f, 0.5f, 1.0f});
+		// Distinct SH coefficients at every band so wrong degree or wrong block stride fails immediately.
+		for (uint32_t c = 0; c < kShCoeffs; ++c)
+		{
+			splat.sh[c] = {0.15f, -0.1f, 0.2f};
+		}
+		scene.Add(splat);
+	}
+
+	const auto outLod = RunPreprocess(scene, frame, 3, extent, 256, 256);
+	ROJO_ASSERT(outLod.has_value());
+
+	// Also verify default (shLodPixels = 0) matches full SH3 on all 4 splats.
+	SplatFrame fullFrame  = frame;
+	fullFrame.shLodPixels = 0.0f;
+	const auto outFull    = RunPreprocess(scene, fullFrame, 3, extent, 256, 256);
+	ROJO_ASSERT(outFull.has_value());
+
+#ifndef MSPLAT_ROJO_NULL
+	for (size_t i = 0; i < 4; ++i)
+	{
+		const auto expectedLod  = Project(scene, frame, uint32_t(i), 3);
+		const auto expectedFull = Project(scene, fullFrame, uint32_t(i), 3);
+		ROJO_ASSERT(expectedLod.has_value() && expectedFull.has_value());
+
+		const glm::dvec4 lodCol  = Color(outLod->gaussians[i]);
+		const glm::dvec4 fullCol = Color(outFull->gaussians[i]);
+		for (int c = 0; c < 3; ++c)
+		{
+			ROJO_ASSERT(std::abs(lodCol[c] - expectedLod->color[c]) < 5e-3);
+			ROJO_ASSERT(std::abs(fullCol[c] - expectedFull->color[c]) < 5e-3);
+		}
+
+		double diff = 0.0;
+		for (int c = 0; c < 3; ++c)
+		{
+			diff = std::max(diff, std::abs(lodCol[c] - fullCol[c]));
+		}
+		if (wantDegrees[i] < 3u)
+		{
+			ROJO_ASSERT(diff > 1e-2);
+		}
+		else
+		{
+			ROJO_ASSERT(diff < 1e-3);
+		}
+	}
 #endif
 	return true;
 }
