@@ -46,7 +46,6 @@ namespace
 constexpr uint32_t kTile      = 16;
 constexpr uint32_t kUntouched = 0xDEADBEEF;
 constexpr uint32_t kShCoeffs  = 15;
-constexpr uint32_t kShWords   = 24;        // Per splat: 45 halves and 3 of padding
 
 using Image = std::vector<uint8_t>;        // Four channels, row 0 at the top
 
@@ -99,9 +98,14 @@ struct Scene
 	std::vector<glm::vec4>  positions;
 	std::vector<glm::vec4>  covariances;
 	std::vector<glm::uvec2> colors;
-	std::vector<uint32_t>   shRest;
+	std::vector<float>      shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
 	std::vector<uint32_t>   meshIndices;
 	std::vector<glm::mat4>  modelMatrices{glm::mat4(1.0f)};
+
+	std::vector<uint32_t> PackSh(uint32_t shDegree) const
+	{
+		return msplat::rojo::PackShRestMxInt8(shRestFloat, Count(), kShCoeffs * 3, shDegree);
+	}
 
 	uint32_t Count() const
 	{
@@ -116,17 +120,12 @@ struct Scene
 		covariances.emplace_back(c[1][1], c[2][1], c[2][2], 0.0f);
 		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
 
-		std::array<float, kShWords * 2> halves{};
-		for (uint32_t i = 0; i < kShCoeffs; ++i)
+		for (int channel = 0; channel < 3; ++channel)
 		{
-			for (int channel = 0; channel < 3; ++channel)
+			for (uint32_t i = 0; i < kShCoeffs; ++i)
 			{
-				halves[i * 3 + channel] = splat.sh[i][channel];
+				shRestFloat.push_back(splat.sh[i][channel]);
 			}
-		}
-		for (uint32_t word = 0; word < kShWords; ++word)
-		{
-			shRest.push_back(glm::packHalf2x16({halves[word * 2], halves[word * 2 + 1]}));
 		}
 		meshIndices.push_back(splat.mesh);
 	}
@@ -314,12 +313,15 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
 	glm::dvec3       rgb(rg.x, rg.y, ba.x);
 	const auto       basis = ShBasis(direction);
-	for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
+	if (shDegree > 0)
 	{
-		for (int channel = 0; channel < 3; ++channel)
+		const std::vector<uint32_t> shRest = scene.PackSh(shDegree);
+		for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
 		{
-			const uint32_t half = i * 3 + channel;
-			rgb[channel] += basis[i] * glm::unpackHalf2x16(scene.shRest[index * kShWords + half / 2])[half % 2];
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				rgb[channel] += basis[i] * msplat::rojo::UnpackShRestMxInt8(shRest, shDegree, index, i, channel);
+			}
 		}
 	}
 
@@ -387,7 +389,7 @@ class Inputs
 			m_inputs = {.positions     = upload(m_scene.positions),
 			            .covariances   = upload(m_scene.covariances),
 			            .colors        = upload(m_scene.colors),
-			            .shRest        = upload(m_scene.shRest),
+			            .shRest        = m_shDegree > 0 ? upload(m_scene.PackSh(m_shDegree)) : Addr{},
 			            .meshIndices   = upload(m_scene.meshIndices),
 			            .modelMatrices = upload(m_scene.modelMatrices),
 			            .count         = m_scene.Count(),
@@ -1041,9 +1043,9 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 			const glm::dvec3 conic = Conic(actual);
 			const double     scale = std::abs(expected->conic.x) + std::abs(expected->conic.z);
 			bool             same  = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
-			                     std::abs(actual.depth - expected->depth) < 1e-5 * expected->depth &&
-			                     std::abs(actual.radius - expected->radius) < 1e-3 * expected->radius &&
-			                     std::abs(actual.factorOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
+			                         std::abs(actual.depth - expected->depth) < 1e-5 * expected->depth &&
+			                         std::abs(actual.radius - expected->radius) < 1e-3 * expected->radius &&
+			                         std::abs(actual.factorOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
 			for (int k = 0; k < 3; ++k)
 			{
 				same = same && std::abs(conic[k] - expected->conic[k]) < 2e-3 * scale && std::abs(actual.color[k] - expected->color[k]) < 1e-3;

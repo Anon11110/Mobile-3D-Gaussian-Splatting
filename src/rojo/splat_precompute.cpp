@@ -1,5 +1,6 @@
 #include "splat_precompute.h"
 #include "RojoShaders.h"
+#include "splat_scene.h"
 #include "splat_types.h"
 #include <algorithm>
 #include <cassert>
@@ -15,8 +16,7 @@ using namespace rojoRHI;
 namespace
 {
 
-constexpr uint32_t kGroupSize       = 256;        // numthreads of the precompute entries
-constexpr uint64_t kShBytesPerSplat = 96;
+constexpr uint32_t kGroupSize = 256;        // numthreads of the precompute entries
 
 // Matches PrecomputeRoot in shaders/slang/SplatPrecompute.slang.
 struct alignas(16) PrecomputeRoot
@@ -93,9 +93,16 @@ uint32_t SplatPrecompute::MaxSplats(const Device &device, uint32_t shDegree)
 uint32_t SplatPrecompute::MaxSplats(const Limits &limits, uint32_t shDegree)
 {
 	const uint64_t dispatched = uint64_t(limits.maxDispatchGroups) * kGroupSize;
-	// Each per-splat buffer is one buffer that an address has to reach all of. The SH data has the largest
-	// record of them, then the raster splats.
-	const uint64_t addressed = std::min(limits.maxAddrOffset, limits.maxBufferSize) / (shDegree > 0 ? kShBytesPerSplat : sizeof(RasterSplat));
+	// Each per-splat buffer is one buffer that an address has to reach all of. SH3 MXINT8 AoSoA-32 blocks
+	// take 1,504 B / 32 splats (47 B/splat); SH1/SH2 are smaller than the 32 B RasterSplat and covariance.
+	const uint64_t bytes     = std::min(limits.maxAddrOffset, limits.maxBufferSize);
+	const uint64_t plain     = bytes / sizeof(RasterSplat);
+	uint64_t       addressed = plain;
+	if (shDegree > 0)
+	{
+		const uint64_t blockBytes = uint64_t(ShRestBlockWords(std::min(shDegree, 3u))) * sizeof(uint32_t);
+		addressed                 = std::min(plain, (bytes / blockBytes) * kShBlockSplats);
+	}
 	return static_cast<uint32_t>(std::min<uint64_t>({dispatched, addressed, UINT32_MAX}));
 }
 

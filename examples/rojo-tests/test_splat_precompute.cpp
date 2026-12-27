@@ -1,4 +1,5 @@
 #include "splat_precompute.h"
+#include "splat_scene.h"
 #include "splat_types.h"
 #include "test_support.h"
 #include <algorithm>
@@ -23,7 +24,6 @@ namespace
 
 constexpr uint32_t kUntouched     = 0xDEADBEEF;
 constexpr uint32_t kShCoeffs      = 15;
-constexpr uint32_t kShWords       = 24;        // Per splat: 45 halves and 3 of padding
 constexpr float    kViewportWidth = 1280.0f;
 constexpr float    kViewportHigh  = 720.0f;
 
@@ -82,9 +82,14 @@ struct Scene
 	std::vector<glm::vec4>  positions;
 	std::vector<glm::vec4>  covariances;
 	std::vector<glm::uvec2> colors;
-	std::vector<uint32_t>   shRest;
+	std::vector<float>      shRestFloat;        // Splat-major R..G..B.. (kShCoeffs * 3 per splat)
 	std::vector<uint32_t>   meshIndices;
 	std::vector<glm::mat4>  modelMatrices;
+
+	std::vector<uint32_t> PackSh(uint32_t shDegree) const
+	{
+		return msplat::rojo::PackShRestMxInt8(shRestFloat, Count(), kShCoeffs * 3, shDegree);
+	}
 
 	Scene()
 	{
@@ -110,17 +115,12 @@ struct Scene
 		covariances.emplace_back(c[1][1], c[2][1], c[2][2], 0.0f);
 		colors.emplace_back(glm::packHalf2x16({splat.color.r, splat.color.g}), glm::packHalf2x16({splat.color.b, splat.color.a}));
 
-		std::array<float, kShWords * 2> halves{};
-		for (uint32_t i = 0; i < kShCoeffs; ++i)
+		for (int channel = 0; channel < 3; ++channel)
 		{
-			for (int channel = 0; channel < 3; ++channel)
+			for (uint32_t i = 0; i < kShCoeffs; ++i)
 			{
-				halves[i * 3 + channel] = splat.sh[i][channel];
+				shRestFloat.push_back(splat.sh[i][channel]);
 			}
-		}
-		for (uint32_t word = 0; word < kShWords; ++word)
-		{
-			shRest.push_back(glm::packHalf2x16({halves[word * 2], halves[word * 2 + 1]}));
 		}
 		meshIndices.push_back(splat.mesh);
 	}
@@ -324,12 +324,15 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	const glm::dvec3 direction = glm::normalize(glm::dvec3(frame.cameraPos[0], frame.cameraPos[1], frame.cameraPos[2]) - glm::dvec3(world));
 	glm::dvec3       rgb(rg.x, rg.y, ba.x);
 	const auto       basis = ShBasis(direction);
-	for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
+	if (shDegree > 0)
 	{
-		for (int channel = 0; channel < 3; ++channel)
+		const std::vector<uint32_t> shRest = scene.PackSh(shDegree);
+		for (uint32_t i = 0; i < (shDegree + 1) * (shDegree + 1) - 1; ++i)
 		{
-			const uint32_t half = i * 3 + channel;
-			rgb[channel] += basis[i] * glm::unpackHalf2x16(scene.shRest[index * kShWords + half / 2])[half % 2];
+			for (int channel = 0; channel < 3; ++channel)
+			{
+				rgb[channel] += basis[i] * msplat::rojo::UnpackShRestMxInt8(shRest, shDegree, index, i, channel);
+			}
 		}
 	}
 
@@ -420,7 +423,7 @@ std::vector<Output> RunOnGpu(Device &device, const Scene &scene, const SplatFram
 				          .shDegree      = shDegree};
 				if (shDegree > 0)
 				{
-					inputs.shRest = input(scene.shRest);
+					inputs.shRest = input(scene.PackSh(shDegree));
 				}
 			}
 
@@ -1027,7 +1030,8 @@ ROJO_TEST(SplatPrecomputeKeepsSplatOrderWithoutCompaction)
 }
 
 // A buffer holds at most maxBufferSize bytes, and an address reaches less than maxAddrOffset bytes past its
-// start. A RasterSplat takes 32 bytes, and the SH data of a splat 96.
+// start. A RasterSplat takes 32 bytes; MXINT8 AoSoA-32 SH3 takes 1,504 bytes per 32 splats (47 B/splat),
+// while SH1 (320 B/32) and SH2 (800 B/32) are smaller than the 32 B RasterSplat.
 ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 {
 	TestDevice test;
@@ -1038,18 +1042,17 @@ ROJO_TEST(SplatPrecomputeLimitsSplatCount)
 #ifdef MSPLAT_ROJO_NULL
 	// The null backend reports the reach of D3D12, 2^29 - 1
 	const uint64_t plain  = 16'777'215;
-	const uint64_t withSh = 5'592'405;
+	const uint64_t sh3Max = 11'422'784;
 #else
 	const uint64_t bytes  = std::min(limits.maxAddrOffset, limits.maxBufferSize);
 	const uint64_t plain  = std::min(dispatched, bytes / sizeof(RasterSplat));
-	const uint64_t withSh = std::min(dispatched, bytes / 96);
+	const uint64_t sh3Max = std::min(plain, (bytes / (uint64_t(msplat::rojo::ShRestBlockWords(3)) * sizeof(uint32_t))) * msplat::rojo::kShBlockSplats);
 #endif
 	ROJO_ASSERT(plain <= dispatched);
 	ROJO_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 0)));
-	for (uint32_t degree = 1; degree <= 3; ++degree)
-	{
-		ROJO_ASSERT_EQ(withSh, uint64_t(SplatPrecompute::MaxSplats(test.device, degree)));
-	}
+	ROJO_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 1)));
+	ROJO_ASSERT_EQ(plain, uint64_t(SplatPrecompute::MaxSplats(test.device, 2)));
+	ROJO_ASSERT_EQ(sh3Max, uint64_t(SplatPrecompute::MaxSplats(test.device, 3)));
 
 	const Result<SplatPrecompute> tooLarge = SplatPrecompute::Create(test.device, static_cast<uint32_t>(plain + 1));
 	ROJO_ASSERT(!tooLarge.has_value());
@@ -1065,14 +1068,18 @@ ROJO_TEST(SplatPrecomputeSplatCountFitsOneBufferAndOneAddr)
 	smallBuffers.maxBufferSize     = 536'870'912;        // 512 MiB
 	smallBuffers.maxAddrOffset     = uint64_t(1) << 40;
 	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(smallBuffers, 0));
-	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(smallBuffers, 3));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(smallBuffers, 1));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(smallBuffers, 2));
+	ROJO_ASSERT_EQ(uint32_t(11'422'784), SplatPrecompute::MaxSplats(smallBuffers, 3));
 
 	Limits shortReach{};
 	shortReach.maxDispatchGroups = UINT32_MAX;
 	shortReach.maxBufferSize     = uint64_t(1) << 40;
 	shortReach.maxAddrOffset     = 536'870'912;
 	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(shortReach, 0));
-	ROJO_ASSERT_EQ(uint32_t(5'592'405), SplatPrecompute::MaxSplats(shortReach, 3));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(shortReach, 1));
+	ROJO_ASSERT_EQ(uint32_t(16'777'216), SplatPrecompute::MaxSplats(shortReach, 2));
+	ROJO_ASSERT_EQ(uint32_t(11'422'784), SplatPrecompute::MaxSplats(shortReach, 3));
 	return true;
 }
 
