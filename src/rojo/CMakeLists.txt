@@ -26,6 +26,7 @@ msplat_add_rojo_shaders(msplat-rojo
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterComposite.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp16.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp32.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/TileSchedule.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSort.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSortWaves.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/SplatPrecompute.slang

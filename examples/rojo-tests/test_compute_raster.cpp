@@ -599,11 +599,13 @@ std::optional<Preprocessed> RunPreprocess(const Scene &scene, const SplatFrame &
 // One frame of a ComputeRaster, read back.
 struct Drawn
 {
-	uint32_t                capacity  = 0;
-	uint32_t                counter   = 0;
-	uint32_t                depthBits = 0;
+	uint32_t                capacity    = 0;
+	uint32_t                counter     = 0;
+	uint32_t                depthBits   = 0;
+	uint32_t                activeTiles = 0;
 	std::vector<Gaussian2D> gaussians;
 	std::vector<glm::ivec2> ranges;
+	std::vector<uint32_t>   tileOrder;
 	std::vector<glm::uvec2> sortedPairs;        // Of the whole capacity: uint2(packedKey, splatIndex)
 	Image                   image;
 
@@ -679,17 +681,22 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 			const Buffer        counter     = transfer.Readback(list, written.counter, sizeof(uint32_t));
 			const Buffer        gaussian    = transfer.Readback(list, written.gaussians, std::max(scene.Count(), 1u) * sizeof(Gaussian2D));
 			const Buffer        ranges      = transfer.Readback(list, raster->TileRanges(), tiles * sizeof(glm::ivec2));
+			const Buffer        tileOrder   = transfer.Readback(list, raster->TileOrder(), tiles * sizeof(uint32_t));
+			const Buffer        tileArgs    = transfer.Readback(list, raster->TileArgs(), 3 * sizeof(uint32_t));
 			const Buffer        sortedPairs = transfer.Readback(list, raster->SortedPairs(), capacity * sizeof(glm::uvec2));
 			Submit(device, list, fence, ++value);
 			device.wait({fence, value}, UINT64_MAX);
 
-			Drawn drawn{.capacity    = capacity,
-			            .counter     = transfer.Read<uint32_t>(counter, 1)[0],
-			            .depthBits   = ComputeRaster::DepthBits(tiles),
-			            .gaussians   = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
-			            .ranges      = transfer.Read<glm::ivec2>(ranges, tiles),
-			            .sortedPairs = transfer.Read<glm::uvec2>(sortedPairs, capacity),
-			            .image       = Image(size_t(width) * height * 4)};
+			const std::vector<uint32_t> args = transfer.Read<uint32_t>(tileArgs, 3);
+			Drawn                       drawn{.capacity    = capacity,
+			                                  .counter     = transfer.Read<uint32_t>(counter, 1)[0],
+			                                  .depthBits   = ComputeRaster::DepthBits(tiles),
+			                                  .activeTiles = args[0],
+			                                  .gaussians   = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
+			                                  .ranges      = transfer.Read<glm::ivec2>(ranges, tiles),
+			                                  .tileOrder   = transfer.Read<uint32_t>(tileOrder, tiles),
+			                                  .sortedPairs = transfer.Read<glm::uvec2>(sortedPairs, capacity),
+			                                  .image       = Image(size_t(width) * height * 4)};
 			for (uint32_t row = 0; row < height; ++row)
 			{
 				std::memcpy(drawn.image.data() + size_t(row) * width * 4, device.cpuPointer(pixels) + size_t(row) * rowPitch, width * 4);
@@ -2075,6 +2082,44 @@ ROJO_TEST(ComputeFp16AndFp32RasterizersMatch)
 	return true;
 }
 
+// TileSchedule skips empty tiles and orders active tiles heavy-first by splat count.
+ROJO_TEST(ComputeTileScheduleOrdersHeavyFirstAndSkipsEmpty)
+{
+	const Extent2D   extent{128, 64};        // 8 x 8 = 64 tiles
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+	Scene            scene;
+
+	// Light tile (1, 1): 2 splats; medium tile (4, 3): 40 splats; heavy tile (6, 6): 300 splats.
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		scene.Add(Round(frame, {24.0f, 12.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.9f, 0.2f, 0.4f}));
+	}
+	for (uint32_t i = 0; i < 40; ++i)
+	{
+		scene.Add(Round(frame, {72.0f, 28.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.3f, 0.9f, 0.05f}));
+	}
+	for (uint32_t i = 0; i < 300; ++i)
+	{
+		scene.Add(Round(frame, {104.0f, 52.0f}, 3.0f + 0.005f * i, 0.5f, {0.9f, 0.3f, 0.2f, 0.01f}));
+	}
+
+	const auto drawn = Draw(scene, std::array{view});
+	ROJO_ASSERT(drawn.has_value());
+	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
+	ROJO_ASSERT(MatchesTheBlend(drawn->front(), scene, view));
+#ifndef MSPLAT_ROJO_NULL
+	const uint32_t tileLight  = 1 * 8 + 1;
+	const uint32_t tileMedium = 3 * 8 + 4;
+	const uint32_t tileHeavy  = 6 * 8 + 6;
+	ROJO_ASSERT_EQ(uint32_t(3), drawn->front().activeTiles);
+	ROJO_ASSERT_EQ(tileHeavy, drawn->front().tileOrder[0]);
+	ROJO_ASSERT_EQ(tileMedium, drawn->front().tileOrder[1]);
+	ROJO_ASSERT_EQ(tileLight, drawn->front().tileOrder[2]);
+#endif
+	return true;
+}
+
 // The colours behind are far above 1, so that the little that is left for them shows.
 ROJO_TEST(ComputeClampsAndCutsOffAlphaAsTheReference)
 {
@@ -2177,8 +2222,8 @@ ROJO_TEST(ComputeMakesRoomWhileFramesAreInFlight)
 }
 
 #ifdef MSPLAT_ROJO_NULL
-// Each buffer that the first Resize makes fails in turn. The splat buffers, 7, and the buffers that hold the
-// instances, 6, are each made as a whole or not at all, and Destroy takes back everything.
+// Each buffer that the first Resize makes fails in turn. The splat buffers, 9, the buffers that hold the
+// instances, 6, and the target buffers, 2, are each made as a whole or not at all, and Destroy takes back everything.
 ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 {
 	TestDevice test(2, false, false);
@@ -2192,7 +2237,7 @@ ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 	size_t free = 0;
 	for (size_t room = 0; !made; ++room)
 	{
-		ROJO_ASSERT(room <= 14);
+		ROJO_ASSERT(room <= 17);
 		table.GiveBack(room);
 		Result<ComputeRaster> raster = ComputeRaster::Create(device, Format::RGBA8Unorm, 4);
 		ROJO_ASSERT(raster.has_value());
@@ -2201,12 +2246,12 @@ ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 		free = room;
 		if (!made)
 		{
-			const size_t kept = room < 7 ? 0 : room < 13 ? 7 :
-			                                               13;
+			const size_t kept = room < 9 ? 0 : room < 15 ? 9 :
+			                                               15;
 			ROJO_ASSERT_EQ(room - kept, table.Fill());
 			// A later call with room starts over, or goes on
-			table.GiveBack(14);
-			free = kept + 14;
+			table.GiveBack(17);
+			free = kept + 17;
 			ROJO_ASSERT(raster->Resize(device, extent).has_value());
 		}
 		raster->Destroy(device);

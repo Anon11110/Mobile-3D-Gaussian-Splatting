@@ -14,7 +14,8 @@ using namespace rojoRHI;
 namespace
 {
 
-constexpr uint32_t kGroupSize = 256;        // numthreads of the splat and instance entries
+constexpr uint32_t kGroupSize    = 256;        // numthreads of the splat, instance, and schedule entries
+constexpr uint32_t kScheduleBins = 256;        // Log-linear splat-count bins in TileSchedule.slang
 
 // Matches PreprocessRoot in shaders/slang/ComputeRaster.slang.
 struct alignas(16) PreprocessRoot
@@ -77,21 +78,35 @@ static_assert(sizeof(RangesRoot) == 32);
 static_assert(offsetof(RangesRoot, tileCount) == 24);
 static_assert(offsetof(RangesRoot, depthBits) == 28);
 
+// Matches TileScheduleRoot in shaders/slang/TileSchedule.slang.
+struct alignas(16) TileScheduleRoot
+{
+	Addr     ranges;
+	Addr     histogram;
+	Addr     tileOrder;
+	Addr     tileArgs;
+	uint32_t tileCount;
+	uint32_t pad[3] = {};
+};
+static_assert(sizeof(TileScheduleRoot) == 48);
+static_assert(offsetof(TileScheduleRoot, tileCount) == 32);
+
 // Matches RasterRoot in shaders/slang/ComputeRasterTileFp{16,32}.slang.
 struct alignas(16) RasterRoot
 {
 	Addr     gaussians;
 	Addr     sortedPairs;
 	Addr     ranges;
+	Addr     tileOrder;
 	uint32_t size[2];
 	uint32_t tilesX;
 	uint32_t output;
-	uint32_t pad[2] = {};
 };
 static_assert(sizeof(RasterRoot) == 48);
-static_assert(offsetof(RasterRoot, size) == 24);
-static_assert(offsetof(RasterRoot, tilesX) == 32);
-static_assert(offsetof(RasterRoot, output) == 36);
+static_assert(offsetof(RasterRoot, tileOrder) == 24);
+static_assert(offsetof(RasterRoot, size) == 32);
+static_assert(offsetof(RasterRoot, tilesX) == 40);
+static_assert(offsetof(RasterRoot, output) == 44);
 
 // Matches CompositeRoot in shaders/slang/ComputeRasterComposite.slang.
 struct alignas(16) CompositeRoot
@@ -142,6 +157,11 @@ ResourceAccess Read(Buffer buffer)
 ResourceAccess Write(Buffer buffer)
 {
 	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = Access::ShaderWrite};
+}
+
+ResourceAccess ReadWrite(Buffer buffer)
+{
+	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = Access::ShaderRead | Access::ShaderWrite};
 }
 
 Result<void> CreateBuffer(Device &device, Buffer &buffer, const BufferDesc &desc)
@@ -215,9 +235,18 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 		return std::unexpected(tileLibrary.error());
 	}
 
+	Result<ShaderLibrary> scheduleLibrary = device.loadShaderLibrary(embedded::kTileScheduleLibrary, "tile schedule");
+	if (!scheduleLibrary)
+	{
+		device.destroy(*tileLibrary);
+		device.destroy(*library);
+		return std::unexpected(scheduleLibrary.error());
+	}
+
 	Result<ShaderLibrary> composition = device.loadShaderLibrary(embedded::kComputeRasterCompositeLibrary, "compute raster composite");
 	if (!composition)
 	{
+		device.destroy(*scheduleLibrary);
 		device.destroy(*tileLibrary);
 		device.destroy(*library);
 		return std::unexpected(composition.error());
@@ -236,6 +265,9 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 	    PipelineToCreate{m_preprocess[3], *library, "preprocessSh3"},
 	    PipelineToCreate{m_writeInstanceArgs, *library, "writeInstanceArgs"},
 	    PipelineToCreate{m_identifyRanges, *library, "identifyRanges"},
+	    PipelineToCreate{m_tileHistogram, *scheduleLibrary, "tileHistogram"},
+	    PipelineToCreate{m_tileScanReverse, *scheduleLibrary, "tileScanReverse"},
+	    PipelineToCreate{m_tileScatter, *scheduleLibrary, "tileScatter"},
 	    PipelineToCreate{m_rasterize, *tileLibrary, m_useFp16 ? "rasterizeFp16" : "rasterizeFp32"},
 	};
 	Result<void> result;
@@ -284,6 +316,7 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 		device.destroy(*fullscreen);
 	}
 	device.destroy(*composition);
+	device.destroy(*scheduleLibrary);
 	device.destroy(*tileLibrary);
 	device.destroy(*library);
 	return result;
@@ -295,7 +328,7 @@ void ComputeRaster::Destroy(Device &device)
 	m_sorter.Destroy(device);
 	m_sorter   = {};
 	m_capacity = 0;
-	for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups})
+	for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups, &m_scheduleHist, &m_tileArgs})
 	{
 		DestroyIfMade(device, *buffer);
 	}
@@ -307,7 +340,7 @@ void ComputeRaster::Destroy(Device &device)
 	{
 		DestroyIfMade(device, pipeline);
 	}
-	for (Pipeline *pipeline : {&m_writeInstanceArgs, &m_identifyRanges, &m_rasterize, &m_composite})
+	for (Pipeline *pipeline : {&m_writeInstanceArgs, &m_identifyRanges, &m_tileHistogram, &m_tileScanReverse, &m_tileScatter, &m_rasterize, &m_composite})
 	{
 		DestroyIfMade(device, *pipeline);
 	}
@@ -322,6 +355,7 @@ void ComputeRaster::DestroyTarget(Device &device)
 		device.destroy(m_sampledView);
 	}
 	DestroyIfMade(device, m_output);
+	DestroyIfMade(device, m_tileOrder);
 	DestroyIfMade(device, m_tileRanges);
 	m_extent = {};
 }
@@ -337,6 +371,14 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 	if (result)
 	{
 		result = CreateBuffer(device, m_groups, {.size = sizeof(DispatchIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "tile instance groups"});
+	}
+	if (result)
+	{
+		result = CreateBuffer(device, m_scheduleHist, {.size = kScheduleBins * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "tile schedule histogram"});
+	}
+	if (result)
+	{
+		result = CreateBuffer(device, m_tileArgs, {.size = sizeof(DispatchIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "active tile groups"});
 	}
 	for (Buffer &readback : m_readbacks)
 	{
@@ -354,7 +396,7 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 	// All of them or none, so that a later call starts over
 	if (!result)
 	{
-		for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups})
+		for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups, &m_scheduleHist, &m_tileArgs})
 		{
 			DestroyIfMade(device, *buffer);
 		}
@@ -394,7 +436,11 @@ Result<void> ComputeRaster::ResizeTarget(Device &device, Extent2D extent)
 	{
 		return ranges;
 	}
-	Result<Texture> output = device.createTexture({.format = kOutputFormat, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::Storage | TextureUsage::Sampled, .label = "compute raster output"});
+	if (Result<void> order = CreateBuffer(device, m_tileOrder, {.size = tiles * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite, .label = "tile order"}); !order)
+	{
+		return fail(order.error());
+	}
+	Result<Texture> output = device.createTexture({.format = kOutputFormat, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::Storage | TextureUsage::Sampled | TextureUsage::RenderTarget, .label = "compute raster output"});
 	if (!output)
 	{
 		return fail(output.error());
@@ -520,9 +566,18 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	const uint32_t tileCount = tilesX * tilesY;
 	const uint32_t depthBits = DepthBits(tileCount);
 
-	list.barrier(std::array{kFrameStart});
-	// Every tile starts empty. Preprocess's barrier after its own fill covers this one too.
+	const std::array toClear{TextureBarrier{.texture   = m_output,
+	                                        .srcStage  = Stage::ComputeShader | Stage::FragmentShader,
+	                                        .dstStage  = Stage::Copy,
+	                                        .dstAccess = Access::CopyWrite,
+	                                        .oldLayout = Layout::Undefined,
+	                                        .newLayout = Layout::CopyDst}};
+	list.barrier(std::array{kFrameStart}, {}, toClear);
+	// Every tile starts empty and the schedule histogram starts at zero; clear m_output so skipped empty tiles stay transparent.
+	// Preprocess's barrier after its own counter fill covers m_tileRanges and m_scheduleHist too.
 	list.fillBuffer(m_tileRanges, 0, uint64_t(tileCount) * 2 * sizeof(int32_t), 0xFFFFFFFF);
+	list.fillBuffer(m_scheduleHist, 0, kScheduleBins * sizeof(uint32_t), 0);
+	list.clearTexture(m_output, {}, ClearValue{.color = {0.0f, 0.0f, 0.0f, 0.0f}});
 	list.beginScope("precompute");
 	Preprocess(device, list, inputs, frame, m_extent, Instances());
 	list.barrier(std::array{kPreprocessToCount});
@@ -551,22 +606,56 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.declareAccess(std::array{Read(sortedPairs), Read(count), Write(m_tileRanges)});
 	list.dispatchIndirect(device.address(m_groups));
 	list.endScope();
+	list.barrier(std::array{kComputeToCompute});
 
-	// The texture is written whole, so its contents are dropped. The last frame's composite read it.
-	const std::array toWrite{TextureBarrier{.texture = m_output, .srcStage = Stage::ComputeShader | Stage::FragmentShader, .dstStage = Stage::ComputeShader, .dstAccess = Access::ShaderWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ShaderWrite}};
-	list.barrier(std::array{kComputeToCompute}, {}, toWrite);
+	// Heavy-first log-linear tile schedule + empty-tile skip.
+	const TileScheduleRoot scheduleRoot{.ranges    = device.address(m_tileRanges),
+	                                    .histogram = device.address(m_scheduleHist),
+	                                    .tileOrder = device.address(m_tileOrder),
+	                                    .tileArgs  = device.address(m_tileArgs),
+	                                    .tileCount = tileCount};
+	const uint32_t         tileGroups = (tileCount + kGroupSize - 1) / kGroupSize;
+	list.beginScope("schedule");
+	list.setPipeline(m_tileHistogram);
+	list.pushRoot(scheduleRoot);
+	list.declareAccess(std::array{Read(m_tileRanges), ReadWrite(m_scheduleHist)});
+	list.dispatch(tileGroups, 1, 1);
+	list.barrier(std::array{kComputeToCompute});
+
+	list.setPipeline(m_tileScanReverse);
+	list.pushRoot(scheduleRoot);
+	list.declareAccess(std::array{ReadWrite(m_scheduleHist), Write(m_tileArgs)});
+	list.dispatch(1, 1, 1);
+	list.barrier(std::array{kComputeToCompute});
+
+	list.setPipeline(m_tileScatter);
+	list.pushRoot(scheduleRoot);
+	list.declareAccess(std::array{Read(m_tileRanges), ReadWrite(m_scheduleHist), Write(m_tileOrder)});
+	list.dispatch(tileGroups, 1, 1);
+	list.endScope();
+
+	// Make scheduled tileOrder / tileArgs and cleared m_output visible to the indirect tile rasterizer.
+	const std::array toWrite{TextureBarrier{.texture   = m_output,
+	                                        .srcStage  = Stage::Copy,
+	                                        .srcAccess = Access::CopyWrite,
+	                                        .dstStage  = Stage::ComputeShader,
+	                                        .dstAccess = Access::ShaderWrite,
+	                                        .oldLayout = Layout::CopyDst,
+	                                        .newLayout = Layout::ShaderWrite}};
+	list.barrier(std::array{kCountToSort}, {}, toWrite);
 
 	list.beginScope("tile raster");
 	list.setPipeline(m_rasterize);
 	list.pushRoot(RasterRoot{.gaussians   = device.address(m_gaussians),
 	                         .sortedPairs = device.address(sortedPairs),
 	                         .ranges      = device.address(m_tileRanges),
+	                         .tileOrder   = device.address(m_tileOrder),
 	                         .size        = {m_extent.width, m_extent.height},
 	                         .tilesX      = tilesX,
 	                         .output      = static_cast<uint32_t>(m_storageView)});
-	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges),
+	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges), Read(m_tileOrder),
 	                              ResourceAccess{.texture = m_output, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}});
-	list.dispatch(tilesX, tilesY, 1);
+	list.dispatchIndirect(device.address(m_tileArgs));
 	list.endScope();
 
 	const std::array toRead{TextureBarrier{.texture = m_output, .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::FragmentShader, .dstAccess = Access::ShaderRead, .oldLayout = Layout::ShaderWrite, .newLayout = Layout::ShaderRead}};

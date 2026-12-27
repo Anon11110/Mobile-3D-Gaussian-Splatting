@@ -139,6 +139,16 @@ class ComputeRaster
 	{
 		return m_sorter.SortedPairs();
 	}
+	// Heavy-first active tile indices written by TileSchedule (length is TileArgs().x).
+	rojoRHI::Buffer TileOrder() const
+	{
+		return m_tileOrder;
+	}
+	// DispatchIndirectArgs { activeTileCount, 1, 1 } written by TileSchedule.
+	rojoRHI::Buffer TileArgs() const
+	{
+		return m_tileArgs;
+	}
 
   private:
 	// Frames whose counts are on their way back. Before beginFrame, Resize is sure only of the frames that the
@@ -158,13 +168,18 @@ class ComputeRaster
 	std::array<rojoRHI::Pipeline, 4> m_preprocess;        // One per SH degree
 	rojoRHI::Pipeline                m_writeInstanceArgs;
 	rojoRHI::Pipeline                m_identifyRanges;
+	rojoRHI::Pipeline                m_tileHistogram;
+	rojoRHI::Pipeline                m_tileScanReverse;
+	rojoRHI::Pipeline                m_tileScatter;
 	rojoRHI::Pipeline                m_rasterize;
 	rojoRHI::Pipeline                m_composite;
 
 	// Made by the first Resize
 	rojoRHI::Buffer                         m_gaussians;
 	rojoRHI::Buffer                         m_counter;
-	rojoRHI::Buffer                         m_groups;        // rojoRHI::DispatchIndirectArgs over those instances
+	rojoRHI::Buffer                         m_groups;              // rojoRHI::DispatchIndirectArgs over those instances
+	rojoRHI::Buffer                         m_scheduleHist;        // uint[256] log-linear tile-count histogram / offsets
+	rojoRHI::Buffer                         m_tileArgs;            // rojoRHI::DispatchIndirectArgs { activeTileCount, 1, 1 }
 	std::array<rojoRHI::Buffer, kReadbacks> m_readbacks;
 	uint32_t                                m_readback = 0;        // The one the next Rasterize writes
 
@@ -175,6 +190,7 @@ class ComputeRaster
 	// Sized by the target
 	rojoRHI::Extent2D  m_extent{};
 	rojoRHI::Buffer    m_tileRanges;
+	rojoRHI::Buffer    m_tileOrder;        // uint[tileCount]: heavy-first active tile indices
 	rojoRHI::Texture   m_output;
 	rojoRHI::ViewIndex m_storageView{};
 	rojoRHI::ViewIndex m_sampledView{};

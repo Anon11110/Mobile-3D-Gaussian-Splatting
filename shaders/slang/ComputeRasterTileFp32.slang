@@ -32,11 +32,10 @@ struct RasterRoot
     rojoRHI::Addr gaussians;
     rojoRHI::Addr sortedPairs; // uint2(packedKey, splatIndex) sorted by tile and depth
     rojoRHI::Addr ranges;
+    rojoRHI::Addr tileOrder;   // uint[activeTiles]: heavy-first active tile indices
     uint2 size;                // Of the output, in pixels
     uint tilesX;
     uint output;               // Storage view
-    uint pad0;
-    uint pad1;
 };
 
 // ~5.6 KB total threadgroup memory, 100% 32-bit uint/float (zero Float16 capability on SPIR-V).
@@ -59,18 +58,21 @@ void rasterizeFp32(uint lid : SV_GroupIndex, uint3 group : SV_GroupID)
     uint localX = ((wave & 1u) << 3) | (lane & 7u);
     uint localY = ((wave >> 1) << 2) | (lane >> 3);
 
-    uint2 pixel = uint2(group.x * TILE_WIDTH + localX, group.y * TILE_HEIGHT + localY);
+    uint tileId = rojoRHI::load<uint>(root.tileOrder, group.x);
+    uint tileX = tileId % root.tilesX;
+    uint tileY = tileId / root.tilesX;
+    uint2 pixel = uint2(tileX * TILE_WIDTH + localX, tileY * TILE_HEIGHT + localY);
     bool inBounds = all(pixel < root.size);
 
-    int2 range = rojoRHI::load<int2>(root.ranges, group.y * root.tilesX + group.x);
+    int2 range = rojoRHI::load<int2>(root.ranges, tileId);
 
     float3 accumulated = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
 
     if (range.x >= 0 && range.y > range.x)
     {
-        float tileCenterX = float(group.x * TILE_WIDTH) + 8.0;
-        float tileOriginY = float(group.y * TILE_HEIGHT) + 0.5;
+        float tileCenterX = float(tileX * TILE_WIDTH) + 8.0;
+        float tileOriginY = float(tileY * TILE_HEIGHT) + 0.5;
         float lx = float(localX) - 7.5;
         uint parity = 0u;
 
