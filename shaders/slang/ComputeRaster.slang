@@ -34,12 +34,24 @@ struct Gaussian2D
     uint colorBA;        // packHalf2x16(b, 1.0)
 };
 
-// The tiles a splat's box touches, from `first` to `last`. A count of 0 when it misses the target.
-struct TileBox
+// Exact tile coverage of a splat's opacity-adaptive ellipse d^T cov^-1 d <= t, clamped to its tight AABB.
+// Small AABBs (<= 16 tiles) store an exact 16-bit overlap mask; larger AABBs use an exact slab walk along the
+// shorter tile axis.
+struct TileBounds
 {
     int2 first;
     int2 last;
     uint count;
+    uint aabbTiles;
+    uint smallMask;
+    bool walkY;
+    float2 screenUV;
+    float slope;
+    float widthScale;
+    float invSqrtCovVV;
+    float t;
+    float ruEll;
+    float vAtRu;
 };
 
 // ---- Preprocess ----
@@ -97,23 +109,211 @@ bool isFiniteBits(float value)
     return (asuint(value) & 0x7f800000u) != 0x7f800000u;
 }
 
-TileBox touchedTiles(PreprocessRoot root, float2 screenPos, float radius)
+// Evaluates d^T cov^-1 d = (l11 x + l21 y)^2 + (l22 y)^2 using the unclamped Cholesky factor.
+float evalQuadraticForm(float3 factor, float x, float y)
 {
-    TileBox box = {};
-    box.first = max(int2(floor((screenPos - radius) / float(TILE_SIZE))), int2(0, 0));
-    box.last = min(int2(floor((screenPos + radius) / float(TILE_SIZE))), int2(root.tileCount) - 1);
-    if (box.first.x <= box.last.x && box.first.y <= box.last.y)
-    {
-        box.count = uint(box.last.x - box.first.x + 1) * uint(box.last.y - box.first.y + 1);
-    }
-    return box;
+    float u = factor.x * x + factor.y * y;
+    float v = factor.z * y;
+    return u * u + v * v;
 }
 
-// False when the splat is culled or misses the target, leaving `result` and `box` untouched.
-bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBox box, out float depth)
+// Exact FlashGS 4-edge + center-inside test for whether ellipse d^T cov^-1 d <= t overlaps tile (tx, ty).
+// Note -qb/qa = b/c and -qb/qc = b/a, independent of det.
+bool ellipseOverlapsTile(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t)
+{
+    float rx0 = float(tile.x * int(TILE_SIZE)) - screenPos.x;
+    float rx1 = rx0 + float(TILE_SIZE);
+    float ry0 = float(tile.y * int(TILE_SIZE)) - screenPos.y;
+    float ry1 = ry0 + float(TILE_SIZE);
+
+    if (rx0 <= 0.0 && 0.0 <= rx1 && ry0 <= 0.0 && 0.0 <= ry1)
+    {
+        return true;
+    }
+
+    float x0 = clamp(bOverC * ry0, rx0, rx1);
+    float x1 = clamp(bOverC * ry1, rx0, rx1);
+    float y0 = clamp(bOverA * rx0, ry0, ry1);
+    float y1 = clamp(bOverA * rx1, ry0, ry1);
+
+    float d0 = evalQuadraticForm(factor, x0, ry0);
+    float d1 = evalQuadraticForm(factor, x1, ry1);
+    float d2 = evalQuadraticForm(factor, rx0, y0);
+    float d3 = evalQuadraticForm(factor, rx1, y1);
+    return min(min(d0, d1), min(d2, d3)) <= t;
+}
+
+// Exact interval [uLo, uHi] where ellipse intersects line v = rv (relative to center). False when it misses.
+bool evalEllipseLine(TileBounds bounds, float rv, out float uLo, out float uHi)
+{
+    float vNorm = rv * bounds.invSqrtCovVV;
+    float disc = bounds.t - vNorm * vNorm;
+    if (disc < 0.0)
+    {
+        uLo = 0.0;
+        uHi = 0.0;
+        return false;
+    }
+    float uc = bounds.slope * rv;
+    float du = bounds.widthScale * sqrt(disc);
+    uLo = uc - du;
+    uHi = uc + du;
+    return true;
+}
+
+// Tile range [tuFirst, tuLast] along u overlapped by the ellipse in slab tileV (updates prev line state).
+bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
+                   inout bool validPrev, inout float uPrevLo, inout float uPrevHi,
+                   out int tuFirst, out int tuLast)
+{
+    float rv0 = float(tileV * int(TILE_SIZE)) - bounds.screenUV.y;
+    float rv1 = rv0 + float(TILE_SIZE);
+
+    float uNextLo, uNextHi;
+    bool validNext = evalEllipseLine(bounds, rv1, uNextLo, uNextHi);
+
+    bool hit = false;
+    float uLo = 1e30;
+    float uHi = -1e30;
+    if (validPrev)
+    {
+        uLo = min(uLo, uPrevLo);
+        uHi = max(uHi, uPrevHi);
+        hit = true;
+    }
+    if (validNext)
+    {
+        uLo = min(uLo, uNextLo);
+        uHi = max(uHi, uNextHi);
+        hit = true;
+    }
+    if (rv0 <= bounds.vAtRu && bounds.vAtRu <= rv1)
+    {
+        uLo = min(uLo, bounds.ruEll);
+        uHi = max(uHi, bounds.ruEll);
+        hit = true;
+    }
+    if (rv0 <= -bounds.vAtRu && -bounds.vAtRu <= rv1)
+    {
+        uLo = min(uLo, -bounds.ruEll);
+        uHi = max(uHi, -bounds.ruEll);
+        hit = true;
+    }
+
+    validPrev = validNext;
+    uPrevLo = uNextLo;
+    uPrevHi = uNextHi;
+
+    if (!hit)
+    {
+        tuFirst = 1;
+        tuLast = 0;
+        return false;
+    }
+    tuFirst = max(uFirst, int(floor((bounds.screenUV.x + uLo) / float(TILE_SIZE))));
+    tuLast = min(uLast, int(floor((bounds.screenUV.x + uHi) / float(TILE_SIZE))));
+    return tuFirst <= tuLast;
+}
+
+TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, float b, float c, float sqrtDet, float3 rawFactor, float t)
+{
+    TileBounds bounds = {};
+    float sqrtT = sqrt(t);
+    float sqrtA = sqrt(a);
+    float sqrtC = sqrt(c);
+    float rxEll = sqrtT * sqrtA;
+    float ryEll = sqrtT * sqrtC;
+    float rx = min(rxEll, root.maxSplatRadius);
+    float ry = min(ryEll, root.maxSplatRadius);
+    if (!isFiniteBits(rx) || !isFiniteBits(ry))
+    {
+        return bounds;
+    }
+
+    bounds.first = max(int2(floor((screenPos - float2(rx, ry)) / float(TILE_SIZE))), int2(0, 0));
+    bounds.last = min(int2(floor((screenPos + float2(rx, ry)) / float(TILE_SIZE))), int2(root.tileCount) - 1);
+    if (bounds.first.x > bounds.last.x || bounds.first.y > bounds.last.y)
+    {
+        return bounds;
+    }
+
+    uint boxW = uint(bounds.last.x - bounds.first.x + 1);
+    uint boxH = uint(bounds.last.y - bounds.first.y + 1);
+    bounds.aabbTiles = boxW * boxH;
+
+    if (bounds.aabbTiles <= SMALL_SPLAT_TILES)
+    {
+        float bOverC = b / c;
+        float bOverA = b / a;
+        uint mask = 0u;
+        uint bit = 0u;
+        for (int ty = bounds.first.y; ty <= bounds.last.y; ++ty)
+        {
+            for (int tx = bounds.first.x; tx <= bounds.last.x; ++tx)
+            {
+                if (ellipseOverlapsTile(int2(tx, ty), screenPos, rawFactor, bOverC, bOverA, t))
+                {
+                    mask |= (1u << bit);
+                }
+                ++bit;
+            }
+        }
+        bounds.smallMask = mask;
+        bounds.count = countbits(mask);
+        return bounds;
+    }
+
+    // Larger AABBs: walk slabs along the shorter tile axis (reusing each shared edge intersection).
+    bounds.walkY = boxH <= boxW;
+    bounds.t = t;
+    int vFirst, vLast, uFirst, uLast;
+    if (bounds.walkY)
+    {
+        bounds.screenUV = screenPos;
+        bounds.slope = b / c;
+        bounds.invSqrtCovVV = 1.0 / sqrtC;
+        bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
+        bounds.ruEll = rxEll;
+        bounds.vAtRu = (b / sqrtA) * sqrtT;
+        vFirst = bounds.first.y;
+        vLast = bounds.last.y;
+        uFirst = bounds.first.x;
+        uLast = bounds.last.x;
+    }
+    else
+    {
+        bounds.screenUV = screenPos.yx;
+        bounds.slope = b / a;
+        bounds.invSqrtCovVV = 1.0 / sqrtA;
+        bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
+        bounds.ruEll = ryEll;
+        bounds.vAtRu = (b / sqrtC) * sqrtT;
+        vFirst = bounds.first.x;
+        vLast = bounds.last.x;
+        uFirst = bounds.first.y;
+        uLast = bounds.last.y;
+    }
+
+    float uPrevLo, uPrevHi;
+    bool validPrev = evalEllipseLine(bounds, float(vFirst * int(TILE_SIZE)) - bounds.screenUV.y, uPrevLo, uPrevHi);
+    uint count = 0u;
+    for (int tileV = vFirst; tileV <= vLast; ++tileV)
+    {
+        int tuFirst, tuLast;
+        if (nextSlabRange(bounds, tileV, uFirst, uLast, validPrev, uPrevLo, uPrevHi, tuFirst, tuLast))
+        {
+            count += uint(tuLast - tuFirst + 1);
+        }
+    }
+    bounds.count = count;
+    return bounds;
+}
+
+// False when the splat is culled or misses the target, leaving `result` and `bounds` untouched.
+bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBounds bounds, out float depth)
 {
     result = {};
-    box = {};
+    bounds = {};
     depth = 0.0;
 
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
@@ -183,13 +383,11 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
     // Straight from the covariance, as l22 from the inverse would be a small difference of large numbers for a thin splat
     float sqrtDet = sqrt(det);
     float sqrtC = sqrt(c);
-    float3 factor = float3(sqrtC / sqrtDet, -b / (sqrtC * sqrtDet), 1.0 / sqrtC);
+    float3 rawFactor = float3(sqrtC / sqrtDet, -b / (sqrtC * sqrtDet), 1.0 / sqrtC);
 
-    // The radius of the box: sqrt(8) standard deviations along the longer axis, capped. The Gaussian
-    // keeps its size, so a capped box cuts it off.
+    // Check positive definiteness of the 2x2 covariance
     float mid = 0.5 * (a + c);
     float discriminant = max(0.1, mid * mid - det);
-    float lambda1 = mid + sqrt(discriminant);
     float lambda2 = mid - sqrt(discriminant);
     if (!(lambda2 > 0.0))
     {
@@ -198,22 +396,31 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
     // A NaN or infinity that the comparisons above let through ends up in one of these. Before any more arithmetic on
     // them, which fast math may turn into finite numbers.
     if (!isFiniteBits(opacity) || !isFiniteBits(linearDepth) || !isFiniteBits(screenPos.x) || !isFiniteBits(screenPos.y) ||
-        !isFiniteBits(factor.x) || !isFiniteBits(factor.y) || !isFiniteBits(factor.z))
+        !isFiniteBits(rawFactor.x) || !isFiniteBits(rawFactor.y) || !isFiniteBits(rawFactor.z))
     {
         return false;
     }
+
+    // Opacity-adaptive Mahalanobis threshold: skip pixels where alpha = opacity * exp(-0.5 * t) < 1/255, capped at 8.0.
+    float tBase = min(8.0, 2.0 * log(max(opacity * 255.0, 1.0)));
+    float t = tBase * root.splatScale * root.splatScale;
+    if (!(t > 0.0))
+    {
+        return false;
+    }
+
+    bounds = computeTileBounds(root, screenPos, a, b, c, sqrtDet, rawFactor, t);
+    if (bounds.count == 0)
+    {
+        return false;
+    }
+
     // All by the same scale, which keeps the direction of the splat
+    float3 factor = rawFactor;
     float largest = max(max(factor.x, abs(factor.y)), factor.z);
     if (largest > MAX_HALF)
     {
         factor *= MAX_HALF / largest;
-    }
-    float radius = min(sqrt(8.0) * sqrt(max(lambda1, 1e-8)) * root.splatScale, root.maxSplatRadius);
-
-    box = touchedTiles(root, screenPos, radius);
-    if (box.count == 0)
-    {
-        return false;
     }
 
     float3 viewDir = normalize(root.cameraPos.xyz - center);
@@ -248,36 +455,106 @@ uint quantizeDepth(float depth, uint depthBits, float depthScale)
     return min(uint(round(q * float(maxKey))), maxKey);
 }
 
-// One instance for every tile of the box, row by row. A small splat's are all next to each other, from `smallFirst`
-// on. A large one reserves its own here, up to RESERVE_SIZE next to each other.
-void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBox box, uint smallFirst)
+// Reserves any remaining large-splat instances past `capacity` so `counter` still reports the true total needed.
+void reserveOverflow(PreprocessRoot root, uint remaining)
 {
-    uint depthKey = quantizeDepth(depth, root.depthBits, root.depthScale); // Nearest first
-    int2 tile = box.first;
-    for (uint begin = 0; begin < box.count; begin += RESERVE_SIZE)
+    while (remaining > 0u)
     {
-        uint reserved = min(box.count - begin, RESERVE_SIZE);
-        uint instance = smallFirst;
-        if (box.count > SMALL_SPLAT_TILES)
-        {
-            instance = reserveInstances(root, reserved);
-        }
-        if (instance == NOT_RESERVED)
+        uint chunk = min(remaining, RESERVE_SIZE);
+        if (reserveInstances(root, chunk) == NOT_RESERVED)
         {
             return;
         }
-        // Those that do not fit are counted all the same, which is how the CPU learns of the room to make. After
-        // one of them no other fits, as the counter only grows.
-        uint end = min(instance + reserved, root.capacity);
-        for (; instance < end; ++instance)
+        remaining -= chunk;
+    }
+}
+
+// One instance for every tile overlapped by the splat's ellipse. A small splat's are all next to each other, from
+// `smallFirst` on. A large one reserves its own here, up to RESERVE_SIZE next to each other.
+void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds bounds, uint smallFirst)
+{
+    if (bounds.count == 0u)
+    {
+        return;
+    }
+
+    uint depthKey = quantizeDepth(depth, root.depthBits, root.depthScale); // Nearest first
+
+    if (bounds.aabbTiles <= SMALL_SPLAT_TILES)
+    {
+        if (smallFirst == NOT_RESERVED)
         {
-            uint tileId = uint(tile.y) * root.tileCount.x + uint(tile.x);
+            return;
+        }
+        uint boxW = uint(bounds.last.x - bounds.first.x + 1);
+        uint mask = bounds.smallMask;
+        uint instance = smallFirst;
+        while (mask != 0u && instance < root.capacity)
+        {
+            uint bit = firstbitlow(mask);
+            mask &= mask - 1u;
+            uint tx = uint(bounds.first.x) + (bit % boxW);
+            uint ty = uint(bounds.first.y) + (bit / boxW);
+            uint tileId = ty * root.tileCount.x + tx;
             uint packedKey = (tileId << root.depthBits) | depthKey;
             rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
-            if (++tile.x > box.last.x)
+            ++instance;
+        }
+        return;
+    }
+
+    bool isSmall = bounds.count <= SMALL_SPLAT_TILES;
+    if (isSmall && smallFirst == NOT_RESERVED)
+    {
+        return;
+    }
+    uint instance = isSmall ? smallFirst : 0u;
+    uint remainingInChunk = isSmall ? bounds.count : 0u;
+    uint totalRemaining = bounds.count;
+
+    int vFirst = bounds.walkY ? bounds.first.y : bounds.first.x;
+    int vLast = bounds.walkY ? bounds.last.y : bounds.last.x;
+    int uFirst = bounds.walkY ? bounds.first.x : bounds.first.y;
+    int uLast = bounds.walkY ? bounds.last.x : bounds.last.y;
+
+    float uPrevLo, uPrevHi;
+    bool validPrev = evalEllipseLine(bounds, float(vFirst * int(TILE_SIZE)) - bounds.screenUV.y, uPrevLo, uPrevHi);
+
+    for (int tileV = vFirst; tileV <= vLast && totalRemaining > 0u; ++tileV)
+    {
+        int tuFirst, tuLast;
+        if (!nextSlabRange(bounds, tileV, uFirst, uLast, validPrev, uPrevLo, uPrevHi, tuFirst, tuLast))
+        {
+            continue;
+        }
+        for (int tileU = tuFirst; tileU <= tuLast && totalRemaining > 0u; ++tileU)
+        {
+            if (remainingInChunk == 0u)
             {
-                tile = int2(box.first.x, tile.y + 1);
+                uint chunk = min(totalRemaining, RESERVE_SIZE);
+                instance = reserveInstances(root, chunk);
+                if (instance == NOT_RESERVED)
+                {
+                    return;
+                }
+                remainingInChunk = chunk;
+                if (instance >= root.capacity)
+                {
+                    reserveOverflow(root, totalRemaining - chunk);
+                    return;
+                }
             }
+            if (instance < root.capacity)
+            {
+                uint tx = uint(bounds.walkY ? tileU : tileV);
+                uint ty = uint(bounds.walkY ? tileV : tileU);
+                uint tileId = ty * root.tileCount.x + tx;
+                uint packedKey = (tileId << root.depthBits) | depthKey;
+                rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
+            }
+            ++instance;
+            --remainingInChunk;
+            --totalRemaining;
         }
     }
 }
@@ -298,21 +575,21 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    TileBox box = {};
+    TileBounds bounds = {};
     float depth = 0.0;
     if (splatIndex < root.splatCount)
     {
         Gaussian2D gaussian;
-        if (projectSplat<shDegree>(root, splatIndex, gaussian, box, depth))
+        if (projectSplat<shDegree>(root, splatIndex, gaussian, bounds, depth))
         {
             rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
         }
     }
 
     uint offset = 0;
-    if (box.count > 0 && box.count <= SMALL_SPLAT_TILES)
+    if (bounds.count > 0 && bounds.count <= SMALL_SPLAT_TILES)
     {
-        InterlockedAdd(sSmallCount, box.count, offset);
+        InterlockedAdd(sSmallCount, bounds.count, offset);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -333,7 +610,7 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     {
         smallFirst += offset;
     }
-    emitInstances(root, splatIndex, depth, box, smallFirst);
+    emitInstances(root, splatIndex, depth, bounds, smallFirst);
 }
 
 [shader("compute")]

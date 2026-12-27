@@ -202,10 +202,12 @@ Scene RandomScene(const SplatFrame &frame, uint32_t count, uint32_t seed)
 struct Expected
 {
 	glm::dvec2 screen;
+	glm::dvec3 cov2d;
 	glm::dvec3 conic;
 	double     opacity;
 	glm::dvec3 color;
-	double     radius;
+	double     t;
+	glm::dvec2 radii;        // Tight ellipse AABB half-extents (rx, ry), capped to maxSplatRadius
 	double     depth;
 };
 
@@ -329,11 +331,21 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		}
 	}
 
+	const double opacity = ba.y * alphaScale;
+	const double tBase   = std::min(8.0, 2.0 * std::log(std::max(opacity * 255.0, 1.0)));
+	const double t       = tBase * double(frame.splatScale) * double(frame.splatScale);
+	if (t <= 0.0)
+	{
+		return std::nullopt;
+	}
+
 	return Expected{.screen  = pixel(glm::dvec3(viewPosition)),
+	                .cov2d   = glm::dvec3(a, b, c),
 	                .conic   = glm::dvec3(c, -b, a) / determinant,
-	                .opacity = ba.y * alphaScale,
+	                .opacity = opacity,
 	                .color   = glm::max(rgb, glm::dvec3(0.0)),
-	                .radius  = std::min(std::sqrt(8.0 * std::max(mid + spread, 1e-8)) * frame.splatScale, double(frame.maxSplatRadius)),
+	                .t       = t,
+	                .radii   = {std::min(std::sqrt(t * a), double(frame.maxSplatRadius)), std::min(std::sqrt(t * c), double(frame.maxSplatRadius))},
 	                .depth   = -viewPosition.z};
 }
 
@@ -402,16 +414,59 @@ uint32_t Tiles(uint32_t pixels)
 	return (pixels + kTile - 1) / kTile;
 }
 
-// The tiles that the box of `radius` around `screen` touches.
-std::set<uint32_t> TouchedTiles(glm::dvec2 screen, double radius, Extent2D extent)
+// Whether the ellipse d^T conic d <= threshold overlaps the rectangle [x0, x1] x [y0, y1] (in pixels).
+bool EllipseOverlapsRect(const Expected &expected, double x0, double x1, double y0, double y1, double threshold)
+{
+	const double rx0 = x0 - expected.screen.x;
+	const double rx1 = x1 - expected.screen.x;
+	const double ry0 = y0 - expected.screen.y;
+	const double ry1 = y1 - expected.screen.y;
+	if (rx0 <= 0.0 && 0.0 <= rx1 && ry0 <= 0.0 && 0.0 <= ry1)
+	{
+		return true;
+	}
+	const double qa   = expected.conic.x;
+	const double qb   = expected.conic.y;
+	const double qc   = expected.conic.z;
+	const auto   form = [&](double x, double y) { return qa * x * x + 2.0 * qb * x * y + qc * y * y; };
+	const double ex0  = std::clamp(-qb * ry0 / qa, rx0, rx1);
+	const double ex1  = std::clamp(-qb * ry1 / qa, rx0, rx1);
+	const double ey0  = std::clamp(-qb * rx0 / qc, ry0, ry1);
+	const double ey1  = std::clamp(-qb * rx1 / qc, ry0, ry1);
+	return std::min({form(ex0, ry0), form(ex1, ry1), form(rx0, ey0), form(rx1, ey1)}) <= threshold;
+}
+
+// The tiles overlapped by the splat's opacity-adaptive ellipse clamped to its tight AABB.
+// `margin` shrinks (< 0) or expands (> 0) the AABB and tile rectangles by pixels for boundary tolerance checks.
+std::set<uint32_t> TouchedTiles(const Expected &expected, Extent2D extent, double margin = 0.0)
 {
 	std::set<uint32_t> tiles;
-	const int          right = static_cast<int>(Tiles(extent.width)) - 1, bottom = static_cast<int>(Tiles(extent.height)) - 1;
-	for (int y = std::max(0, static_cast<int>(std::floor((screen.y - radius) / kTile))); y <= std::min(bottom, static_cast<int>(std::floor((screen.y + radius) / kTile))); ++y)
+	const double       rx = expected.radii.x + margin;
+	const double       ry = expected.radii.y + margin;
+	if (rx < 0.0 || ry < 0.0)
 	{
-		for (int x = std::max(0, static_cast<int>(std::floor((screen.x - radius) / kTile))); x <= std::min(right, static_cast<int>(std::floor((screen.x + radius) / kTile))); ++x)
+		return tiles;
+	}
+	const int    right     = static_cast<int>(Tiles(extent.width)) - 1;
+	const int    bottom    = static_cast<int>(Tiles(extent.height)) - 1;
+	const int    firstX    = std::max(0, static_cast<int>(std::floor((expected.screen.x - rx) / kTile)));
+	const int    lastX     = std::min(right, static_cast<int>(std::floor((expected.screen.x + rx) / kTile)));
+	const int    firstY    = std::max(0, static_cast<int>(std::floor((expected.screen.y - ry) / kTile)));
+	const int    lastY     = std::min(bottom, static_cast<int>(std::floor((expected.screen.y + ry) / kTile)));
+	const double threshold = expected.t * (margin < 0.0 ? 0.995 : margin > 0.0 ? 1.005 :
+	                                                                             1.0);
+	for (int y = firstY; y <= lastY; ++y)
+	{
+		for (int x = firstX; x <= lastX; ++x)
 		{
-			tiles.insert(y * (right + 1) + x);
+			const double x0 = x * double(kTile) - margin;
+			const double x1 = (x + 1) * double(kTile) + margin;
+			const double y0 = y * double(kTile) - margin;
+			const double y1 = (y + 1) * double(kTile) + margin;
+			if (x0 <= x1 && y0 <= y1 && EllipseOverlapsRect(expected, x0, x1, y0, y1, threshold))
+			{
+				tiles.insert(y * (right + 1) + x);
+			}
 		}
 	}
 	return tiles;
@@ -716,7 +771,7 @@ bool ListsTheSplatsOfEachTile(const Drawn &drawn, const Scene &scene, const View
 	{
 		if (const std::optional<Expected> projected = Project(scene, view.frame, splat, 0))
 		{
-			for (uint32_t tile : TouchedTiles(projected->screen, projected->radius, view.extent))
+			for (uint32_t tile : TouchedTiles(*projected, view.extent))
 			{
 				expected[tile].insert(splat);
 				++instances;
@@ -757,7 +812,7 @@ bool MatchesTheBlend(const Drawn &drawn, const Scene &scene, const View &view)
 	{
 		if (const std::optional<Expected> projected = Project(scene, view.frame, i, 0))
 		{
-			splats.push_back({*projected, TouchedTiles(projected->screen, projected->radius, view.extent)});
+			splats.push_back({*projected, TouchedTiles(*projected, view.extent)});
 		}
 	}
 	std::ranges::stable_sort(splats, {}, [](const Projected &p) { return p.splat.depth; });
@@ -899,26 +954,52 @@ std::vector<Image> RunFrames(Device &device, SplatRenderer &renderer, const Spla
 
 using Instances = std::set<std::pair<uint32_t, uint32_t>>;        // (splat, tile)
 
-// A round splat whose box has this radius in pixels, found with the reference.
+// A flat camera-facing splat in view XY, so its 2D screen ellipse has no off-axis perspective stretch.
+Splat Disk(const SplatFrame &frame, glm::vec2 pixel, float depth, float sigmaX, float sigmaY, glm::vec4 color)
+{
+	const float     perPixel = depth / std::abs(frame.focal[0]);
+	const glm::mat3 toWorld  = glm::transpose(glm::mat3(glm::make_mat4(frame.view)));
+	const float     sigmaZ   = std::min(sigmaX, sigmaY) * 1e-3f;
+	const glm::mat3 basis    = toWorld * glm::mat3(glm::scale(glm::mat4(1.0f), glm::vec3(sigmaX, sigmaY, sigmaZ) * perPixel));
+	return {.position = AtPixel(frame, pixel, depth), .covariance = basis * glm::transpose(basis), .color = color};
+}
+
+// A circular splat whose tight ellipse AABB has this radius in pixels, found with the reference.
 Splat Boxed(const SplatFrame &frame, glm::vec2 pixel, float depth, float radius, glm::vec4 color)
 {
 	float sigma = radius / 3.0f;
 	for (int i = 0; i < 32; ++i)
 	{
 		Scene probe;
-		probe.Add(Round(frame, pixel, depth, sigma, color));
-		sigma *= radius / static_cast<float>(Project(probe, frame, 0, 0)->radius);
+		probe.Add(Disk(frame, pixel, depth, sigma, sigma, color));
+		sigma *= radius / static_cast<float>(Project(probe, frame, 0, 0)->radii.x);
 	}
-	return Round(frame, pixel, depth, sigma, color);
+	return Disk(frame, pixel, depth, sigma, sigma, color);
 }
 
-// How a splat lies over the target, and the number of tiles its box then touches.
+// A horizontal stroke whose tight ellipse AABB has `rx` pixels horizontally and `ry` pixels vertically.
+Splat BoxedStrip(const SplatFrame &frame, glm::vec2 pixel, float depth, float rx, float ry, glm::vec4 color)
+{
+	float major = rx / 3.0f;
+	float minor = ry / 3.0f;
+	for (int i = 0; i < 32; ++i)
+	{
+		Scene probe;
+		probe.Add(Disk(frame, pixel, depth, major, minor, color));
+		const Expected p = Project(probe, frame, 0, 0).value();
+		major *= rx / static_cast<float>(p.radii.x);
+		minor *= ry / static_cast<float>(p.radii.y);
+	}
+	return Disk(frame, pixel, depth, major, minor, color);
+}
+
+// How a splat lies over the target, and the number of tiles its ellipse then touches.
 struct BoxKind
 {
 	float    offset;        // Of the centre from a tile's corner
 	float    radius;
 	uint32_t tiles;
-	bool     above = false;        // Centred above the target, so that only the top row of tiles is touched
+	bool     strip = false;        // Horizontal 1-row ellipse along the top row of tiles
 };
 
 struct MixedScene
@@ -929,12 +1010,12 @@ struct MixedScene
 
 // For a target of 640 by 512 pixels, in thread groups of 256: the first has only splats of 16 tiles, the most a group
 // can reserve for; the third only splats that touch none or more than 16; the second and the last, which is partly
-// filled, every kind. Nothing when a box is not what it is meant to be.
+// filled, every kind. Nothing when an ellipse does not touch the expected count of tiles.
 std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 {
-	constexpr std::array kinds{BoxKind{8.0f, 4.0f, 1}, BoxKind{0.0f, 8.0f, 4}, BoxKind{8.0f, 16.0f, 9}, BoxKind{0.0f, 24.0f, 16},
-	                           BoxKind{0.0f, 120.0f, 16, true}, BoxKind{8.0f, 128.0f, 17, true}, BoxKind{8.0f, 32.0f, 25}, BoxKind{0.0f, 56.0f, 64}};
-	// Two more kinds: culled, and visible with a box that misses the target
+	constexpr std::array kinds{BoxKind{8.0f, 4.0f, 1}, BoxKind{0.0f, 8.0f, 4}, BoxKind{8.0f, 16.0f, 9}, BoxKind{0.0f, 27.0f, 16},
+	                           BoxKind{0.0f, 120.0f, 16, true}, BoxKind{8.0f, 128.0f, 17, true}, BoxKind{8.0f, 32.0f, 21}, BoxKind{0.0f, 56.0f, 52}};
+	// Two more kinds: culled, and visible with an ellipse that misses the target
 	constexpr uint32_t   kCulled = kinds.size(), kOffTarget = kinds.size() + 1;
 	constexpr std::array noneSmall{kCulled, kOffTarget, 6u, 7u};
 	const glm::vec4      color(1.0f, 1.0f, 1.0f, 0.5f);
@@ -945,10 +1026,9 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 		const uint32_t group = i / 256;
 		const uint32_t kind  = group == 0 ? 3u : group == 2 ? noneSmall[i % noneSmall.size()] :
 		                                                      i % (kOffTarget + 1);
-		const bool     above = kind < kinds.size() && kinds[kind].above;
-		// Columns and rows that keep the boxes on the target. A splat centred above it takes only a column: its box is
-		// within the sides, and reaches past the top into the first row of tiles.
-		const uint32_t column = above ? 8 + i % 24 : 4 + i % 32, row = 4 + i * 7 % 24;
+		const bool     strip = kind < kinds.size() && kinds[kind].strip;
+		// Columns and rows that keep the ellipses on the target.
+		const uint32_t column = strip ? 9 + i % 22 : 4 + i % 32, row = 4 + i * 7 % 24;
 		const float    depth = 3.0f + 0.001f * i;
 		if (kind == kCulled)
 		{
@@ -958,11 +1038,15 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 		{
 			mixed.scene.Add(Boxed(frame, {-40.0f, kTile * row + 8.0f}, depth, 4.0f, color));
 		}
+		else if (strip)
+		{
+			const BoxKind &box = kinds[kind];
+			mixed.scene.Add(BoxedStrip(frame, {kTile * column + box.offset, 8.0f}, depth, box.radius, 4.0f, color));
+		}
 		else
 		{
-			const BoxKind  &box = kinds[kind];
-			const glm::vec2 pixel(kTile * column + box.offset, box.above ? 8.0f - box.radius : kTile * row + box.offset);
-			mixed.scene.Add(Boxed(frame, pixel, depth, box.radius, color));
+			const BoxKind &box = kinds[kind];
+			mixed.scene.Add(Boxed(frame, {kTile * column + box.offset, kTile * row + box.offset}, depth, box.radius, color));
 		}
 
 		const std::optional<Expected> projected = Project(mixed.scene, frame, i, 0);
@@ -970,8 +1054,8 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 		bool                          clear = true;        // Of the tiles' edges, so that the shader finds the same tiles
 		if (projected)
 		{
-			tiles = TouchedTiles(projected->screen, projected->radius, extent);
-			clear = TouchedTiles(projected->screen, projected->radius - 0.5, extent) == TouchedTiles(projected->screen, projected->radius + 0.5, extent);
+			tiles = TouchedTiles(*projected, extent);
+			clear = TouchedTiles(*projected, extent, -0.5) == TouchedTiles(*projected, extent, 0.5);
 		}
 		if (!clear || projected.has_value() == (kind == kCulled) || tiles.size() != (kind < kinds.size() ? kinds[kind].tiles : 0u))
 		{
@@ -1089,9 +1173,9 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 				ROJO_ASSERT(first == last);
 				continue;
 			}
-			// A box edge this close to a tile's edge may fall either way
-			const std::set<uint32_t> inner = TouchedTiles(expected->screen, expected->radius - 0.05, extent);
-			const std::set<uint32_t> outer = TouchedTiles(expected->screen, expected->radius + 0.05, extent);
+			// An ellipse edge this close to a tile's edge may fall either way
+			const std::set<uint32_t> inner = TouchedTiles(*expected, extent, -0.05);
+			const std::set<uint32_t> outer = TouchedTiles(*expected, extent, 0.05);
 			std::set<uint32_t>       tiles;
 			for (auto it = first; it != last; ++it)
 			{
@@ -1122,12 +1206,12 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 				return false;
 			}
 			required += inner.size();
-			capped += expected->radius == frame.maxSplatRadius;
+			capped += expected->radii.x == frame.maxSplatRadius || expected->radii.y == frame.maxSplatRadius;
 			const double x = (expected->screen.x / extent.width) * 2.0 - 1.0;
 			limited += std::abs(x) > 1.3;
 		}
 		// The scene reaches every case
-		ROJO_ASSERT(culled > 50 && limited > 0 && capped > 3 && required > 1000);
+		ROJO_ASSERT(culled > 50 && limited > 0 && capped > 3 && required > 500);
 #endif
 	}
 	return true;
@@ -1218,7 +1302,7 @@ ROJO_TEST(ComputeTileRangesDoNotSurviveTheFrame)
 	const Extent2D   extent{100, 60};
 	const SplatFrame frame = MakeFrame(extent);
 	// The camera turned so far that only the last splat stays
-	const SplatFrame turned = MakeFrame(extent, 1.0f, glm::rotate(glm::mat4(1.0f), glm::radians(55.0f), glm::vec3(0.0f, 1.0f, 0.0f)) * ViewMatrix());
+	const SplatFrame turned = MakeFrame(extent, 1.0f, glm::rotate(glm::mat4(1.0f), glm::radians(95.0f), glm::vec3(0.0f, 1.0f, 0.0f)) * ViewMatrix());
 	Scene            scene;
 	for (uint32_t i = 0; i < 12; ++i)
 	{
@@ -1482,7 +1566,7 @@ ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
 	}
 	const std::optional<Expected> projected = Project(small, frame, 0, 0);
 	ROJO_ASSERT(projected.has_value());
-	const std::set<uint32_t> tiles = TouchedTiles(projected->screen, projected->radius, extent);
+	const std::set<uint32_t> tiles = TouchedTiles(*projected, extent);
 	ROJO_ASSERT_EQ(size_t(16), tiles.size());
 	Instances instances;
 	for (uint32_t i = 0; i < small.Count(); ++i)
@@ -1799,7 +1883,40 @@ ROJO_TEST(ComputePreprocessCullsWhatIsNotFinite)
 		}
 	}
 	ROJO_ASSERT(culled);
-	ROJO_ASSERT_EQ(TouchedTiles(glm::dvec2(40.0, 40.0), Project(scene, frame, 0, 0)->radius, extent).size(), size_t(output->counter));
+	ROJO_ASSERT_EQ(TouchedTiles(Project(scene, frame, 0, 0).value(), extent).size(), size_t(output->counter));
+#endif
+	return true;
+}
+
+ROJO_TEST(ComputePreprocessTightEllipseCullsEmptyTiles)
+{
+	const Extent2D   extent{640, 480};
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+
+	// Thin 45-degree diagonal stroke: an isotropic square box would cover ~16x16 = 256 tiles, while exact
+	// ellipse-vs-tile culling emits far fewer tiles without losing any covered pixel.
+	Scene diagonal;
+	diagonal.Add(Stroke(frame, {320.0f, 240.0f}, 4.0f, 45.0f, 2.5f, 0.785398f, {0.9f, 0.5f, 0.2f, 0.9f}));
+	const auto drawnDiag = Draw(diagonal, std::array{view}, {.tilesPerSplat = 256});
+	ROJO_ASSERT(drawnDiag.has_value());
+	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawnDiag->front(), diagonal, view));
+	ROJO_ASSERT(MatchesTheBlend(drawnDiag->front(), diagonal, view));
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(drawnDiag->front().counter < 64);
+#endif
+
+	// Low-opacity splat shrinks its cutoff t = 2*ln(opacity*255) < 8.0 and emits fewer tiles than an opaque one.
+	Scene opaque, faint;
+	opaque.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 20.0f, {0.8f, 0.6f, 0.4f, 0.9f}));
+	faint.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 20.0f, {0.8f, 0.6f, 0.4f, 0.01f}));
+	const auto drawnOpaque = Draw(opaque, std::array{view}, {.tilesPerSplat = 128});
+	const auto drawnFaint  = Draw(faint, std::array{view}, {.tilesPerSplat = 128});
+	ROJO_ASSERT(drawnOpaque.has_value() && drawnFaint.has_value());
+	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawnFaint->front(), faint, view));
+	ROJO_ASSERT(MatchesTheBlend(drawnFaint->front(), faint, view));
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT(drawnFaint->front().counter * 2 < drawnOpaque->front().counter);
 #endif
 	return true;
 }
@@ -1979,7 +2096,7 @@ ROJO_TEST(ComputeMakesRoomWhileFramesAreInFlight)
 	for (uint32_t splat = 0; splat < scene.Count(); ++splat)
 	{
 		const Expected projected = Project(scene, frame, splat, 0).value();
-		instances += static_cast<uint32_t>(TouchedTiles(projected.screen, projected.radius, extent).size());
+		instances += static_cast<uint32_t>(TouchedTiles(projected, extent).size());
 	}
 	ROJO_ASSERT(instances > 16 * scene.Count());
 	ROJO_ASSERT_EQ(2 * instances, capacity);
