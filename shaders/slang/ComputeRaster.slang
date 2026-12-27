@@ -1,6 +1,7 @@
-// Tile-based compute rasterization: projects the splats and makes one instance per 16x8 tile a splat touches,
-// and finds each tile's piece of the instances sorted by tile and depth. The tile rasterize passes live in
-// ComputeRasterTileFp16.slang and ComputeRasterTileFp32.slang so their groupshared arrays are not declared in
+// Tile-based compute rasterization: projects the splats and makes one instance per 32x16 super-tile a splat
+// touches (packing the 4-bit 16x8 sub-tile overlap mask in pair.y[31:28] and splatIndex in pair.y[27:0]), and
+// finds each super-tile's piece of the instances sorted by super-tile and depth. The tile rasterize passes live
+// in ComputeRasterTileFp16.slang and ComputeRasterTileFp32.slang so their groupshared arrays are not declared in
 // these entries on Metal and so Float16 stays isolated to the FP16 entry.
 // The C++ side is src/rojo/compute_raster.cpp, which also sorts the instances between these passes.
 
@@ -8,8 +9,11 @@ import RojoRHI;
 import SplatProjection;
 
 static const uint GROUP_SIZE = 256;
-static const uint TILE_WIDTH = 16;
-static const uint TILE_HEIGHT = 8;
+static const uint TILE_WIDTH = 32;
+static const uint TILE_HEIGHT = 16;
+static const uint SUBTILE_WIDTH = 16;
+static const uint SUBTILE_HEIGHT = 8;
+static const uint SUBTILE_MASK_SHIFT = 28;
 // sqrt(0.5 * log2(e)), so squaring the pre-scaled Cholesky factor yields the base-2 Gaussian falloff directly.
 static const float SQRT_HALF_LOG2_E = 0.849321800288019;
 // No instances are reserved once the counter is this far, so that it does not wrap. A reservation is for a piece of a
@@ -38,9 +42,9 @@ struct Gaussian2D
     uint colorBA;        // packHalf2x16(b, -1.0)
 };
 
-// Exact tile coverage of a splat's opacity-adaptive ellipse d^T cov^-1 d <= t, clamped to its tight AABB.
-// Small AABBs (<= 16 tiles) store an exact 16-bit overlap mask; larger AABBs use an exact slab walk along the
-// shorter tile axis.
+// Exact 32x16 super-tile coverage of a splat's opacity-adaptive ellipse d^T cov^-1 d <= t, clamped to its tight
+// AABB. Small AABBs (<= 16 super-tiles) store both an exact 16-bit super-tile mask and all 16 4-bit 16x8 sub-tile
+// masks in uint2; larger AABBs use an exact slab walk along the shorter tile axis.
 struct TileBounds
 {
     int2 first;
@@ -48,10 +52,12 @@ struct TileBounds
     uint count;
     uint aabbTiles;
     uint smallMask;
+    uint2 smallSubMasks;
     bool walkY;
-    float2 screenUV;
-    float2 tileStepUV;
-    float slope;
+    float2 screenPos;
+    float3 rawFactor;
+    float bOverC;
+    float bOverA;
     float widthScale;
     float invSqrtCovVV;
     float t;
@@ -115,38 +121,91 @@ bool isFiniteBits(float value)
     return (asuint(value) & 0x7f800000u) != 0x7f800000u;
 }
 
-// Evaluates d^T cov^-1 d = (l11 x + l21 y)^2 + (l22 y)^2 using the unclamped Cholesky factor.
-float evalQuadraticForm(float3 factor, float x, float y)
+// Evaluates d^T cov^-1 d = (l11 x + l21 y)^2 + (l22 y)^2 on a horizontal line with precomputed wy = l21*y and vSq = (l22*y)^2.
+float evalQuadraticH(float l11, float x, float wy, float vSq)
 {
-    float u = factor.x * x + factor.y * y;
-    float v = factor.z * y;
-    return u * u + v * v;
+    float u = fma(l11, x, wy);
+    return fma(u, u, vSq);
 }
 
-// Exact FlashGS 4-edge + center-inside test for whether ellipse d^T cov^-1 d <= t overlaps tile (tx, ty).
-// Note -qb/qa = b/c and -qb/qc = b/a, independent of det.
-bool ellipseOverlapsTile(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t)
+// Evaluates d^T cov^-1 d on a vertical line with precomputed ux = l11*x.
+float evalQuadraticV(float3 factor, float ux, float y)
 {
-    float rx0 = float(tile.x * int(TILE_WIDTH)) - screenPos.x;
-    float rx1 = rx0 + float(TILE_WIDTH);
-    float ry0 = float(tile.y * int(TILE_HEIGHT)) - screenPos.y;
-    float ry1 = ry0 + float(TILE_HEIGHT);
+    float u = fma(factor.y, y, ux);
+    float v = factor.z * y;
+    return fma(u, u, v * v);
+}
 
-    if (rx0 <= 0.0 && 0.0 <= rx1 && ry0 <= 0.0 && 0.0 <= ry1)
-    {
-        return true;
-    }
+// Bitmask of the four 16x8 sub-tiles of super-tile `tile` that lie at least partly inside `viewport`.
+// Bit layout: 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1). Sub-tile (0,0) is always on-target for valid super-tiles.
+uint validSubTileMask(int2 tile, float2 viewport)
+{
+    bool hasR = float(tile.x * int(TILE_WIDTH) + int(SUBTILE_WIDTH)) < viewport.x;
+    bool hasB = float(tile.y * int(TILE_HEIGHT) + int(SUBTILE_HEIGHT)) < viewport.y;
+    return 1u | (hasR ? 2u : 0u) | (hasB ? 4u : 0u) | ((hasR && hasB) ? 8u : 0u);
+}
 
-    float x0 = clamp(bOverC * ry0, rx0, rx1);
-    float x1 = clamp(bOverC * ry1, rx0, rx1);
-    float y0 = clamp(bOverA * rx0, ry0, ry1);
-    float y1 = clamp(bOverA * rx1, ry0, ry1);
+// Exact FlashGS 4-edge + center-inside test across all four 16x8 sub-tiles of 32x16 super-tile `tile`, reusing
+// the shared interior horizontal (yM) and vertical (xM) split edges. Note -qb/qa = b/c and -qb/qc = b/a.
+uint ellipseSubTileMask(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t, float2 viewport)
+{
+    float x0 = float(tile.x * int(TILE_WIDTH)) - screenPos.x;
+    float xM = x0 + float(SUBTILE_WIDTH);
+    float x1 = x0 + float(TILE_WIDTH);
+    float y0 = float(tile.y * int(TILE_HEIGHT)) - screenPos.y;
+    float yM = y0 + float(SUBTILE_HEIGHT);
+    float y1 = y0 + float(TILE_HEIGHT);
 
-    float d0 = evalQuadraticForm(factor, x0, ry0);
-    float d1 = evalQuadraticForm(factor, x1, ry1);
-    float d2 = evalQuadraticForm(factor, rx0, y0);
-    float d3 = evalQuadraticForm(factor, rx1, y1);
-    return min(min(d0, d1), min(d2, d3)) <= t;
+    // Three horizontal lines y = y0, yM, y1 split into left [x0, xM] and right [xM, x1] segments
+    float cx0 = bOverC * y0;
+    float wy0 = factor.y * y0;
+    float v0 = factor.z * y0;
+    float v0Sq = v0 * v0;
+    float h0L = evalQuadraticH(factor.x, clamp(cx0, x0, xM), wy0, v0Sq);
+    float h0R = evalQuadraticH(factor.x, clamp(cx0, xM, x1), wy0, v0Sq);
+
+    float cxM = bOverC * yM;
+    float wyM = factor.y * yM;
+    float vM = factor.z * yM;
+    float vMSq = vM * vM;
+    float hML = evalQuadraticH(factor.x, clamp(cxM, x0, xM), wyM, vMSq);
+    float hMR = evalQuadraticH(factor.x, clamp(cxM, xM, x1), wyM, vMSq);
+
+    float cx1 = bOverC * y1;
+    float wy1 = factor.y * y1;
+    float v1 = factor.z * y1;
+    float v1Sq = v1 * v1;
+    float h1L = evalQuadraticH(factor.x, clamp(cx1, x0, xM), wy1, v1Sq);
+    float h1R = evalQuadraticH(factor.x, clamp(cx1, xM, x1), wy1, v1Sq);
+
+    // Three vertical lines x = x0, xM, x1 split into top [y0, yM] and bottom [yM, y1] segments
+    float cy0 = bOverA * x0;
+    float ux0 = factor.x * x0;
+    float v0T = evalQuadraticV(factor, ux0, clamp(cy0, y0, yM));
+    float v0B = evalQuadraticV(factor, ux0, clamp(cy0, yM, y1));
+
+    float cyM = bOverA * xM;
+    float uxM = factor.x * xM;
+    float vMT = evalQuadraticV(factor, uxM, clamp(cyM, y0, yM));
+    float vMB = evalQuadraticV(factor, uxM, clamp(cyM, yM, y1));
+
+    float cy1 = bOverA * x1;
+    float ux1 = factor.x * x1;
+    float v1T = evalQuadraticV(factor, ux1, clamp(cy1, y0, yM));
+    float v1B = evalQuadraticV(factor, ux1, clamp(cy1, yM, y1));
+
+    bool inXL = (x0 <= 0.0 && 0.0 <= xM);
+    bool inXR = (xM <= 0.0 && 0.0 <= x1);
+    bool inYT = (y0 <= 0.0 && 0.0 <= yM);
+    bool inYB = (yM <= 0.0 && 0.0 <= y1);
+
+    bool hit0 = (inXL && inYT) || (min(min(h0L, hML), min(v0T, vMT)) <= t);
+    bool hit1 = (inXR && inYT) || (min(min(h0R, hMR), min(vMT, v1T)) <= t);
+    bool hit2 = (inXL && inYB) || (min(min(hML, h1L), min(v0B, vMB)) <= t);
+    bool hit3 = (inXR && inYB) || (min(min(hMR, h1R), min(vMB, v1B)) <= t);
+
+    uint mask = (hit0 ? 1u : 0u) | (hit1 ? 2u : 0u) | (hit2 ? 4u : 0u) | (hit3 ? 8u : 0u);
+    return mask & validSubTileMask(tile, viewport);
 }
 
 // Exact interval [uLo, uHi] where ellipse intersects line v = rv (relative to center). False when it misses.
@@ -160,7 +219,8 @@ bool evalEllipseLine(TileBounds bounds, float rv, out float uLo, out float uHi)
         uHi = 0.0;
         return false;
     }
-    float uc = bounds.slope * rv;
+    float slope = bounds.walkY ? bounds.bOverC : bounds.bOverA;
+    float uc = slope * rv;
     float du = bounds.widthScale * sqrt(disc);
     uLo = uc - du;
     uHi = uc + du;
@@ -172,8 +232,10 @@ bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
                    inout bool validPrev, inout float uPrevLo, inout float uPrevHi,
                    out int tuFirst, out int tuLast)
 {
-    float rv0 = float(tileV) * bounds.tileStepUV.y - bounds.screenUV.y;
-    float rv1 = rv0 + bounds.tileStepUV.y;
+    float2 screenUV = bounds.walkY ? bounds.screenPos : bounds.screenPos.yx;
+    float2 tileStepUV = bounds.walkY ? float2(TILE_WIDTH, TILE_HEIGHT) : float2(TILE_HEIGHT, TILE_WIDTH);
+    float rv0 = float(tileV) * tileStepUV.y - screenUV.y;
+    float rv1 = rv0 + tileStepUV.y;
 
     float uNextLo, uNextHi;
     bool validNext = evalEllipseLine(bounds, rv1, uNextLo, uNextHi);
@@ -216,8 +278,8 @@ bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
         tuLast = 0;
         return false;
     }
-    tuFirst = max(uFirst, int(floor((bounds.screenUV.x + uLo) / bounds.tileStepUV.x)));
-    tuLast = min(uLast, int(floor((bounds.screenUV.x + uHi) / bounds.tileStepUV.x)));
+    tuFirst = max(uFirst, int(floor((screenUV.x + uLo) / tileStepUV.x)));
+    tuLast = min(uLast, int(floor((screenUV.x + uHi) / tileStepUV.x)));
     return tuFirst <= tuLast;
 }
 
@@ -236,8 +298,31 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         return bounds;
     }
 
-    bounds.first = max(int2(floor((screenPos - float2(rx, ry)) / float2(TILE_WIDTH, TILE_HEIGHT))), int2(0, 0));
-    bounds.last = min(int2(floor((screenPos + float2(rx, ry)) / float2(TILE_WIDTH, TILE_HEIGHT))), int2(root.tileCount) - 1);
+    // Fast path (~60-75% of splats in real 3DGS scenes): the tight ellipse AABB lies entirely within one 16x8
+    // sub-tile, so the center is guaranteed inside it and zero edge-quadratic evaluations or divisions are needed.
+    int2 subFirst = int2(floor((screenPos - float2(rx, ry)) / float2(SUBTILE_WIDTH, SUBTILE_HEIGHT)));
+    int2 subLast = int2(floor((screenPos + float2(rx, ry)) / float2(SUBTILE_WIDTH, SUBTILE_HEIGHT)));
+    if (all(subFirst == subLast))
+    {
+        if (subFirst.x < 0 || subFirst.y < 0 ||
+            float(subFirst.x * int(SUBTILE_WIDTH)) >= root.viewport.x ||
+            float(subFirst.y * int(SUBTILE_HEIGHT)) >= root.viewport.y)
+        {
+            return bounds;
+        }
+        int2 superTile = subFirst >> 1;
+        uint subMask = 1u << (((uint(subFirst.y) & 1u) << 1) | (uint(subFirst.x) & 1u));
+        bounds.first = superTile;
+        bounds.last = superTile;
+        bounds.aabbTiles = 1u;
+        bounds.smallMask = 1u;
+        bounds.smallSubMasks = uint2(subMask, 0u);
+        bounds.count = 1u;
+        return bounds;
+    }
+
+    bounds.first = max(subFirst >> 1, int2(0, 0));
+    bounds.last = min(subLast >> 1, int2(root.tileCount) - 1);
     if (bounds.first.x > bounds.last.x || bounds.first.y > bounds.last.y)
     {
         return bounds;
@@ -246,38 +331,49 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     uint boxW = uint(bounds.last.x - bounds.first.x + 1);
     uint boxH = uint(bounds.last.y - bounds.first.y + 1);
     bounds.aabbTiles = boxW * boxH;
+    bounds.screenPos = screenPos;
+    bounds.rawFactor = rawFactor;
+    bounds.bOverC = b / c;
+    bounds.bOverA = b / a;
+    bounds.t = t;
 
     if (bounds.aabbTiles <= SMALL_SPLAT_TILES)
     {
-        float bOverC = b / c;
-        float bOverA = b / a;
         uint mask = 0u;
+        uint2 subMasks = uint2(0u, 0u);
         uint bit = 0u;
         for (int ty = bounds.first.y; ty <= bounds.last.y; ++ty)
         {
             for (int tx = bounds.first.x; tx <= bounds.last.x; ++tx)
             {
-                if (ellipseOverlapsTile(int2(tx, ty), screenPos, rawFactor, bOverC, bOverA, t))
+                uint subMask = ellipseSubTileMask(int2(tx, ty), screenPos, rawFactor, bounds.bOverC, bounds.bOverA, t, root.viewport);
+                if (subMask != 0u)
                 {
                     mask |= (1u << bit);
+                    if (bit < 8u)
+                    {
+                        subMasks.x |= (subMask << (bit * 4u));
+                    }
+                    else
+                    {
+                        subMasks.y |= (subMask << ((bit - 8u) * 4u));
+                    }
                 }
                 ++bit;
             }
         }
         bounds.smallMask = mask;
+        bounds.smallSubMasks = subMasks;
         bounds.count = countbits(mask);
         return bounds;
     }
 
     // Larger AABBs: walk slabs along the shorter tile axis (reusing each shared edge intersection).
     bounds.walkY = boxH <= boxW;
-    bounds.t = t;
     int vFirst, vLast, uFirst, uLast;
+    float vStep, vOrigin;
     if (bounds.walkY)
     {
-        bounds.screenUV = screenPos;
-        bounds.tileStepUV = float2(TILE_WIDTH, TILE_HEIGHT);
-        bounds.slope = b / c;
         bounds.invSqrtCovVV = 1.0 / sqrtC;
         bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
         bounds.ruEll = rxEll;
@@ -286,12 +382,11 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         vLast = bounds.last.y;
         uFirst = bounds.first.x;
         uLast = bounds.last.x;
+        vStep = float(TILE_HEIGHT);
+        vOrigin = screenPos.y;
     }
     else
     {
-        bounds.screenUV = screenPos.yx;
-        bounds.tileStepUV = float2(TILE_HEIGHT, TILE_WIDTH);
-        bounds.slope = b / a;
         bounds.invSqrtCovVV = 1.0 / sqrtA;
         bounds.widthScale = sqrtDet * bounds.invSqrtCovVV;
         bounds.ruEll = ryEll;
@@ -300,10 +395,12 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         vLast = bounds.last.x;
         uFirst = bounds.first.y;
         uLast = bounds.last.y;
+        vStep = float(TILE_WIDTH);
+        vOrigin = screenPos.x;
     }
 
     float uPrevLo, uPrevHi;
-    bool validPrev = evalEllipseLine(bounds, float(vFirst) * bounds.tileStepUV.y - bounds.screenUV.y, uPrevLo, uPrevHi);
+    bool validPrev = evalEllipseLine(bounds, float(vFirst) * vStep - vOrigin, uPrevLo, uPrevHi);
     uint count = 0u;
     for (int tileV = vFirst; tileV <= vLast; ++tileV)
     {
@@ -515,9 +612,11 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
             mask &= mask - 1u;
             uint tx = uint(bounds.first.x) + (bit % boxW);
             uint ty = uint(bounds.first.y) + (bit / boxW);
+            uint subMask = (bit < 8u ? (bounds.smallSubMasks.x >> (bit * 4u)) : (bounds.smallSubMasks.y >> ((bit - 8u) * 4u))) & 0xFu;
             uint tileId = ty * root.tileCount.x + tx;
             uint packedKey = (tileId << root.depthBits) | depthKey;
-            rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
+            uint packedVal = (subMask << SUBTILE_MASK_SHIFT) | splatIndex;
+            rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, packedVal));
             ++instance;
         }
         return;
@@ -537,8 +636,10 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
     int uFirst = bounds.walkY ? bounds.first.x : bounds.first.y;
     int uLast = bounds.walkY ? bounds.last.x : bounds.last.y;
 
+    float vStep = bounds.walkY ? float(TILE_HEIGHT) : float(TILE_WIDTH);
+    float vOrigin = bounds.walkY ? bounds.screenPos.y : bounds.screenPos.x;
     float uPrevLo, uPrevHi;
-    bool validPrev = evalEllipseLine(bounds, float(vFirst) * bounds.tileStepUV.y - bounds.screenUV.y, uPrevLo, uPrevHi);
+    bool validPrev = evalEllipseLine(bounds, float(vFirst) * vStep - vOrigin, uPrevLo, uPrevHi);
 
     for (int tileV = vFirst; tileV <= vLast && totalRemaining > 0u; ++tileV)
     {
@@ -568,9 +669,18 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
             {
                 uint tx = uint(bounds.walkY ? tileU : tileV);
                 uint ty = uint(bounds.walkY ? tileV : tileU);
+                int2 superTile = int2(int(tx), int(ty));
+                uint subMask = ellipseSubTileMask(superTile, bounds.screenPos, bounds.rawFactor, bounds.bOverC, bounds.bOverA, bounds.t, root.viewport);
+                if (subMask == 0u)
+                {
+                    // Grazing FP edge vs nextSlabRange or off-screen edge sub-tile: mark valid on-screen sub-tiles
+                    // conservatively so emitted instances match bounds.count with zero uninitialized holes.
+                    subMask = validSubTileMask(superTile, root.viewport);
+                }
                 uint tileId = ty * root.tileCount.x + tx;
                 uint packedKey = (tileId << root.depthBits) | depthKey;
-                rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
+                uint packedVal = (subMask << SUBTILE_MASK_SHIFT) | splatIndex;
+                rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, packedVal));
             }
             ++instance;
             --remainingInChunk;

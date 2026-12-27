@@ -25,12 +25,13 @@ static_assert(sizeof(Gaussian2D) == 24);
 static_assert(offsetof(Gaussian2D, factorXY) == 8);
 static_assert(offsetof(Gaussian2D, colorRG) == 16);
 
-// What the preprocess pass writes: the projected splats, and one packed instance per tile that a splat's
-// bounds touch. All buffers need BufferUsage::ShaderWrite.
+// What the preprocess pass writes: the projected splats, and one packed instance per 32x16 super-tile that a
+// splat's bounds touch. pair.y packs the 4-bit 16x8 sub-tile overlap mask in bits [31:28] and splatIndex in
+// bits [27:0]. All buffers need BufferUsage::ShaderWrite.
 struct TileInstances
 {
 	rojoRHI::Buffer gaussians;        // A Gaussian2D per splat
-	rojoRHI::Buffer pairs;            // uint2((tile << depthBits) | quantizedDepth, splatIndex) per instance
+	rojoRHI::Buffer pairs;            // uint2((tile << depthBits) | quantizedDepth, (subMask << 28) | splatIndex)
 	// One uint: the instances of the frame, which can exceed `capacity`. Splats stop adding to it at
 	// ComputeRaster::kMaxTileInstances.
 	rojoRHI::Buffer counter;
@@ -41,31 +42,41 @@ struct TileInstances
 // instances beyond the room, and a later frame makes twice what that one needed, up to the limit.
 struct ComputeRasterSettings
 {
-	uint32_t tilesPerSplat    = 16;
+	uint32_t tilesPerSplat    = 6;
 	uint32_t maxTileInstances = UINT32_MAX;        // A limit below the device's own
 	bool     forceFp32        = false;             // Force the portable FP32 tile rasterizer even when float16 is available
 };
 
-// Draws splats with compute shaders: one packed (tile, quantizedDepth, splatIndex) instance per 16x8 tile a
-// splat touches, sorted in a single radix pass, and one 128-thread group per tile that blends its instances nearest
-// first into a texture (using dual-Gaussian half2 evaluation when Capabilities::float16 is supported, or FP32
-// fallback otherwise). The sort is always the portable prescan, whatever sort method and shader variant are set,
-// and there are no transmittance statistics.
+// Draws splats with compute shaders: one packed (superTile, quantizedDepth, subTileMask | splatIndex) instance
+// per 32x16 super-tile a splat touches, sorted in a single radix pass, and one 128-thread group per super-tile
+// (4x 32-lane SIMD-groups, each owning one 16x8 sub-tile via 2x2 coarsening and skipping empty pairs via the
+// 4-bit sub-tile mask) that blends its instances nearest first into a texture (using dual-Gaussian half2
+// evaluation when Capabilities::float16 is supported, or FP32 fallback otherwise).
 class ComputeRaster
 {
   public:
-	static constexpr uint32_t kTileWidth  = 16;
-	static constexpr uint32_t kTileHeight = 8;
+	static constexpr uint32_t kTileWidth        = 32;
+	static constexpr uint32_t kTileHeight       = 16;
+	static constexpr uint32_t kSubTileWidth     = 16;
+	static constexpr uint32_t kSubTileHeight    = 8;
+	static constexpr uint32_t kSplatIndexBits   = 28;
+	static constexpr uint32_t kMaxSplats        = 1u << kSplatIndexBits;
+	static constexpr uint32_t kSplatIndexMask   = kMaxSplats - 1u;
+	static constexpr uint32_t kSubTileMaskShift = kSplatIndexBits;
 	// The most tile instances of a frame on any device. Splats stop adding to the counter from there on, so that
 	// it cannot wrap. The same number as INSTANCE_LIMIT in shaders/slang/ComputeRaster.slang.
 	static constexpr uint32_t kMaxTileInstances = 1u << 30;
 	// Scale of the monotonic depth mapping q = z / (z + kDepthScale).
 	static constexpr float kDepthScale = 10.0f;
 
-	// Creates the pipelines. `targetFormat` is that of Composite's target; `maxSplats` is as for SplatPrecompute.
+	// Creates the pipelines. `targetFormat` is that of Composite's target; `maxSplats` is at most MaxSplats(device).
 	static rojoRHI::Result<ComputeRaster> Create(rojoRHI::Device &device, rojoRHI::Format targetFormat, uint32_t maxSplats,
 	                                             const ComputeRasterSettings &settings = {});
 	void                                  Destroy(rojoRHI::Device &device);
+
+	// The most splats a ComputeRaster accepts on `device`: bounded by SplatPrecompute's limit and the 28-bit
+	// splat index stored alongside the 4-bit sub-tile mask in pair.y.
+	static uint32_t MaxSplats(const rojoRHI::Device &device);
 
 	// The most tile instances a device with these limits allows: what one dispatch covers and what the sorter
 	// takes, up to kMaxTileInstances.

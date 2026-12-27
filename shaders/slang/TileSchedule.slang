@@ -1,6 +1,7 @@
-// Heavy-first tile scheduler with empty-tile skipping: buckets non-empty 16x8 tiles by splat count into 256
-// log-linear bins, reverse-scans them in one 256-thread workgroup so heaviest tiles dispatch first (eliminating
-// long-tail latency), scatters active tile indices into `tileOrder`, and writes DispatchIndirectArgs {activeTiles,1,1}.
+// Heavy-first tile scheduler with empty-tile skipping: buckets non-empty 32x16 super-tiles by splat count into
+// 256 log-linear bins, reverse-scans them in one 256-thread workgroup so heaviest super-tiles dispatch first
+// (eliminating long-tail latency), scatters active super-tile indices into `tileOrder`, and writes
+// DispatchIndirectArgs {groupsX, groupsY, 1} (+ activeTiles in word 3).
 // Uses only 32-bit uint atomics and groupshared prefix scan (zero Float16, zero subgroup ops, zero spin-waits).
 // The C++ side is src/rojo/compute_raster.cpp.
 

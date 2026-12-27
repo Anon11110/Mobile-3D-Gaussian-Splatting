@@ -191,6 +191,13 @@ void DestroyIfMade(Device &device, Handle &handle)
 
 }        // namespace
 
+uint32_t ComputeRaster::MaxSplats(const Device &device)
+{
+	// The projected splats are no larger per splat than what SplatPrecompute reaches at degree 0, and
+	// pair.y reserves bits [31:28] for the 4-bit 16x8 sub-tile overlap mask.
+	return std::min(SplatPrecompute::MaxSplats(device, 0), kMaxSplats);
+}
+
 uint32_t ComputeRaster::MaxTileInstances(const Limits &limits)
 {
 	// One group of the instance passes takes kGroupSize of them, and the sorter's pairs are the largest
@@ -202,8 +209,7 @@ uint32_t ComputeRaster::MaxTileInstances(const Limits &limits)
 
 Result<ComputeRaster> ComputeRaster::Create(Device &device, Format targetFormat, uint32_t maxSplats, const ComputeRasterSettings &settings)
 {
-	// The projected splats are no larger per splat than what SplatPrecompute reaches at degree 0
-	const uint32_t limit = SplatPrecompute::MaxSplats(device, 0);
+	const uint32_t limit = MaxSplats(device);
 	if (maxSplats > limit)
 	{
 		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("compute raster: {} splats exceed the device's limit of {}", maxSplats, limit)});
@@ -527,6 +533,7 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
                                Extent2D extent, const TileInstances &outputs)
 {
 	assert(inputs.count <= m_maxSplats);
+	assert(inputs.count <= kMaxSplats);
 	assert(inputs.count <= SplatPrecompute::MaxSplats(device, inputs.shDegree));
 
 	const uint32_t tilesX    = TilesX(extent.width);

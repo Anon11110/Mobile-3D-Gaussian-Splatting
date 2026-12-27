@@ -43,10 +43,22 @@ using msplat::rojo::TileInstances;
 namespace
 {
 
-constexpr uint32_t kTileWidth  = 16;
-constexpr uint32_t kTileHeight = 8;
-constexpr uint32_t kUntouched  = 0xDEADBEEF;
-constexpr uint32_t kShCoeffs   = 15;
+constexpr uint32_t kTileWidth     = ComputeRaster::kTileWidth;
+constexpr uint32_t kTileHeight    = ComputeRaster::kTileHeight;
+constexpr uint32_t kSubTileWidth  = ComputeRaster::kSubTileWidth;
+constexpr uint32_t kSubTileHeight = ComputeRaster::kSubTileHeight;
+constexpr uint32_t kUntouched     = 0xDEADBEEF;
+constexpr uint32_t kShCoeffs      = 15;
+
+uint32_t SplatIndex(uint32_t packedVal)
+{
+	return packedVal & ComputeRaster::kSplatIndexMask;
+}
+
+uint32_t SubTileMask(uint32_t packedVal)
+{
+	return packedVal >> ComputeRaster::kSubTileMaskShift;
+}
 
 using Image = std::vector<uint8_t>;        // Four channels, row 0 at the top
 
@@ -452,16 +464,17 @@ bool EllipseOverlapsRect(const Expected &expected, double x0, double x1, double 
 	return std::min({form(ex0, ry0), form(ex1, ry1), form(rx0, ey0), form(rx1, ey1)}) <= threshold;
 }
 
-// The tiles overlapped by the splat's opacity-adaptive ellipse clamped to its tight AABB.
-// `margin` shrinks (< 0) or expands (> 0) the AABB and tile rectangles by pixels for boundary tolerance checks.
-std::set<uint32_t> TouchedTiles(const Expected &expected, Extent2D extent, double margin = 0.0)
+// The 32x16 super-tiles overlapped by the splat's opacity-adaptive ellipse, mapped to their exact 4-bit
+// 16x8 sub-tile overlap mask (ignoring wholly off-screen sub-tiles on non-aligned targets).
+// `margin` shrinks (< 0) or expands (> 0) the AABB and sub-tile rectangles by pixels for boundary tolerance checks.
+std::map<uint32_t, uint32_t> TouchedSubTileMasks(const Expected &expected, Extent2D extent, double margin = 0.0)
 {
-	std::set<uint32_t> tiles;
-	const double       rx = expected.radii.x + margin;
-	const double       ry = expected.radii.y + margin;
+	std::map<uint32_t, uint32_t> masks;
+	const double                 rx = expected.radii.x + margin;
+	const double                 ry = expected.radii.y + margin;
 	if (rx < 0.0 || ry < 0.0)
 	{
-		return tiles;
+		return masks;
 	}
 	const int    right     = static_cast<int>(TilesX(extent.width)) - 1;
 	const int    bottom    = static_cast<int>(TilesY(extent.height)) - 1;
@@ -475,15 +488,47 @@ std::set<uint32_t> TouchedTiles(const Expected &expected, Extent2D extent, doubl
 	{
 		for (int x = firstX; x <= lastX; ++x)
 		{
-			const double x0 = x * double(kTileWidth) - margin;
-			const double x1 = (x + 1) * double(kTileWidth) + margin;
-			const double y0 = y * double(kTileHeight) - margin;
-			const double y1 = (y + 1) * double(kTileHeight) + margin;
-			if (x0 <= x1 && y0 <= y1 && EllipseOverlapsRect(expected, x0, x1, y0, y1, threshold))
+			uint32_t subMask = 0;
+			for (uint32_t sy = 0; sy < 2; ++sy)
 			{
-				tiles.insert(y * (right + 1) + x);
+				const uint32_t baseY = uint32_t(y) * kTileHeight + sy * kSubTileHeight;
+				if (baseY >= extent.height)
+				{
+					continue;
+				}
+				for (uint32_t sx = 0; sx < 2; ++sx)
+				{
+					const uint32_t baseX = uint32_t(x) * kTileWidth + sx * kSubTileWidth;
+					if (baseX >= extent.width)
+					{
+						continue;
+					}
+					const double x0 = double(baseX) - margin;
+					const double x1 = double(baseX + kSubTileWidth) + margin;
+					const double y0 = double(baseY) - margin;
+					const double y1 = double(baseY + kSubTileHeight) + margin;
+					if (x0 <= x1 && y0 <= y1 && EllipseOverlapsRect(expected, x0, x1, y0, y1, threshold))
+					{
+						subMask |= 1u << (sy * 2u + sx);
+					}
+				}
+			}
+			if (subMask != 0)
+			{
+				masks.emplace(uint32_t(y * (right + 1) + x), subMask);
 			}
 		}
+	}
+	return masks;
+}
+
+std::set<uint32_t> TouchedTiles(const Expected &expected, Extent2D extent, double margin = 0.0)
+{
+	std::set<uint32_t> tiles;
+	for (const auto &[tile, mask] : TouchedSubTileMasks(expected, extent, margin))
+	{
+		(void) mask;
+		tiles.insert(tile);
 	}
 	return tiles;
 }
@@ -745,12 +790,13 @@ std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, 
 		std::set<uint32_t> seenInTile;
 		for (int i = range.x; i < range.y; ++i)
 		{
-			const glm::uvec2 pair  = drawn.sortedPairs[i];
-			const uint32_t   pairT = pair.x >> drawn.depthBits;
-			const uint32_t   splat = pair.y;
-			if (pairT != tile || splat >= drawn.gaussians.size() || !seenInTile.insert(splat).second)
+			const glm::uvec2 pair    = drawn.sortedPairs[i];
+			const uint32_t   pairT   = pair.x >> drawn.depthBits;
+			const uint32_t   splat   = SplatIndex(pair.y);
+			const uint32_t   subMask = SubTileMask(pair.y);
+			if (pairT != tile || splat >= drawn.gaussians.size() || subMask == 0 || !seenInTile.insert(splat).second)
 			{
-				return fail(std::format("tile {} lists splat {} (tile {}) at {}, which is not a unique entry of its own", tile, splat, pairT, i));
+				return fail(std::format("tile {} lists splat {} (tile {}, subMask {:#x}) at {}, which is not a unique entry of its own", tile, splat, pairT, subMask, i));
 			}
 			++listed;
 			if (i > range.x)
@@ -760,11 +806,12 @@ std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, 
 				{
 					return fail(std::format("tile {} has out-of-order key {} before {}", tile, prev.x, pair.x));
 				}
-				const double near = SplatDepth(scene, frame, prev.y);
-				const double far  = SplatDepth(scene, frame, splat);
+				const uint32_t prevSplat = SplatIndex(prev.y);
+				const double   near      = SplatDepth(scene, frame, prevSplat);
+				const double   far       = SplatDepth(scene, frame, splat);
 				if (near > far + 1e-3 * std::max(near, far))
 				{
-					return fail(std::format("tile {} draws splat {} at depth {} before splat {} at depth {}", tile, prev.y, near, splat, far));
+					return fail(std::format("tile {} draws splat {} at depth {} before splat {} at depth {}", tile, prevSplat, near, splat, far));
 				}
 			}
 			lists[tile].push_back(splat);
@@ -828,15 +875,15 @@ bool MatchesTheBlend(const Drawn &drawn, const Scene &scene, const View &view)
 #endif
 	struct Projected
 	{
-		Expected           splat;
-		std::set<uint32_t> tiles;
+		Expected                     splat;
+		std::map<uint32_t, uint32_t> subTileMasks;
 	};
 	std::vector<Projected> splats;
 	for (uint32_t i = 0; i < scene.Count(); ++i)
 	{
 		if (const std::optional<Expected> projected = Project(scene, view.frame, i, 0))
 		{
-			splats.push_back({*projected, TouchedTiles(*projected, view.extent)});
+			splats.push_back({*projected, TouchedSubTileMasks(*projected, view.extent)});
 		}
 	}
 	std::ranges::stable_sort(splats, {}, [](const Projected &p) { return p.splat.depth; });
@@ -849,13 +896,15 @@ bool MatchesTheBlend(const Drawn &drawn, const Scene &scene, const View &view)
 	{
 		for (uint32_t column = 0; column < view.extent.width; ++column)
 		{
-			const uint32_t tile = (row / kTileHeight) * TilesX(view.extent.width) + column / kTileWidth;
+			const uint32_t tile   = (row / kTileHeight) * TilesX(view.extent.width) + column / kTileWidth;
+			const uint32_t subBit = 1u << ((((row % kTileHeight) / kSubTileHeight) << 1) | ((column % kTileWidth) / kSubTileWidth));
 			glm::dvec3     accumulated(0.0);
 			double         transmittance = 1.0;
 			bool           atTheCutoff   = false;
 			for (const Projected &p : splats)
 			{
-				if (!p.tiles.contains(tile) || transmittance < 1.0 / 255.0)
+				const auto found = p.subTileMasks.find(tile);
+				if (found == p.subTileMasks.end() || (found->second & subBit) == 0 || transmittance < 1.0 / 255.0)
 				{
 					continue;
 				}
@@ -1036,15 +1085,16 @@ struct MixedScene
 	Instances instances;
 };
 
-// For a target of 640 by 512 pixels (40x64 tiles), in thread groups of 256: the first has only splats of 16 tiles,
-// the most a group can reserve for; the third only splats that touch none or more than 16; the second and the last,
-// which is partly filled, every kind. Nothing when an ellipse does not touch the expected count of tiles.
+// For a target of 1280 by 1024 pixels (40x64 super-tiles of 32x16), in thread groups of 256: the first has only
+// splats of 16 super-tiles, the most a group can reserve for; the third only splats that touch none or more than 16;
+// the second and the last, which is partly filled, every kind. Nothing when an ellipse does not touch the expected
+// count of super-tiles.
 std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 {
-	constexpr std::array kinds{BoxKind{8.0f, 4.0f, 4.0f, 2.0f, 1}, BoxKind{0.0f, 0.0f, 8.0f, 4.0f, 4},
-	                           BoxKind{8.0f, 4.0f, 16.0f, 8.0f, 9}, BoxKind{0.0f, 0.0f, 27.0f, 13.5f, 16},
-	                           BoxKind{0.0f, 4.0f, 120.0f, 2.0f, 16, true}, BoxKind{8.0f, 4.0f, 128.0f, 2.0f, 17, true},
-	                           BoxKind{8.0f, 4.0f, 32.0f, 16.0f, 21}, BoxKind{0.0f, 0.0f, 56.0f, 28.0f, 52}};
+	constexpr std::array kinds{BoxKind{16.0f, 8.0f, 8.0f, 4.0f, 1}, BoxKind{0.0f, 0.0f, 16.0f, 8.0f, 4},
+	                           BoxKind{16.0f, 8.0f, 32.0f, 16.0f, 9}, BoxKind{0.0f, 0.0f, 54.0f, 27.0f, 16},
+	                           BoxKind{0.0f, 8.0f, 240.0f, 4.0f, 16, true}, BoxKind{16.0f, 8.0f, 256.0f, 4.0f, 17, true},
+	                           BoxKind{16.0f, 8.0f, 64.0f, 32.0f, 21}, BoxKind{0.0f, 0.0f, 112.0f, 56.0f, 52}};
 	// Two more kinds: culled, and visible with an ellipse that misses the target
 	constexpr uint32_t   kCulled = kinds.size(), kOffTarget = kinds.size() + 1;
 	constexpr std::array noneSmall{kCulled, kOffTarget, 6u, 7u};
@@ -1062,11 +1112,11 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 		const float    depth = 3.0f + 0.001f * i;
 		if (kind == kCulled)
 		{
-			mixed.scene.Add(Round(frame, {320.0f, 256.0f}, -2.0f, 4.0f, color));
+			mixed.scene.Add(Round(frame, {640.0f, 512.0f}, -2.0f, 4.0f, color));
 		}
 		else if (kind == kOffTarget)
 		{
-			mixed.scene.Add(Boxed(frame, {-40.0f, kTileHeight * row + 4.0f}, depth, 4.0f, color));
+			mixed.scene.Add(Boxed(frame, {-80.0f, kTileHeight * row + 8.0f}, depth, 8.0f, color));
 		}
 		else if (strip)
 		{
@@ -1117,15 +1167,15 @@ bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]
 	for (uint32_t i = 0; i < output.pairs.size(); ++i)
 	{
 		const glm::uvec2 pair = output.pairs[i];
-		const std::pair  instance{pair.y, pair.x >> output.depthBits};
+		const std::pair  instance{SplatIndex(pair.y), pair.x >> output.depthBits};
 		const bool       right = i < count ?
-		                             expected.contains(instance) && seen.insert(instance).second &&
+		                             SubTileMask(pair.y) != 0 && expected.contains(instance) && seen.insert(instance).second &&
 		                                 MatchesPackedDepthKey(pair.x, output.depthBits, SplatDepth(scene, frame, instance.first)) :
 		                             pair == glm::uvec2(kUntouched);
 		if (!right)
 		{
 			std::cerr << "instance " << i << " of " << count << " is splat " << instance.first << " in tile " << instance.second
-			          << ", with packed key " << pair.x << std::endl;
+			          << ", subMask " << SubTileMask(pair.y) << ", with packed key " << pair.x << std::endl;
 			return false;
 		}
 	}
@@ -1175,16 +1225,18 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 		const std::optional<Preprocessed> output = RunPreprocess(scene, frame, shDegree, extent, held, held);
 		ROJO_ASSERT(output.has_value());
 #ifndef MSPLAT_ROJO_NULL
-		uint32_t                                culled = 0, limited = 0, capped = 0;
-		std::set<std::pair<uint32_t, uint32_t>> listed;
+		uint32_t                                          culled = 0, limited = 0, capped = 0;
+		std::map<std::pair<uint32_t, uint32_t>, uint32_t> listed;
 		ROJO_ASSERT(output->counter <= held);
 		for (uint32_t i = 0; i < output->counter; ++i)
 		{
-			const glm::uvec2 pair  = output->pairs[i];
-			const uint32_t   splat = pair.y;
-			const uint32_t   tile  = pair.x >> output->depthBits;
+			const glm::uvec2 pair    = output->pairs[i];
+			const uint32_t   splat   = SplatIndex(pair.y);
+			const uint32_t   subMask = SubTileMask(pair.y);
+			const uint32_t   tile    = pair.x >> output->depthBits;
 			ROJO_ASSERT(splat < scene.Count());
-			ROJO_ASSERT(listed.emplace(splat, tile).second);
+			ROJO_ASSERT(subMask != 0 && subMask <= 0xFu);
+			ROJO_ASSERT(listed.emplace(std::pair{splat, tile}, subMask).second);
 			ROJO_ASSERT(MatchesPackedDepthKey(pair.x, output->depthBits, SplatDepth(scene, frame, splat)));
 		}
 		ROJO_ASSERT(output->pairs[output->counter] == glm::uvec2(kUntouched));
@@ -1203,17 +1255,27 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 				ROJO_ASSERT(first == last);
 				continue;
 			}
-			// An ellipse edge this close to a tile's edge may fall either way
-			const std::set<uint32_t> inner = TouchedTiles(*expected, extent, -0.05);
-			const std::set<uint32_t> outer = TouchedTiles(*expected, extent, 0.05);
-			std::set<uint32_t>       tiles;
+			// An ellipse edge this close to a sub-tile's edge may fall either way
+			const std::map<uint32_t, uint32_t> innerMasks = TouchedSubTileMasks(*expected, extent, -0.05);
+			const std::map<uint32_t, uint32_t> outerMasks = TouchedSubTileMasks(*expected, extent, 0.05);
+			std::map<uint32_t, uint32_t>       actualMasks;
 			for (auto it = first; it != last; ++it)
 			{
-				tiles.insert(it->second);
+				actualMasks.emplace(it->first.second, it->second);
 			}
-			ROJO_ASSERT(std::ranges::includes(tiles, inner));
-			ROJO_ASSERT(std::ranges::includes(outer, tiles));
-			if (tiles.empty())
+			for (const auto &[tile, reqMask] : innerMasks)
+			{
+				const auto found = actualMasks.find(tile);
+				ROJO_ASSERT(found != actualMasks.end());
+				ROJO_ASSERT((found->second & reqMask) == reqMask);
+			}
+			for (const auto &[tile, gotMask] : actualMasks)
+			{
+				const auto found = outerMasks.find(tile);
+				ROJO_ASSERT(found != outerMasks.end());
+				ROJO_ASSERT((gotMask & ~found->second) == 0);
+			}
+			if (actualMasks.empty())
 			{
 				ROJO_ASSERT(IsUntouched(actual));
 				continue;
@@ -1235,13 +1297,13 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 				          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << conic.x << " " << conic.y << " " << conic.z << std::endl;
 				return false;
 			}
-			required += inner.size();
+			required += innerMasks.size();
 			capped += expected->radii.x == frame.maxSplatRadius || expected->radii.y == frame.maxSplatRadius;
 			const double x = (expected->screen.x / extent.width) * 2.0 - 1.0;
 			limited += std::abs(x) > 1.3;
 		}
 		// The scene reaches every case
-		ROJO_ASSERT(culled > 50 && limited > 0 && capped > 3 && required > 500);
+		ROJO_ASSERT(culled > 50 && limited > 0 && capped > 3 && required > 200);
 #endif
 	}
 	return true;
@@ -1249,7 +1311,7 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 
 ROJO_TEST(ComputeTileRangesMarkEmptyAndSingleTiles)
 {
-	const Extent2D   extent{100, 60};        // 7 by 8 tiles (16x8)
+	const Extent2D   extent{100, 60};        // 4 by 4 super-tiles (32x16)
 	const SplatFrame frame = MakeFrame(extent);
 	const View       view{frame, extent};
 
@@ -1265,10 +1327,10 @@ ROJO_TEST(ComputeTileRangesMarkEmptyAndSingleTiles)
 	ROJO_ASSERT(ListsTheSplatsOfEachTile(single->front(), one, view));
 	ROJO_ASSERT(ListsTheSplatsOfEachTile(ends->front(), corners, view));
 #ifndef MSPLAT_ROJO_NULL
-	for (uint32_t tile = 0; tile < 56; ++tile)
+	for (uint32_t tile = 0; tile < 16; ++tile)
 	{
-		ROJO_ASSERT((single->front().ranges[tile] == (tile == 16 ? glm::ivec2(0, 1) : glm::ivec2(-1, -1))));
-		ROJO_ASSERT((ends->front().ranges[tile] == (tile == 0 ? glm::ivec2(0, 1) : tile == 55 ? glm::ivec2(1, 2) :
+		ROJO_ASSERT((single->front().ranges[tile] == (tile == 5 ? glm::ivec2(0, 1) : glm::ivec2(-1, -1))));
+		ROJO_ASSERT((ends->front().ranges[tile] == (tile == 0 ? glm::ivec2(0, 1) : tile == 15 ? glm::ivec2(1, 2) :
 		                                                                                        glm::ivec2(-1, -1))));
 	}
 #endif
@@ -1278,16 +1340,16 @@ ROJO_TEST(ComputeTileRangesMarkEmptyAndSingleTiles)
 // One splat over the whole target, among others that are not, over more than one group of instances.
 ROJO_TEST(ComputeTileRangesCoverASplatOverAllTiles)
 {
-	const Extent2D   extent{330, 250};        // 21 by 16 tiles
+	const Extent2D   extent{480, 320};        // 15 by 20 = 300 super-tiles
 	const SplatFrame frame = MakeFrame(extent);
 	const View       view{frame, extent};
 	Scene            scene;
-	scene.Add(Round(frame, {165.0f, 125.0f}, 5.0f, 90.0f, {0.2f, 0.4f, 0.8f, 0.5f}));
+	scene.Add(Round(frame, {240.0f, 160.0f}, 5.0f, 140.0f, {0.2f, 0.4f, 0.8f, 0.5f}));
 	std::mt19937 random(3);
-	for (uint32_t i = 0; i < 100; ++i)
+	for (uint32_t i = 0; i < 200; ++i)
 	{
 		const auto uniform = [&](float high) { return std::uniform_real_distribution<float>(0.0f, high)(random); };
-		scene.Add(Round(frame, {uniform(330), uniform(250)}, 3.0f + uniform(1.0f), 4.0f, {uniform(1), uniform(1), uniform(1), 0.6f}));
+		scene.Add(Round(frame, {uniform(480), uniform(320)}, 3.0f + uniform(1.0f), 4.0f, {uniform(1), uniform(1), uniform(1), 0.6f}));
 	}
 
 	const auto drawn = Draw(scene, std::array{view});
@@ -1403,7 +1465,7 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 #ifndef MSPLAT_ROJO_NULL
 	const auto lists = TileLists(drawn->front(), scene, frame);
 	ROJO_ASSERT(lists.has_value());
-	const std::vector<uint32_t> &list = (*lists)[3 * 4 + 1];
+	const std::vector<uint32_t> &list = (*lists)[1 * 2 + 0];
 	ROJO_ASSERT_EQ(size_t(kSplats), list.size());
 
 	// The blend of the tile shader at the centre pixel, over the list as checked above
@@ -1529,14 +1591,15 @@ ROJO_TEST(ComputePreprocessStaysWithinItsRoom)
 	std::set<std::pair<uint32_t, uint32_t>> all;
 	for (uint32_t i = 0; i < whole->counter; ++i)
 	{
-		all.emplace(whole->pairs[i].y, whole->pairs[i].x >> whole->depthBits);
+		all.emplace(SplatIndex(whole->pairs[i].y), whole->pairs[i].x >> whole->depthBits);
 	}
 	std::set<std::pair<uint32_t, uint32_t>> some;
 	for (uint32_t i = 0; i < held; ++i)
 	{
 		if (i < room)
 		{
-			const std::pair entry{part->pairs[i].y, part->pairs[i].x >> part->depthBits};
+			const std::pair entry{SplatIndex(part->pairs[i].y), part->pairs[i].x >> part->depthBits};
+			ROJO_ASSERT(SubTileMask(part->pairs[i].y) != 0);
 			ROJO_ASSERT(all.contains(entry));
 			ROJO_ASSERT(some.insert(entry).second);
 		}
@@ -1549,11 +1612,11 @@ ROJO_TEST(ComputePreprocessStaysWithinItsRoom)
 	return true;
 }
 
-// Splats of up to 16 tiles share their thread group's reservation, larger ones reserve for themselves. Two splats on
-// the same instances would leave some of the expected ones out.
+// Splats of up to 16 super-tiles share their thread group's reservation, larger ones reserve for themselves. Two splats
+// on the same instances would leave some of the expected ones out.
 ROJO_TEST(ComputePreprocessListsSmallAndLargeSplatsOfAGroup)
 {
-	const Extent2D   extent{640, 512};
+	const Extent2D   extent{1280, 1024};
 	const SplatFrame frame = MakeFrame(extent);
 	const auto       mixed = MixedSizes(frame, extent);
 	ROJO_ASSERT(mixed.has_value());
@@ -1571,7 +1634,7 @@ ROJO_TEST(ComputePreprocessListsSmallAndLargeSplatsOfAGroup)
 // The same splats with room for fewer: all are counted, and the instances that are there are whole.
 ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
 {
-	const Extent2D   extent{640, 512};
+	const Extent2D   extent{1280, 1024};
 	const SplatFrame frame = MakeFrame(extent);
 	const auto       mixed = MixedSizes(frame, extent);
 	ROJO_ASSERT(mixed.has_value());
@@ -1587,8 +1650,8 @@ ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
 		ROJO_ASSERT(HoldsInstances(*output, mixed->instances, mixed->scene, frame, room));
 	}
 
-	// One group of splats of 16 tiles: the room ends inside one of them, in whatever order they take their places
-	const Splat square = BoxedStrip(frame, {320.0f, 256.0f}, 3.0f, 27.0f, 13.5f, {1.0f, 1.0f, 1.0f, 0.5f});
+	// One group of splats of 16 super-tiles: the room ends inside one of them, in whatever order they take their places
+	const Splat square = BoxedStrip(frame, {640.0f, 512.0f}, 3.0f, 54.0f, 27.0f, {1.0f, 1.0f, 1.0f, 0.5f});
 	Scene       small;
 	for (uint32_t i = 0; i < 256; ++i)
 	{
@@ -1625,11 +1688,11 @@ ROJO_TEST(ComputeMakesRoomAfterRunningOut)
 	Scene            scene;
 	for (uint32_t i = 0; i < 8; ++i)
 	{
-		scene.Add(Round(frame, {20.0f + 8.0f * i, 20.0f + 3.0f * i}, 3.0f + 0.1f * i, 6.0f, {1.0f, 0.5f, 0.0f, 0.4f}));
+		scene.Add(Round(frame, {20.0f + 8.0f * i, 20.0f + 3.0f * i}, 3.0f + 0.1f * i, 12.0f, {1.0f, 0.5f, 0.0f, 0.4f}));
 	}
 
 	const std::array views{view, view, view, view, view, view};
-	const auto       ample = Draw(scene, std::array{view});
+	const auto       ample = Draw(scene, std::array{view}, {.tilesPerSplat = 32});
 	const auto       drawn = Draw(scene, views, {.tilesPerSplat = 1});
 	const auto       limit = Draw(scene, views, {.tilesPerSplat = 1, .maxTileInstances = 12});
 	ROJO_ASSERT(ample.has_value() && drawn.has_value() && limit.has_value());
@@ -1723,7 +1786,7 @@ ROJO_TEST(ComputeRendererRunsOnlyItsOwnPasses)
 	RunFrames(device, renderer, inputs.Get(), std::array{RendererFrame{frame, extent, {}}});
 	ROJO_ASSERT_EQ(uint32_t(0), renderer.Compute().Capacity());
 	RunFrames(device, renderer, inputs.Get(), std::array{RendererFrame{away, extent, Technique(SplatTechnique::ComputeRaster)}});
-	ROJO_ASSERT_EQ(uint32_t(32), renderer.Compute().Capacity());
+	ROJO_ASSERT_EQ(scene.Count() * ComputeRasterSettings{}.tilesPerSplat, renderer.Compute().Capacity());
 
 	// The hardware path's count of visible splats is still that of its own frame
 	const Buffer back  = device.createBuffer({.size = sizeof(uint32_t), .memory = Memory::Readback, .label = "count"}).value();
@@ -1784,16 +1847,16 @@ ROJO_TEST(ComputeRendererReportsAFailedResizeBetweenFrames)
 	return true;
 }
 
-// More instances than the counter holds: 135,168 splats that each touch the 32,768 (16x8) tiles of the target. After
-// them come splats of one tile, in groups of their own, which must write nothing when they are refused. That they are
-// relies on the GPU starting the groups of a dispatch roughly in order, which no API promises: the limit is reached
-// after about a quarter of the covers.
+// More instances than the counter holds: 135,168 splats that each touch the 16,384 (32x16) super-tiles of the
+// target. After them come splats of one tile, in groups of their own, which must write nothing when they are
+// refused. That they are relies on the GPU starting the groups of a dispatch roughly in order, which no API
+// promises: the limit is reached after about half of the covers.
 ROJO_TEST(ComputeInstanceCounterDoesNotWrap)
 {
-	const Extent2D   extent{2048, 2048};
+	const Extent2D   extent{4096, 2048};
 	const SplatFrame frame  = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
-	const Splat      cover  = Round(frame, {1024.0f, 1024.0f}, 4.0f, 1000.0f, {1.0f, 1.0f, 1.0f, 0.5f});
-	const Splat      dot    = Round(frame, {1032.0f, 1028.0f}, 4.0f, 1.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	const Splat      cover  = Round(frame, {2048.0f, 1024.0f}, 4.0f, 2000.0f, {1.0f, 1.0f, 1.0f, 0.5f});
+	const Splat      dot    = Round(frame, {2064.0f, 1032.0f}, 4.0f, 1.0f, {1.0f, 1.0f, 1.0f, 0.5f});
 	const uint32_t   covers = 135'168;        // Whole thread groups
 	Scene            scene;
 	for (uint32_t i = 0; i < covers; ++i)
@@ -1813,21 +1876,22 @@ ROJO_TEST(ComputeInstanceCounterDoesNotWrap)
 	ROJO_ASSERT(output->counter < 3 * ComputeRaster::kMaxTileInstances);
 	for (uint32_t i = 0; i < room; ++i)
 	{
-		ROJO_ASSERT(output->pairs[i].y < covers && (output->pairs[i].x >> output->depthBits) < 128 * 256);
+		ROJO_ASSERT(SplatIndex(output->pairs[i].y) < covers && SubTileMask(output->pairs[i].y) != 0 &&
+		            (output->pairs[i].x >> output->depthBits) < 128 * 128);
 	}
 	ROJO_ASSERT(output->pairs[room] == glm::uvec2(kUntouched));
 #endif
 	return true;
 }
 
-// The shader takes the instances of a splat 4,096 at a time. This one touches the 32,768 (16x8) tiles of the target.
+// The shader takes the instances of a splat 4,096 at a time. This one touches the 16,384 (32x16) super-tiles of the target.
 ROJO_TEST(ComputePreprocessListsEveryTileOfAHugeSplat)
 {
-	const Extent2D   extent{2048, 2048};
-	const uint32_t   tiles = 128 * 256;
+	const Extent2D   extent{4096, 2048};
+	const uint32_t   tiles = 128 * 128;
 	const SplatFrame frame = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
 	Scene            scene;
-	scene.Add(Round(frame, {1024.0f, 1024.0f}, 4.0f, 1000.0f, {1.0f, 1.0f, 1.0f, 0.5f}));
+	scene.Add(Round(frame, {2048.0f, 1024.0f}, 4.0f, 2000.0f, {1.0f, 1.0f, 1.0f, 0.5f}));
 	const auto output = RunPreprocess(scene, frame, 0, extent, tiles, tiles + 10);
 	ROJO_ASSERT(output.has_value());
 #ifndef MSPLAT_ROJO_NULL
@@ -1836,7 +1900,8 @@ ROJO_TEST(ComputePreprocessListsEveryTileOfAHugeSplat)
 	for (uint32_t i = 0; i < tiles; ++i)
 	{
 		const uint32_t tile = output->pairs[i].x >> output->depthBits;
-		ROJO_ASSERT_EQ(uint32_t(0), output->pairs[i].y);
+		ROJO_ASSERT_EQ(uint32_t(0), SplatIndex(output->pairs[i].y));
+		ROJO_ASSERT_EQ(uint32_t(0xFu), SubTileMask(output->pairs[i].y));
 		ROJO_ASSERT(tile < tiles && listed.insert(tile).second);
 	}
 #endif
@@ -1860,7 +1925,7 @@ ROJO_TEST(ComputeRefusesMoreSplatsThanTheDeviceTakes)
 	TestDevice test;
 	ROJO_ASSERT(test.valid);
 	Device        &device = test.device;
-	const uint32_t limit  = SplatPrecompute::MaxSplats(device, 0);
+	const uint32_t limit  = ComputeRaster::MaxSplats(device);
 
 	Result<ComputeRaster> most = ComputeRaster::Create(device, Format::RGBA8Unorm, limit);
 	ROJO_ASSERT(most.has_value());
@@ -1933,13 +1998,13 @@ ROJO_TEST(ComputePreprocessTightEllipseCullsEmptyTiles)
 	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawnDiag->front(), diagonal, view));
 	ROJO_ASSERT(MatchesTheBlend(drawnDiag->front(), diagonal, view));
 #ifndef MSPLAT_ROJO_NULL
-	ROJO_ASSERT(drawnDiag->front().counter < 110);
+	ROJO_ASSERT(drawnDiag->front().counter < 45);
 #endif
 
-	// Low-opacity splat shrinks its cutoff t = 2*ln(opacity*255) < 8.0 and emits fewer tiles than an opaque one.
+	// Low-opacity splat shrinks its cutoff t = 2*ln(opacity*255) < 8.0 and emits fewer super-tiles than an opaque one.
 	Scene opaque, faint;
-	opaque.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 20.0f, {0.8f, 0.6f, 0.4f, 0.9f}));
-	faint.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 20.0f, {0.8f, 0.6f, 0.4f, 0.01f}));
+	opaque.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 28.0f, {0.8f, 0.6f, 0.4f, 0.9f}));
+	faint.Add(Round(frame, {320.0f, 240.0f}, 4.0f, 28.0f, {0.8f, 0.6f, 0.4f, 0.01f}));
 	const auto drawnOpaque = Draw(opaque, std::array{view}, {.tilesPerSplat = 256});
 	const auto drawnFaint  = Draw(faint, std::array{view}, {.tilesPerSplat = 256});
 	ROJO_ASSERT(drawnOpaque.has_value() && drawnFaint.has_value());
@@ -1955,6 +2020,8 @@ ROJO_TEST(ComputePackedKeyBitBudget)
 {
 	ROJO_ASSERT_EQ(uint32_t(1), ComputeRaster::TileBits(1));
 	ROJO_ASSERT_EQ(uint32_t(31), ComputeRaster::DepthBits(1));
+	ROJO_ASSERT_EQ(uint32_t(11), ComputeRaster::TileBits(1'800));
+	ROJO_ASSERT_EQ(uint32_t(21), ComputeRaster::DepthBits(1'800));
 	ROJO_ASSERT_EQ(uint32_t(12), ComputeRaster::TileBits(3'600));
 	ROJO_ASSERT_EQ(uint32_t(20), ComputeRaster::DepthBits(3'600));
 	ROJO_ASSERT_EQ(uint32_t(13), ComputeRaster::TileBits(7'200));
@@ -1966,17 +2033,17 @@ ROJO_TEST(ComputePackedKeyBitBudget)
 	return true;
 }
 
-// 65,792 (16x8) tiles, whose last has the same low 16 bits as tile 255. By depth, its splat is between two of tile 255,
-// so a sort of 16 bits would split that tile's instances.
+// 65,792 (32x16) super-tiles, whose last has the same low 16 bits as tile 255. By depth, its splat is between two
+// of tile 255, so a sort of 16 bits would split that tile's instances.
 ROJO_TEST(ComputeSortsMoreTilesThanSixteenBitsHold)
 {
-	const Extent2D   extent{4096, 2056};
+	const Extent2D   extent{8192, 4112};
 	const SplatFrame frame = MakeFrame(extent);
 	const View       view{frame, extent};
 	Scene            scene;
-	scene.Add(Round(frame, {4088.0f, 4.0f}, 3.0f, 1.0f, {0.0f, 1.0f, 0.0f, 0.9f}));
-	scene.Add(Round(frame, {4088.0f, 2052.0f}, 4.0f, 1.0f, {1.0f, 0.0f, 0.0f, 0.9f}));
-	scene.Add(Round(frame, {4088.0f, 4.0f}, 5.0f, 1.0f, {0.0f, 0.0f, 1.0f, 0.9f}));
+	scene.Add(Round(frame, {8176.0f, 8.0f}, 3.0f, 1.0f, {0.0f, 1.0f, 0.0f, 0.9f}));
+	scene.Add(Round(frame, {8176.0f, 4104.0f}, 4.0f, 1.0f, {1.0f, 0.0f, 0.0f, 0.9f}));
+	scene.Add(Round(frame, {8176.0f, 8.0f}, 5.0f, 1.0f, {0.0f, 0.0f, 1.0f, 0.9f}));
 
 	const auto drawn = Draw(scene, std::array{view});
 	ROJO_ASSERT(drawn.has_value());
@@ -2045,10 +2112,50 @@ ROJO_TEST(ComputeDrawsATileThatIsPartlyOnTheTarget)
 	ROJO_ASSERT(drawn.has_value());
 	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
 #ifndef MSPLAT_ROJO_NULL
-	const glm::ivec2 range = drawn->front().ranges[2 * 7 + 6];
+	const glm::ivec2 range = drawn->front().ranges[1 * 4 + 3];
 	ROJO_ASSERT(range.y - range.x >= 6);
 #endif
 	ROJO_ASSERT(MatchesTheBlend(drawn->front(), scene, view));
+	return true;
+}
+
+// Verifies exact 4-bit 16x8 sub-tile masks packed in pair.y[31:28] across single-quadrant, straddling, and
+// full-super-tile splats, and verifies both FP16 and FP32 paths match the blend reference with 0 error.
+ROJO_TEST(ComputeSuperTileSubMaskAccuracy)
+{
+	const Extent2D   extent{64, 32};        // 2x2 super-tiles
+	const SplatFrame frame = MakeFrame(extent);
+	const View       view{frame, extent};
+	Scene            scene;
+	// Inside super-tile (0, 0) = [0..32, 0..16]:
+	//   sub0=(0,0) [0..16, 0..8], sub1=(1,0) [16..32, 0..8], sub2=(0,1) [0..16, 8..16], sub3=(1,1) [16..32, 8..16]
+	scene.Add(Round(frame, {8.0f, 4.0f}, 3.0f, 0.8f, {1.0f, 0.1f, 0.1f, 0.8f}));          // mask = 0x1
+	scene.Add(Round(frame, {24.0f, 4.0f}, 3.1f, 0.8f, {0.1f, 1.0f, 0.1f, 0.8f}));         // mask = 0x2
+	scene.Add(Round(frame, {8.0f, 12.0f}, 3.2f, 0.8f, {0.1f, 0.1f, 1.0f, 0.8f}));         // mask = 0x4
+	scene.Add(Round(frame, {24.0f, 12.0f}, 3.3f, 0.8f, {1.0f, 1.0f, 0.1f, 0.8f}));        // mask = 0x8
+	scene.Add(Round(frame, {16.0f, 4.0f}, 3.4f, 0.8f, {1.0f, 0.2f, 1.0f, 0.7f}));         // mask = 0x3 (sub0|sub1)
+	scene.Add(Round(frame, {8.0f, 8.0f}, 3.5f, 0.8f, {0.2f, 1.0f, 1.0f, 0.7f}));          // mask = 0x5 (sub0|sub2)
+	scene.Add(Round(frame, {16.0f, 8.0f}, 3.6f, 0.8f, {0.9f, 0.6f, 0.3f, 0.7f}));         // mask = 0xF (all 4)
+	const std::array<uint32_t, 7> expectedMasks{0x1u, 0x2u, 0x4u, 0x8u, 0x3u, 0x5u, 0xFu};
+
+	for (bool forceFp32 : {false, true})
+	{
+		const auto drawn = Draw(scene, std::array{view}, {.forceFp32 = forceFp32});
+		ROJO_ASSERT(drawn.has_value());
+		ROJO_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
+		ROJO_ASSERT(MatchesTheBlend(drawn->front(), scene, view));
+#ifndef MSPLAT_ROJO_NULL
+		ROJO_ASSERT_EQ(uint32_t(7), drawn->front().counter);
+		const glm::ivec2 range = drawn->front().ranges[0];
+		ROJO_ASSERT((range == glm::ivec2(0, 7)));
+		for (uint32_t i = 0; i < 7; ++i)
+		{
+			const glm::uvec2 pair = drawn->front().sortedPairs[i];
+			ROJO_ASSERT_EQ(i, SplatIndex(pair.y));
+			ROJO_ASSERT_EQ(expectedMasks[i], SubTileMask(pair.y));
+		}
+#endif
+	}
 	return true;
 }
 
@@ -2094,26 +2201,26 @@ ROJO_TEST(ComputeFp16AndFp32RasterizersMatch)
 	return true;
 }
 
-// TileSchedule skips empty tiles and orders active tiles heavy-first by splat count.
+// TileSchedule skips empty tiles and orders active super-tiles heavy-first by splat count.
 ROJO_TEST(ComputeTileScheduleOrdersHeavyFirstAndSkipsEmpty)
 {
-	const Extent2D   extent{128, 64};        // 8 x 8 = 64 tiles
+	const Extent2D   extent{256, 128};        // 8 x 8 = 64 super-tiles (32x16)
 	const SplatFrame frame = MakeFrame(extent);
 	const View       view{frame, extent};
 	Scene            scene;
 
-	// Light tile (1, 1): 2 splats; medium tile (4, 3): 40 splats; heavy tile (6, 6): 300 splats.
+	// Light super-tile (1, 1): 2 splats; medium (4, 3): 40 splats; heavy (6, 6): 300 splats.
 	for (uint32_t i = 0; i < 2; ++i)
 	{
-		scene.Add(Round(frame, {24.0f, 12.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.9f, 0.2f, 0.4f}));
+		scene.Add(Round(frame, {48.0f, 24.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.9f, 0.2f, 0.4f}));
 	}
 	for (uint32_t i = 0; i < 40; ++i)
 	{
-		scene.Add(Round(frame, {72.0f, 28.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.3f, 0.9f, 0.05f}));
+		scene.Add(Round(frame, {144.0f, 56.0f}, 3.0f + 0.01f * i, 0.5f, {0.2f, 0.3f, 0.9f, 0.05f}));
 	}
 	for (uint32_t i = 0; i < 300; ++i)
 	{
-		scene.Add(Round(frame, {104.0f, 52.0f}, 3.0f + 0.005f * i, 0.5f, {0.9f, 0.3f, 0.2f, 0.01f}));
+		scene.Add(Round(frame, {208.0f, 104.0f}, 3.0f + 0.005f * i, 0.5f, {0.9f, 0.3f, 0.2f, 0.01f}));
 	}
 
 	const auto drawn = Draw(scene, std::array{view});
@@ -2135,15 +2242,15 @@ ROJO_TEST(ComputeTileScheduleOrdersHeavyFirstAndSkipsEmpty)
 	return true;
 }
 
-// More than 65,535 active tiles split across a 2D indirect dispatch within Limits::maxDispatchGroups.
+// More than 65,535 active super-tiles split across a 2D indirect dispatch within Limits::maxDispatchGroups.
 ROJO_TEST(ComputeTileScheduleUses2DDispatchPast65535ActiveTiles)
 {
-	const Extent2D   extent{4096, 2056};        // 256 x 257 = 65,792 (16x8) tiles
+	const Extent2D   extent{8192, 4112};        // 256 x 257 = 65,792 (32x16) super-tiles
 	const uint32_t   tiles = 256 * 257;
-	const SplatFrame frame = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
+	const SplatFrame frame = MakeFrame(extent, 1.0f, ViewMatrix(), 16384.0f);
 	const View       view{frame, extent};
 	Scene            scene;
-	scene.Add(Round(frame, {2048.0f, 1028.0f}, 4.0f, 2000.0f, {0.2f, 0.8f, 0.4f, 0.8f}));
+	scene.Add(Round(frame, {4096.0f, 2056.0f}, 4.0f, 4000.0f, {0.2f, 0.8f, 0.4f, 0.8f}));
 
 	const auto drawn = Draw(scene, std::array{view}, {.tilesPerSplat = tiles});
 	ROJO_ASSERT(drawn.has_value());
@@ -2247,7 +2354,7 @@ ROJO_TEST(ComputeMakesRoomWhileFramesAreInFlight)
 		const Expected projected = Project(scene, frame, splat, 0).value();
 		instances += static_cast<uint32_t>(TouchedTiles(projected, extent).size());
 	}
-	ROJO_ASSERT(instances > 16 * scene.Count());
+	ROJO_ASSERT(instances > ComputeRasterSettings{}.tilesPerSplat * scene.Count());
 	ROJO_ASSERT_EQ(2 * instances, capacity);
 	const Drawn reference{.image = whole};
 	ROJO_ASSERT(MatchesTheBlend(reference, scene, View{frame, extent}));
