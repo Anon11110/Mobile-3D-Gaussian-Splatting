@@ -22,15 +22,63 @@ struct SplatModel
 	math::mat4              matrix = math::Identity();
 };
 
-// The data behind SplatInputs, the models one after the other.
+// MXINT8 AoSoA-32 block-scaled SH-rest layout constants.
+constexpr uint32_t kShBlockSplats   = 32;
+constexpr uint32_t kShRowWords      = kShBlockSplats / 4;        // 8 uint32 words (32 signed int8 lanes) per row
+constexpr uint32_t kMortonMinSplats = 64;                        // Reorder models with at least two full SH blocks
+
+// Scalar SH-rest rows (3 channels per coefficient) for SH degrees 0..3: 0, 9, 24, 45.
+constexpr uint32_t ShRestRowCount(uint32_t shDegree)
+{
+	switch (shDegree)
+	{
+		case 0:
+			return 0;
+		case 1:
+			return 9;
+		case 2:
+			return 24;
+		default:
+			return 45;
+	}
+}
+
+// 32-byte exponent rows (1 signed int8 base-2 exponent per scalar row) for SH degrees 0..3: 0, 1, 1, 2.
+constexpr uint32_t ShRestExponentRowCount(uint32_t shDegree)
+{
+	return (ShRestRowCount(shDegree) + kShBlockSplats - 1) / kShBlockSplats;
+}
+
+// uint32 words per 32-splat AoSoA block for SH degrees 0..3: 0, 80 (320 B), 200 (800 B), 376 (1,504 B).
+constexpr uint32_t ShRestBlockWords(uint32_t shDegree)
+{
+	return (ShRestRowCount(shDegree) + ShRestExponentRowCount(shDegree)) * kShRowWords;
+}
+
+// Packs one 32-splat block of row-major SH-rest floats (row * 32 + lane, row = coeff * 3 + channel) into
+// MXINT8 AoSoA-32 format at `dst` (size ShRestBlockWords(shDegree)).
+// Each row stores a dedicated signed int8 base-2 exponent e in [-126, 126]; dequant = float(q) * ldexp(1.0f, e).
+void PackShRestMxInt8Block(std::span<const float> rowMajorValues, uint32_t shDegree, std::span<uint32_t> dst);
+
+// Packs splat-major SH-rest floats (per splat: R.., G.., B.., matching engine::SplatSoA::fRest) into
+// MXINT8 AoSoA-32 blocks for `splatCount` splats at `shDegree`. Empty when shDegree == 0 or splatCount == 0.
+std::vector<uint32_t> PackShRestMxInt8(std::span<const float> fRest, uint32_t splatCount, uint32_t coeffsPerSplat, uint32_t shDegree);
+
+// Decodes one scalar SH-rest value (coeff * 3 + channel) for `splatIndex` from an MXINT8 AoSoA-32 buffer.
+float UnpackShRestMxInt8(std::span<const uint32_t> shRest, uint32_t shDegree, uint32_t splatIndex, uint32_t coeff, uint32_t channel);
+
+// The data behind SplatInputs, the models one after the other (each model with >= kMortonMinSplats splats
+// reordered independently by 63-bit Morton code).
 struct PackedSplats
 {
 	std::vector<float>    positions;            // 4 per splat
 	std::vector<float>    covariances;          // 8 per splat
 	std::vector<uint32_t> colors;               // 2 per splat
-	std::vector<uint32_t> shRest;               // 24 per splat; empty when no model has SH coefficients
+	std::vector<uint32_t> shRest;               // MXINT8 AoSoA-32 blocks; empty when no model has SH coefficients
 	std::vector<uint32_t> meshIndices;          // 1 per splat: its model
+	std::vector<uint32_t> sourceIndices;        // 1 per splat: source index inside its model
 	std::vector<float>    modelMatrices;        // 16 per model, column-major
+	uint32_t              shDegree = 0;         // Highest SH degree across models (0..3)
 };
 
 // A model without SH coefficients among models with them gets zeros.
@@ -81,7 +129,8 @@ class SplatScene
 	std::array<rojoRHI::Buffer, 5> m_buffers;
 	SplatInputs                    m_inputs{};        // Without the model matrices
 	std::vector<float>             m_modelMatrices;
-	std::vector<uint32_t>          m_firstSplat;        // Of each model
+	std::vector<uint32_t>          m_firstSplat;           // Of each model
+	std::vector<uint32_t>          m_sourceIndices;        // Per packed splat: original index in its model
 	SplatPositions                 m_positions;
 };
 

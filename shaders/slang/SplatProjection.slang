@@ -10,7 +10,7 @@ struct PrecomputeRoot
     rojoRHI::Addr positions;
     rojoRHI::Addr covariances;   // 2 float4 per splat
     rojoRHI::Addr colors;        // uint2 per splat: half RGBA
-    rojoRHI::Addr shRest;        // 6 uint4 per splat: half RGB per coefficient
+    rojoRHI::Addr shRest;        // MXINT8 AoSoA-32 blocks: per-row int8 values + signed int8 base-2 exponents
     rojoRHI::Addr meshIndices;
     rojoRHI::Addr modelMatrices; // 4 float4 columns per mesh
     rojoRHI::Addr rasterSplats;
@@ -54,7 +54,7 @@ static const float SH_C3_4 = -0.4570457994644658;
 static const float SH_C3_5 = 1.445305721320277;
 static const float SH_C3_6 = -0.5900435899266435;
 
-static const uint SH_UINT4_PER_SPLAT = 6;
+static const uint SH_ROW_WORDS = 8; // 32 signed int8 lanes packed 4 per uint32 word
 
 // Halves are converted with unpackHalf2x16ToFloat and packHalf2x16, not f16tof32 and f32tof16: on Vulkan those two
 // need a device feature, shaderFloat16, that these do without.
@@ -146,6 +146,26 @@ Covariance2D projectCovariance3D(PrecomputeRoot root, float4x4 view, float3x3 co
     return result;
 }
 
+int unpackSignedByte(uint word, uint byteIndex)
+{
+    return int(word << (24u - (byteIndex * 8u))) >> 24;
+}
+
+float shScale(uint expWord, uint rowInWord)
+{
+    int e = unpackSignedByte(expWord, rowInWord);
+    return asfloat(uint(127 + e) << 23);
+}
+
+float3 loadShCoeff(rojoRHI::Addr shRest, uint blockWordBase, uint laneWord, uint laneByte, uint coeff, float3 scale)
+{
+    uint r0 = coeff * 3u;
+    int q0 = unpackSignedByte(rojoRHI::load<uint>(shRest, blockWordBase + (r0 + 0u) * SH_ROW_WORDS + laneWord), laneByte);
+    int q1 = unpackSignedByte(rojoRHI::load<uint>(shRest, blockWordBase + (r0 + 1u) * SH_ROW_WORDS + laneWord), laneByte);
+    int q2 = unpackSignedByte(rojoRHI::load<uint>(shRest, blockWordBase + (r0 + 2u) * SH_ROW_WORDS + laneWord), laneByte);
+    return float3(float(q0), float(q1), float(q2)) * scale;
+}
+
 float3 computeSH<let shDegree : int>(PrecomputeRoot root, uint splatIndex, float3 dir, float3 baseColor)
 {
     if (shDegree == 0)
@@ -156,42 +176,72 @@ float3 computeSH<let shDegree : int>(PrecomputeRoot root, uint splatIndex, float
     float x = dir.x, y = dir.y, z = dir.z;
     float3 result = baseColor;
 
-    uint base = splatIndex * SH_UINT4_PER_SPLAT;
+    uint block = splatIndex >> 5;
+    uint lane = splatIndex & 31u;
+    uint laneWord = lane >> 2;
+    uint laneByte = lane & 3u;
 
-    // Degree 1: coefficients 0 to 2
-    uint4 d0 = rojoRHI::load<uint4>(root.shRest, base + 0);
-    uint4 d1 = rojoRHI::load<uint4>(root.shRest, base + 1);
+    // Per-degree MXINT8 AoSoA-32 block layout (all 32-byte aligned, pure 4-byte aligned uint/uint2/uint4 loads):
+    //   SH1: 9 data rows + 1 exp row   = 10 * 8 = 80  uints (320 B / 32 splats = 10 B/splat)
+    //   SH2: 24 data rows + 1 exp row  = 25 * 8 = 200 uints (800 B / 32 splats = 25 B/splat)
+    //   SH3: 45 data rows + 2 exp rows = 47 * 8 = 376 uints (1504 B / 32 splats = 47 B/splat)
+    uint numRows = (shDegree == 1) ? 9u : (shDegree == 2) ? 24u : 45u;
+    uint blockWords = (shDegree == 1) ? 80u : (shDegree == 2) ? 200u : 376u;
+    uint blockWordBase = block * blockWords;
+    uint expWordBase = blockWordBase + numRows * SH_ROW_WORDS;
+    uint expUint4Base = expWordBase >> 2;
 
-    result += SH_C1 * (-y * float3(halfLo(d0.x), halfHi(d0.x), halfLo(d0.y))
-                       + z * float3(halfHi(d0.y), halfLo(d0.z), halfHi(d0.z))
-                       - x * float3(halfLo(d0.w), halfHi(d0.w), halfLo(d1.x)));
+    // Exponents are uniform across all 32 lanes in a block (scalar broadcast on SIMD32/wave64).
+    uint4 exp0 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 0u);
+    float3 s0 = float3(shScale(exp0.x, 0u), shScale(exp0.x, 1u), shScale(exp0.x, 2u));
+    float3 s1 = float3(shScale(exp0.x, 3u), shScale(exp0.y, 0u), shScale(exp0.y, 1u));
+    float3 s2 = float3(shScale(exp0.y, 2u), shScale(exp0.y, 3u), shScale(exp0.z, 0u));
+
+    // Degree 1: coefficients 0 to 2 (rows 0..8)
+    result += SH_C1 * (-y * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 0u, s0)
+                       + z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 1u, s1)
+                       - x * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 2u, s2));
 
     if (shDegree >= 2)
     {
-        // Degree 2: coefficients 3 to 7
-        uint4 d2 = rojoRHI::load<uint4>(root.shRest, base + 2);
+        // Degree 2: coefficients 3 to 7 (rows 9..23, exponents in exp0.z..exp1.y)
+        uint2 exp1xy = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 2u);
+
+        float3 s3 = float3(shScale(exp0.z, 1u), shScale(exp0.z, 2u), shScale(exp0.z, 3u));
+        float3 s4 = float3(shScale(exp0.w, 0u), shScale(exp0.w, 1u), shScale(exp0.w, 2u));
+        float3 s5 = float3(shScale(exp0.w, 3u), shScale(exp1xy.x, 0u), shScale(exp1xy.x, 1u));
+        float3 s6 = float3(shScale(exp1xy.x, 2u), shScale(exp1xy.x, 3u), shScale(exp1xy.y, 0u));
+        float3 s7 = float3(shScale(exp1xy.y, 1u), shScale(exp1xy.y, 2u), shScale(exp1xy.y, 3u));
+
         float xx = x * x, yy = y * y, zz = z * z, xy = x * y, yz = y * z, xz = x * z;
 
-        result += SH_C2_0 * xy * float3(halfHi(d1.x), halfLo(d1.y), halfHi(d1.y)) +
-                  SH_C2_1 * yz * float3(halfLo(d1.z), halfHi(d1.z), halfLo(d1.w)) +
-                  SH_C2_2 * (2.0 * zz - xx - yy) * float3(halfHi(d1.w), halfLo(d2.x), halfHi(d2.x)) +
-                  SH_C2_3 * xz * float3(halfLo(d2.y), halfHi(d2.y), halfLo(d2.z)) +
-                  SH_C2_4 * (xx - yy) * float3(halfHi(d2.z), halfLo(d2.w), halfHi(d2.w));
+        result += SH_C2_0 * xy * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 3u, s3) +
+                  SH_C2_1 * yz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 4u, s4) +
+                  SH_C2_2 * (2.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 5u, s5) +
+                  SH_C2_3 * xz * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 6u, s6) +
+                  SH_C2_4 * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 7u, s7);
 
         if (shDegree >= 3)
         {
-            // Degree 3: coefficients 8 to 14
-            uint4 d3 = rojoRHI::load<uint4>(root.shRest, base + 3);
-            uint4 d4 = rojoRHI::load<uint4>(root.shRest, base + 4);
-            uint4 d5 = rojoRHI::load<uint4>(root.shRest, base + 5);
+            // Degree 3: coefficients 8 to 14 (rows 24..44, exponents in exp1.zw..exp2.w)
+            uint2 exp1zw = rojoRHI::load<uint2>(root.shRest, (expWordBase >> 1) + 3u);
+            uint4 exp2 = rojoRHI::load<uint4>(root.shRest, expUint4Base + 2u);
 
-            result += SH_C3_0 * y * (3.0 * xx - yy) * float3(halfLo(d3.x), halfHi(d3.x), halfLo(d3.y)) +
-                      SH_C3_1 * xy * z * float3(halfHi(d3.y), halfLo(d3.z), halfHi(d3.z)) +
-                      SH_C3_2 * y * (4.0 * zz - xx - yy) * float3(halfLo(d3.w), halfHi(d3.w), halfLo(d4.x)) +
-                      SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * float3(halfHi(d4.x), halfLo(d4.y), halfHi(d4.y)) +
-                      SH_C3_4 * x * (4.0 * zz - xx - yy) * float3(halfLo(d4.z), halfHi(d4.z), halfLo(d4.w)) +
-                      SH_C3_5 * z * (xx - yy) * float3(halfHi(d4.w), halfLo(d5.x), halfHi(d5.x)) +
-                      SH_C3_6 * x * (xx - 3.0 * yy) * float3(halfLo(d5.y), halfHi(d5.y), halfLo(d5.z));
+            float3 s8  = float3(shScale(exp1zw.x, 0u), shScale(exp1zw.x, 1u), shScale(exp1zw.x, 2u));
+            float3 s9  = float3(shScale(exp1zw.x, 3u), shScale(exp1zw.y, 0u), shScale(exp1zw.y, 1u));
+            float3 s10 = float3(shScale(exp1zw.y, 2u), shScale(exp1zw.y, 3u), shScale(exp2.x, 0u));
+            float3 s11 = float3(shScale(exp2.x, 1u), shScale(exp2.x, 2u), shScale(exp2.x, 3u));
+            float3 s12 = float3(shScale(exp2.y, 0u), shScale(exp2.y, 1u), shScale(exp2.y, 2u));
+            float3 s13 = float3(shScale(exp2.y, 3u), shScale(exp2.z, 0u), shScale(exp2.z, 1u));
+            float3 s14 = float3(shScale(exp2.z, 2u), shScale(exp2.z, 3u), shScale(exp2.w, 0u));
+
+            result += SH_C3_0 * y * (3.0 * xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 8u, s8) +
+                      SH_C3_1 * xy * z * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 9u, s9) +
+                      SH_C3_2 * y * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 10u, s10) +
+                      SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 11u, s11) +
+                      SH_C3_4 * x * (4.0 * zz - xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 12u, s12) +
+                      SH_C3_5 * z * (xx - yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 13u, s13) +
+                      SH_C3_6 * x * (xx - 3.0 * yy) * loadShCoeff(root.shRest, blockWordBase, laneWord, laneByte, 14u, s14);
         }
     }
 

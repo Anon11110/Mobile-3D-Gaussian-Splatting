@@ -366,42 +366,227 @@ ROJO_TEST(SplatScenePacksShByCoefficient)
 		}
 
 		const PackedSplats packed = msplat::rojo::PackSplats(splats, math::mat4(1.0f));
+		ROJO_ASSERT_EQ(degree, packed.shDegree);
+		ROJO_ASSERT_EQ(size_t(msplat::rojo::ShRestBlockWords(degree)), packed.shRest.size());
+		// Exact AoSoA-32 byte counts: 10 B/splat (SH1), 25 B/splat (SH2), 47 B/splat (SH3)
+		const size_t expectedBytes = degree == 1 ? 320u : degree == 2 ? 800u :
+		                                                                1504u;
+		ROJO_ASSERT_EQ(expectedBytes, packed.shRest.size() * sizeof(uint32_t));
 
-		// The GPU wants red, green and blue of each coefficient together, in 48 halves with zeros at the end
-		std::vector<uint32_t> expected;
-		for (float sign : {1.0f, -1.0f})
+		for (uint32_t splat = 0; splat < 2; ++splat)
 		{
-			std::vector<float> halves;
-			for (uint32_t k = 1; k <= perChannel; ++k)
+			const float sign = splat == 0 ? 1.0f : -1.0f;
+			for (uint32_t coeff = 0; coeff < perChannel; ++coeff)
 			{
-				halves.insert(halves.end(), {sign * float(k), sign * float(k + perChannel), sign * float(k + 2 * perChannel)});
+				for (uint32_t channel = 0; channel < 3; ++channel)
+				{
+					const float expected = sign * float(channel * perChannel + coeff + 1);
+					const float actual   = msplat::rojo::UnpackShRestMxInt8(packed.shRest, degree, splat, coeff, channel);
+					if (!Near(actual, expected, 1e-6, std::format("SH{} splat {} coeff {} ch {}", degree, splat, coeff, channel)))
+					{
+						return false;
+					}
+				}
 			}
-			halves.resize(48, 0.0f);
-			for (size_t word = 0; word < 24; ++word)
-			{
-				expected.push_back(glm::packHalf2x16({halves[word * 2], halves[word * 2 + 1]}));
-			}
-		}
-		if (!SameWords(packed.shRest, expected, "shRest"))
-		{
-			std::cerr << perSplat << " coefficients per splat" << std::endl;
-			return false;
 		}
 	}
 	return true;
 }
 
-ROJO_TEST(SplatScenePacksHalfsRoundingTowardsZero)
+ROJO_TEST(SplatScenePacksMxInt8EdgeCases)
 {
-	SplatSoA splats  = MakeSplats(1, 45);
-	splats.fRest[0]  = 1.0f + 0.75f / 1024.0f;        // Between two halves: rounds towards zero
-	splats.fRest[15] = 1e6f;                          // Above the range: the largest half
-	splats.fRest[30] = -std::ldexp(1.0f, -15);        // Below the normal range: a signed zero
+	SplatSoA splats = MakeSplats(2, 45);
+	// Exact upper boundary 127/64 -> exponent -6, q = 127 (exact)
+	splats.fRest[0] = 127.0f / 64.0f;
+	// Zero row stays zero
+	splats.fRest[1] = 0.0f;
+	// Extreme small normal & subnormal stay finite and within exponent clamp [-126, 126]
+	splats.fRest[2]  = -std::ldexp(1.0f, -15);
+	splats.fRest[3]  = std::ldexp(1.0f, -140);
+	splats.fRest[15] = 1e6f;
+	splats.fRest[30] = -1e6f;
+	// Second splat in same row forces shared exponent from larger magnitude
+	splats.fRest[45 + 0] = -1.0f;
 
 	const PackedSplats packed = msplat::rojo::PackSplats(splats, math::mat4(1.0f));
-	ROJO_ASSERT(packed.shRest.size() == 24);
-	ROJO_ASSERT_EQ(uint32_t(0x7bff3c00), packed.shRest[0]);
-	ROJO_ASSERT_EQ(uint32_t(0x00008000), packed.shRest[1]);
+	ROJO_ASSERT_EQ(size_t(msplat::rojo::ShRestBlockWords(3)), packed.shRest.size());
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 0, 0), 127.0f / 64.0f, 1e-6, "boundary"));
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 1, 0, 0), -1.0f, 1e-6, "shared row"));
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 1, 0), 0.0f, 0.0, "zero row"));
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 2, 0), -std::ldexp(1.0f, -15), 1e-7, "small normal"));
+	ROJO_ASSERT(std::isfinite(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 3, 0)));
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 0, 1), 1e6f, 1e6f / 127.0f, "large pos"));
+	ROJO_ASSERT(Near(msplat::rojo::UnpackShRestMxInt8(packed.shRest, 3, 0, 0, 2), -1e6f, 1e6f / 127.0f, "large neg"));
+	return true;
+}
+
+ROJO_TEST(SplatScenePacksMxInt8Accuracy)
+{
+	std::mt19937                          rng(42);
+	std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+	for (const auto &[perChannel, degree] : {std::pair{3u, 1u}, std::pair{8u, 2u}, std::pair{15u, 3u}})
+	{
+		const uint32_t perSplat   = perChannel * 3;
+		const uint32_t blockWords = msplat::rojo::ShRestBlockWords(degree);
+		for (uint32_t count : {1u, 31u, 32u, 33u, 100u})
+		{
+			SplatSoA splats = MakeSplats(count, perSplat);
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				SetPosition(splats, i, {dist(rng) * 10.0f, dist(rng) * 10.0f, dist(rng) * 10.0f});
+				for (uint32_t c = 0; c < perSplat; ++c)
+				{
+					splats.fRest[size_t(i) * perSplat + c] = dist(rng) * (c % 5 == 0 ? 0.05f : 1.0f);
+				}
+			}
+
+			const PackedSplats packed = msplat::rojo::PackSplats(splats, math::mat4(1.0f));
+			const uint32_t     blocks = (count + msplat::rojo::kShBlockSplats - 1) / msplat::rojo::kShBlockSplats;
+			ROJO_ASSERT_EQ(size_t(blocks) * blockWords, packed.shRest.size());
+
+			for (uint32_t block = 0; block < blocks; ++block)
+			{
+				const uint32_t first     = block * msplat::rojo::kShBlockSplats;
+				const uint32_t laneCount = std::min(msplat::rojo::kShBlockSplats, count - first);
+				for (uint32_t coeff = 0; coeff < perChannel; ++coeff)
+				{
+					for (uint32_t ch = 0; ch < 3; ++ch)
+					{
+						double maxAbs = 0.0;
+						for (uint32_t lane = 0; lane < laneCount; ++lane)
+						{
+							const uint32_t src = packed.sourceIndices[first + lane];
+							const float    v   = splats.fRest[size_t(src) * perSplat + size_t(ch) * perChannel + coeff];
+							maxAbs             = std::max(maxAbs, std::abs(double(v)));
+						}
+						const double bound = maxAbs / 127.0 + 1e-7;
+						for (uint32_t lane = 0; lane < laneCount; ++lane)
+						{
+							const uint32_t src      = packed.sourceIndices[first + lane];
+							const float    expected = splats.fRest[size_t(src) * perSplat + size_t(ch) * perChannel + coeff];
+							const float    actual   = msplat::rojo::UnpackShRestMxInt8(packed.shRest, degree, first + lane, coeff, ch);
+							if (std::abs(double(actual) - double(expected)) > bound)
+							{
+								std::cerr << std::format("SH{} n={} block={} coeff={} ch={} lane={}: |{} - {}| > {}",
+								                         degree, count, block, coeff, ch, lane, actual, expected, bound)
+								          << std::endl;
+								return false;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+ROJO_TEST(SplatSceneReordersByMortonPerModel)
+{
+	std::mt19937                          rng(123);
+	std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+
+	// Model 0: 128 random 3D splats (reordered)
+	constexpr uint32_t n0 = 128;
+	SplatSoA           m0 = MakeSplats(n0, 9);
+	for (uint32_t i = 0; i < n0; ++i)
+	{
+		SetPosition(m0, i, {dist(rng), dist(rng), dist(rng)});
+	}
+	// Model 1: 96 degenerate/coplanar + non-finite splats (zero X extent, constant Y, varying Z, plus 2 NaN/Inf)
+	constexpr uint32_t n1 = 96;
+	SplatSoA           m1 = MakeSplats(n1, 0);
+	for (uint32_t i = 0; i < n1; ++i)
+	{
+		SetPosition(m1, i, {2.0f, 1.0f, dist(rng)});
+	}
+	m1.posX[3] = std::numeric_limits<float>::quiet_NaN();
+	m1.posZ[7] = std::numeric_limits<float>::infinity();
+	// Model 2: 16 splats (< kMortonMinSplats, keeps input order)
+	constexpr uint32_t n2 = 16;
+	SplatSoA           m2 = MakeSplats(n2, 0);
+	for (uint32_t i = 0; i < n2; ++i)
+	{
+		SetPosition(m2, i, {dist(rng), dist(rng), dist(rng)});
+	}
+
+	const math::mat4                            t0 = glm::translate(math::mat4(1.0f), math::vec3(1.0f, -2.0f, 3.0f));
+	const math::mat4                            t1 = glm::translate(math::mat4(1.0f), math::vec3(-4.0f, 5.0f, 0.5f));
+	const math::mat4                            t2 = glm::translate(math::mat4(1.0f), math::vec3(0.0f, 0.0f, -7.0f));
+	const std::vector<msplat::rojo::SplatModel> models{{&m0, t0}, {&m1, t1}, {&m2, t2}};
+
+	const PackedSplats packed = msplat::rojo::PackSplats(models);
+	ROJO_ASSERT_EQ(size_t(n0 + n1 + n2), packed.meshIndices.size());
+
+	// Per-model ranges stay contiguous and meshIndices remain intact.
+	for (uint32_t i = 0; i < n0; ++i)
+	{
+		ROJO_ASSERT_EQ(uint32_t(0), packed.meshIndices[i]);
+	}
+	for (uint32_t i = n0; i < n0 + n1; ++i)
+	{
+		ROJO_ASSERT_EQ(uint32_t(1), packed.meshIndices[i]);
+	}
+	for (uint32_t i = n0 + n1; i < n0 + n1 + n2; ++i)
+	{
+		ROJO_ASSERT_EQ(uint32_t(2), packed.meshIndices[i]);
+		ROJO_ASSERT_EQ(i - (n0 + n1), packed.sourceIndices[i]);        // Tiny model keeps input order
+	}
+
+	// Model 0 is a valid permutation and substantially reduces consecutive 3D step distance.
+	std::vector<bool> seen(n0, false);
+	double            origStep = 0.0, sortedStep = 0.0;
+	for (uint32_t i = 0; i < n0; ++i)
+	{
+		const uint32_t src = packed.sourceIndices[i];
+		ROJO_ASSERT(src < n0 && !seen[src]);
+		seen[src] = true;
+		ROJO_ASSERT(packed.positions[i * 4 + 0] == m0.posX[src]);
+		ROJO_ASSERT(packed.positions[i * 4 + 1] == m0.posY[src]);
+		ROJO_ASSERT(packed.positions[i * 4 + 2] == m0.posZ[src]);
+		if (i > 0)
+		{
+			const math::vec3 a0(m0.posX[i - 1], m0.posY[i - 1], m0.posZ[i - 1]);
+			const math::vec3 b0(m0.posX[i], m0.posY[i], m0.posZ[i]);
+			const math::vec3 a1(packed.positions[(i - 1) * 4], packed.positions[(i - 1) * 4 + 1], packed.positions[(i - 1) * 4 + 2]);
+			const math::vec3 b1(packed.positions[i * 4], packed.positions[i * 4 + 1], packed.positions[i * 4 + 2]);
+			origStep += math::Length(b0 - a0);
+			sortedStep += math::Length(b1 - a1);
+		}
+	}
+	ROJO_ASSERT(sortedStep < origStep * 0.65);
+
+	// Model 1: degenerate axes sorted cleanly by Z with the 2 non-finite splats sunk to the end.
+	for (uint32_t i = 0; i < n1 - 2; ++i)
+	{
+		const float z = packed.positions[(n0 + i) * 4 + 2];
+		ROJO_ASSERT(std::isfinite(z));
+		if (i > 0)
+		{
+			ROJO_ASSERT(z >= packed.positions[(n0 + i - 1) * 4 + 2]);
+		}
+	}
+	ROJO_ASSERT(!std::isfinite(packed.positions[(n0 + n1 - 2) * 4 + 0]) || !std::isfinite(packed.positions[(n0 + n1 - 2) * 4 + 2]));
+	ROJO_ASSERT(!std::isfinite(packed.positions[(n0 + n1 - 1) * 4 + 0]) || !std::isfinite(packed.positions[(n0 + n1 - 1) * 4 + 2]));
+
+	// Verify SplatScene::SetMatrix preserves exact permutation matching packed GPU positions.
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	auto scene = SplatScene::Create(test.device, models);
+	ROJO_ASSERT(scene.has_value());
+	const math::mat4 moved = glm::translate(math::mat4(1.0f), math::vec3(9.0f, 8.0f, 7.0f)) * glm::scale(math::mat4(1.0f), math::vec3(2.0f));
+	scene->SetMatrix(0, m0, moved);
+	for (uint32_t i = 0; i < n0; ++i)
+	{
+		const math::vec3 local(packed.positions[i * 4], packed.positions[i * 4 + 1], packed.positions[i * 4 + 2]);
+		const math::vec3 expected(moved * math::vec4(local, 1.0f));
+		ROJO_ASSERT(math::Length(scene->Positions()[i] - expected) < 1e-4f);
+	}
+	// Non-finite splats at end of model 1 map to origin.
+	ROJO_ASSERT(scene->Positions()[n0 + n1 - 2] == math::vec3(0.0f));
+	ROJO_ASSERT(scene->Positions()[n0 + n1 - 1] == math::vec3(0.0f));
+	scene->Destroy(test.device);
 	return true;
 }
 

@@ -274,6 +274,19 @@ bool SameImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &e
 	return false;
 }
 
+// Same image up to rounding and AoSoA-32 block-exponent grouping: merging two models changes which 31
+// neighbours share each MXINT8 SH row's base-2 exponent.
+bool SameMergedImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &expected, const std::string &what)
+{
+	const auto [largest, above] = Difference(actual, expected);
+	if (largest <= 2 && above <= 256)
+	{
+		return true;
+	}
+	std::cerr << what << ": the images differ by up to " << largest << ", " << above << " bytes by more than 1" << std::endl;
+	return false;
+}
+
 size_t NotBackground(const std::vector<uint8_t> &image)
 {
 	size_t count = 0;
@@ -387,7 +400,9 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 		const PackedSplats packed = msplat::rojo::PackSplats(models);
 
 		std::vector<float>    positions, covariances, modelMatrices;
-		std::vector<uint32_t> colors, shRest, meshIndices;
+		std::vector<uint32_t> colors, meshIndices;
+		std::vector<float>    fRest45;
+		uint32_t              totalSplats = 0;
 		for (size_t m = 0; m < used; ++m)
 		{
 			const float *values = &matrices[m][0][0];
@@ -400,28 +415,27 @@ ROJO_TEST(RojoModelsPackOneAfterTheOther)
 				colors.push_back(glm::packHalf2x16({0.5f, 0.5f}));
 				colors.push_back(glm::packHalf2x16({0.5f, 0.5f}));
 				meshIndices.push_back(uint32_t(m));
+				++totalSplats;
 
-				// 16 words of 2 halves: coefficient by coefficient, red, green and blue
-				std::array<float, 48> halves{};
+				std::array<float, 45> rest{};
 				const uint32_t        perChannel = coefficients[m] / 3;
-				for (uint32_t c = 0; c < perChannel; ++c)
+				for (uint32_t channel = 0; channel < 3; ++channel)
 				{
-					for (uint32_t channel = 0; channel < 3; ++channel)
+					for (uint32_t c = 0; c < perChannel; ++c)
 					{
-						halves[c * 3 + channel] = tag + float(channel * perChannel + c) / 64.0f;
+						rest[channel * 15 + c] = tag + float(channel * perChannel + c) / 64.0f;
 					}
 				}
-				for (size_t word = 0; word < 24; ++word)
-				{
-					shRest.push_back(glm::packHalf2x16({halves[word * 2], halves[word * 2 + 1]}));
-				}
+				fRest45.insert(fRest45.end(), rest.begin(), rest.end());
 			}
 		}
+		const std::vector<uint32_t> shRest = msplat::rojo::PackShRestMxInt8(fRest45, totalSplats, 45, 3);
 		ROJO_ASSERT(packed.positions == positions);
 		ROJO_ASSERT(packed.meshIndices == meshIndices);
 		ROJO_ASSERT(packed.modelMatrices == modelMatrices);
 		ROJO_ASSERT(packed.colors == colors);
 		ROJO_ASSERT(packed.shRest == shRest);
+		ROJO_ASSERT_EQ(uint32_t(3), packed.shDegree);
 		ROJO_ASSERT_EQ(covariances.size(), packed.covariances.size());
 		for (size_t i = 0; i < covariances.size(); ++i)
 		{
@@ -538,7 +552,7 @@ ROJO_TEST(RojoModelsDrawAsOneMergedModel)
 		ROJO_ASSERT(!expected.empty() && !actual.empty());
 #ifndef MSPLAT_ROJO_NULL
 		ROJO_ASSERT(NotBackground(expected) > 2000);
-		ROJO_ASSERT(SameImage(actual, expected, name));
+		ROJO_ASSERT(SameMergedImage(actual, expected, name));
 #endif
 	}
 	return true;

@@ -1,14 +1,19 @@
 #include "splat_scene.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <format>
+#include <limits>
+#include <msplat/core/parallel.h>
 #include <msplat/engine/splat/splat_loader.h>
 #include <msplat/engine/splat/splat_math.h>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace msplat::rojo
 {
@@ -18,9 +23,11 @@ using namespace rojoRHI;
 namespace
 {
 
-// Per splat: red, green and blue halves of 15 coefficients, and 3 halves of padding.
-constexpr uint32_t kShCoeffsPerChannel = 15;
-constexpr uint32_t kShWordsPerSplat    = 24;
+constexpr uint32_t kMaxShCoeffsPerChannel = 15;
+constexpr uint32_t kMortonAxisBits        = 21;
+constexpr uint32_t kMortonMaxCoord        = (1u << kMortonAxisBits) - 1u;
+constexpr int32_t  kMxInt8MinExp          = -126;
+constexpr int32_t  kMxInt8MaxExp          = 126;
 
 // FloatToHalf and PackHalf2x16 round towards zero, and give a signed zero below the normal range of a half.
 uint16_t FloatToHalf(float value)
@@ -50,78 +57,340 @@ uint32_t PackHalf2x16(float a, float b)
 	return static_cast<uint32_t>(FloatToHalf(a)) | (static_cast<uint32_t>(FloatToHalf(b)) << 16);
 }
 
-// The file holds all red coefficients, then green, then blue; the shader wants them by coefficient. Without
-// coefficients the words are zero.
-void PackSh(const engine::SplatSoA &splats, std::vector<uint32_t> &words)
+// Spreads the low 21 bits of `x` into bit positions 0, 3, 6, ..., 60.
+constexpr uint64_t SplitBy3(uint32_t x)
 {
-	const uint32_t perSplat   = splats.shCoeffsPerSplat;
-	const uint32_t perChannel = perSplat / 3;
+	uint64_t v = x & kMortonMaxCoord;
+	v          = (v | (v << 32)) & 0x001F00000000FFFFull;
+	v          = (v | (v << 16)) & 0x001F0000FF0000FFull;
+	v          = (v | (v << 8)) & 0x100F00F00F00F00Full;
+	v          = (v | (v << 4)) & 0x10C30C30C30C30C3ull;
+	v          = (v | (v << 2)) & 0x1249249249249249ull;
+	return v;
+}
 
-	for (uint32_t splat = 0; splat < splats.numSplats; ++splat)
-	{
-		const size_t base = size_t(splat) * perSplat;
-		uint16_t     halves[kShWordsPerSplat * 2]{};
-		for (uint32_t i = 0; i < kShCoeffsPerChannel && i < perChannel; ++i)
+uint64_t MortonCode63(double x, double y, double z, const std::array<double, 3> &lo, const std::array<double, 3> &invExtent)
+{
+	const auto quantize = [](double value, double origin, double scale) -> uint32_t {
+		if (scale == 0.0)
 		{
-			for (uint32_t channel = 0; channel < 3; ++channel)
-			{
-				halves[i * 3 + channel] = FloatToHalf(splats.fRest[base + channel * perChannel + i]);
-			}
+			return 0u;
 		}
-		for (uint32_t word = 0; word < kShWordsPerSplat; ++word)
+		const double normalized = std::clamp((value - origin) * scale, 0.0, 1.0);
+		return std::min(static_cast<uint32_t>(normalized * static_cast<double>(kMortonMaxCoord)), kMortonMaxCoord);
+	};
+	return SplitBy3(quantize(x, lo[0], invExtent[0])) | (SplitBy3(quantize(y, lo[1], invExtent[1])) << 1) | (SplitBy3(quantize(z, lo[2], invExtent[2])) << 2);
+}
+
+// Computes the per-model source-index permutation (length `splats.numSplats`). Models below kMortonMinSplats
+// keep input order; degenerate axes map cleanly to 0; non-finite positions sink to the end.
+void ComputeModelOrder(const engine::SplatSoA &splats, std::span<uint32_t> outOrder)
+{
+	const uint32_t count = splats.numSplats;
+	if (count < kMortonMinSplats)
+	{
+		std::iota(outOrder.begin(), outOrder.end(), 0u);
+		return;
+	}
+
+	std::array<double, 3> lo{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+	std::array<double, 3> hi{-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+	bool                  hasFinite = false;
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		const float x = splats.posX[i];
+		const float y = splats.posY[i];
+		const float z = splats.posZ[i];
+		if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
 		{
-			words.push_back(static_cast<uint32_t>(halves[word * 2]) | (static_cast<uint32_t>(halves[word * 2 + 1]) << 16));
+			hasFinite = true;
+			lo[0]     = std::min(lo[0], double(x));
+			lo[1]     = std::min(lo[1], double(y));
+			lo[2]     = std::min(lo[2], double(z));
+			hi[0]     = std::max(hi[0], double(x));
+			hi[1]     = std::max(hi[1], double(y));
+			hi[2]     = std::max(hi[2], double(z));
 		}
 	}
+	if (!hasFinite)
+	{
+		std::iota(outOrder.begin(), outOrder.end(), 0u);
+		return;
+	}
+
+	std::array<double, 3> invExtent{};
+	for (size_t axis = 0; axis < 3; ++axis)
+	{
+		const double extent = hi[axis] - lo[axis];
+		invExtent[axis]     = (extent > 1e-12 && std::isfinite(extent)) ? (1.0 / extent) : 0.0;
+	}
+
+	std::vector<std::pair<uint64_t, uint32_t>> keys(count);
+	core::ParallelFor(size_t(count), [&](size_t begin, size_t end) {
+		for (size_t i = begin; i < end; ++i)
+		{
+			const float x = splats.posX[i];
+			const float y = splats.posY[i];
+			const float z = splats.posZ[i];
+			if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+			{
+				keys[i] = {MortonCode63(x, y, z, lo, invExtent), static_cast<uint32_t>(i)};
+			}
+			else
+			{
+				keys[i] = {UINT64_MAX, static_cast<uint32_t>(i)};
+			}
+		}
+	});
+	core::ParallelSort(keys.begin(), keys.end());
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		outOrder[i] = keys[i].second;
+	}
+}
+
+int8_t UnpackSignedByte(uint32_t word, uint32_t byteIndex)
+{
+	return static_cast<int8_t>((word >> (byteIndex * 8u)) & 0xFFu);
 }
 
 }        // namespace
 
+void PackShRestMxInt8Block(std::span<const float> rowMajorValues, uint32_t shDegree, std::span<uint32_t> dst)
+{
+	const uint32_t clampedDegree = std::min(shDegree, 3u);
+	const uint32_t numRows       = ShRestRowCount(clampedDegree);
+	const uint32_t blockWords    = ShRestBlockWords(clampedDegree);
+	if (numRows == 0 || dst.size() < blockWords)
+	{
+		return;
+	}
+	std::fill(dst.begin(), dst.begin() + blockWords, 0u);
+
+	const size_t expBase = size_t(numRows) * kShRowWords;
+	for (uint32_t row = 0; row < numRows; ++row)
+	{
+		const float *values = rowMajorValues.data() + size_t(row) * kShBlockSplats;
+		double       maxAbs = 0.0;
+		for (uint32_t lane = 0; lane < kShBlockSplats; ++lane)
+		{
+			const float v = values[lane];
+			if (std::isfinite(v))
+			{
+				maxAbs = std::max(maxAbs, std::abs(double(v)));
+			}
+		}
+		if (maxAbs == 0.0)
+		{
+			continue;
+		}
+
+		int32_t exponent = static_cast<int32_t>(std::ceil(std::log2(maxAbs / 127.0)));
+		// Guard exact boundary rounding so 127 * 2^exponent >= maxAbs whenever in normal exponent range.
+		if (std::ldexp(127.0, exponent) < maxAbs)
+		{
+			++exponent;
+		}
+		exponent = std::clamp(exponent, kMxInt8MinExp, kMxInt8MaxExp);
+
+		const double invScale = std::ldexp(1.0, -exponent);
+		uint32_t    *rowDst   = dst.data() + size_t(row) * kShRowWords;
+		for (uint32_t w = 0; w < kShRowWords; ++w)
+		{
+			uint32_t word = 0;
+			for (uint32_t b = 0; b < 4; ++b)
+			{
+				const float raw = values[w * 4 + b];
+				int32_t     q   = 0;
+				if (std::isfinite(raw))
+				{
+					const double scaled = std::clamp(double(raw) * invScale, -127.0, 127.0);
+					q                   = static_cast<int32_t>(std::lround(scaled));
+				}
+				else if (std::isinf(raw))
+				{
+					q = raw > 0.0f ? 127 : -127;
+				}
+				word |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (b * 8u);
+			}
+			rowDst[w] = word;
+		}
+
+		const uint32_t expWord = row >> 2;
+		const uint32_t expByte = row & 3u;
+		dst[expBase + expWord] |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(exponent))) << (expByte * 8u);
+	}
+}
+
+std::vector<uint32_t> PackShRestMxInt8(std::span<const float> fRest, uint32_t splatCount, uint32_t coeffsPerSplat, uint32_t shDegree)
+{
+	const uint32_t clampedDegree = std::min(shDegree, 3u);
+	const uint32_t numRows       = ShRestRowCount(clampedDegree);
+	if (numRows == 0 || splatCount == 0)
+	{
+		return {};
+	}
+
+	const uint32_t        numCoeffs   = numRows / 3u;
+	const uint32_t        perChannel  = coeffsPerSplat / 3u;
+	const uint32_t        blockWords  = ShRestBlockWords(clampedDegree);
+	const uint32_t        totalBlocks = (splatCount + kShBlockSplats - 1u) / kShBlockSplats;
+	std::vector<uint32_t> packed(size_t(totalBlocks) * blockWords, 0u);
+
+	core::ParallelFor(size_t(totalBlocks), [&](size_t begin, size_t end) {
+		std::array<float, kMaxShCoeffsPerChannel * 3 * kShBlockSplats> blockValues{};
+		const size_t                                                   usedValues = size_t(numRows) * kShBlockSplats;
+		for (size_t block = begin; block < end; ++block)
+		{
+			std::fill(blockValues.begin(), blockValues.begin() + usedValues, 0.0f);
+			const uint32_t blockFirst = static_cast<uint32_t>(block) * kShBlockSplats;
+			const uint32_t laneCount  = std::min(kShBlockSplats, splatCount - blockFirst);
+			const uint32_t copyCoeffs = std::min(numCoeffs, perChannel);
+			for (uint32_t lane = 0; lane < laneCount; ++lane)
+			{
+				const size_t base = size_t(blockFirst + lane) * coeffsPerSplat;
+				for (uint32_t coeff = 0; coeff < copyCoeffs; ++coeff)
+				{
+					for (uint32_t channel = 0; channel < 3; ++channel)
+					{
+						blockValues[size_t(coeff * 3u + channel) * kShBlockSplats + lane] = fRest[base + size_t(channel) * perChannel + coeff];
+					}
+				}
+			}
+			PackShRestMxInt8Block(std::span(blockValues.data(), usedValues), clampedDegree, std::span(packed).subspan(block * blockWords, blockWords));
+		}
+	});
+	return packed;
+}
+
+float UnpackShRestMxInt8(std::span<const uint32_t> shRest, uint32_t shDegree, uint32_t splatIndex, uint32_t coeff, uint32_t channel)
+{
+	const uint32_t clampedDegree = std::min(shDegree, 3u);
+	const uint32_t numRows       = ShRestRowCount(clampedDegree);
+	const uint32_t row           = coeff * 3u + channel;
+	if (row >= numRows)
+	{
+		return 0.0f;
+	}
+
+	const uint32_t blockWords = ShRestBlockWords(clampedDegree);
+	const uint32_t block      = splatIndex >> 5;
+	const uint32_t lane       = splatIndex & 31u;
+	const size_t   blockBase  = size_t(block) * blockWords;
+	const size_t   expBase    = blockBase + size_t(numRows) * kShRowWords;
+
+	const int8_t q        = UnpackSignedByte(shRest[blockBase + size_t(row) * kShRowWords + (lane >> 2)], lane & 3u);
+	const int8_t exponent = UnpackSignedByte(shRest[expBase + (row >> 2)], row & 3u);
+	return std::ldexp(static_cast<float>(q), static_cast<int>(exponent));
+}
+
 PackedSplats PackSplats(std::span<const SplatModel> models)
 {
-	size_t count = 0;
-	bool   hasSh = false;
+	size_t   count    = 0;
+	uint32_t shDegree = 0;
 	for (const SplatModel &model : models)
 	{
 		count += model.splats->numSplats;
-		hasSh = hasSh || model.splats->shCoeffsPerSplat > 0;
+		if (model.splats->shCoeffsPerSplat > 0)
+		{
+			shDegree = std::max(shDegree, std::min(model.splats->shDegree, 3u));
+		}
 	}
 
 	PackedSplats packed;
-	packed.positions.reserve(count * 4);
-	packed.covariances.reserve(count * 8);
-	packed.colors.reserve(count * 2);
-	packed.shRest.reserve(hasSh ? count * kShWordsPerSplat : 0);
-	packed.meshIndices.reserve(count);
+	packed.positions.resize(count * 4);
+	packed.covariances.resize(count * 8);
+	packed.colors.resize(count * 2);
+	packed.meshIndices.resize(count);
+	packed.sourceIndices.resize(count);
 	packed.modelMatrices.reserve(models.size() * 16);
+	packed.shDegree = shDegree;
 
+	uint32_t first = 0;
 	for (uint32_t mesh = 0; mesh < models.size(); ++mesh)
 	{
 		const engine::SplatSoA &splats = *models[mesh].splats;
 		const float *const      matrix = &models[mesh].matrix[0][0];
 		packed.modelMatrices.insert(packed.modelMatrices.end(), matrix, matrix + 16);
-		packed.meshIndices.insert(packed.meshIndices.end(), splats.numSplats, mesh);
 
-		for (uint32_t i = 0; i < splats.numSplats; ++i)
-		{
-			packed.positions.insert(packed.positions.end(), {splats.posX[i], splats.posY[i], splats.posZ[i], 0.0f});
+		std::fill(packed.meshIndices.begin() + first, packed.meshIndices.begin() + first + splats.numSplats, mesh);
+		ComputeModelOrder(splats, std::span(packed.sourceIndices).subspan(first, splats.numSplats));
 
-			const math::vec3 scale = engine::TransformScale({splats.scaleX[i], splats.scaleY[i], splats.scaleZ[i]});
-			// The file's rot_0 to rot_3 are (w, x, y, z)
-			const math::vec4 rotation = math::Normalize(math::vec4(splats.rotY[i], splats.rotZ[i], splats.rotW[i], splats.rotX[i]));
-			float            covariance[6];
-			engine::ComputeCovariance3D(scale, rotation, covariance);
-			packed.covariances.insert(packed.covariances.end(), {covariance[0], covariance[1], covariance[2], 0.0f, covariance[3], covariance[4], covariance[5], 0.0f});
+		core::ParallelFor(size_t(splats.numSplats), [&](size_t begin, size_t end) {
+			for (size_t i = begin; i < end; ++i)
+			{
+				const size_t   dst = size_t(first) + i;
+				const uint32_t src = packed.sourceIndices[dst];
 
-			const math::vec3 rgb = engine::ComputeSHDegree0Color(splats.fDc0[i], splats.fDc1[i], splats.fDc2[i]);
-			packed.colors.push_back(PackHalf2x16(rgb.x, rgb.y));
-			packed.colors.push_back(PackHalf2x16(rgb.z, engine::TransformOpacity(splats.opacity[i])));
-		}
+				packed.positions[dst * 4 + 0] = splats.posX[src];
+				packed.positions[dst * 4 + 1] = splats.posY[src];
+				packed.positions[dst * 4 + 2] = splats.posZ[src];
+				packed.positions[dst * 4 + 3] = 0.0f;
 
-		if (hasSh)
-		{
-			PackSh(splats, packed.shRest);
-		}
+				const math::vec3 scale = engine::TransformScale({splats.scaleX[src], splats.scaleY[src], splats.scaleZ[src]});
+				// The file's rot_0 to rot_3 are (w, x, y, z)
+				const math::vec4 rotation = math::Normalize(math::vec4(splats.rotY[src], splats.rotZ[src], splats.rotW[src], splats.rotX[src]));
+				float            covariance[6];
+				engine::ComputeCovariance3D(scale, rotation, covariance);
+				packed.covariances[dst * 8 + 0] = covariance[0];
+				packed.covariances[dst * 8 + 1] = covariance[1];
+				packed.covariances[dst * 8 + 2] = covariance[2];
+				packed.covariances[dst * 8 + 3] = 0.0f;
+				packed.covariances[dst * 8 + 4] = covariance[3];
+				packed.covariances[dst * 8 + 5] = covariance[4];
+				packed.covariances[dst * 8 + 6] = covariance[5];
+				packed.covariances[dst * 8 + 7] = 0.0f;
+
+				const math::vec3 rgb       = engine::ComputeSHDegree0Color(splats.fDc0[src], splats.fDc1[src], splats.fDc2[src]);
+				packed.colors[dst * 2 + 0] = PackHalf2x16(rgb.x, rgb.y);
+				packed.colors[dst * 2 + 1] = PackHalf2x16(rgb.z, engine::TransformOpacity(splats.opacity[src]));
+			}
+		});
+
+		first += splats.numSplats;
+	}
+
+	if (shDegree > 0 && count > 0)
+	{
+		const uint32_t numRows     = ShRestRowCount(shDegree);
+		const uint32_t numCoeffs   = numRows / 3u;
+		const uint32_t blockWords  = ShRestBlockWords(shDegree);
+		const uint32_t totalBlocks = (static_cast<uint32_t>(count) + kShBlockSplats - 1u) / kShBlockSplats;
+		packed.shRest.assign(size_t(totalBlocks) * blockWords, 0u);
+
+		core::ParallelFor(size_t(totalBlocks), [&](size_t begin, size_t end) {
+			std::array<float, kMaxShCoeffsPerChannel * 3 * kShBlockSplats> blockValues{};
+			const size_t                                                   usedValues = size_t(numRows) * kShBlockSplats;
+			for (size_t block = begin; block < end; ++block)
+			{
+				std::fill(blockValues.begin(), blockValues.begin() + usedValues, 0.0f);
+				const uint32_t blockFirst = static_cast<uint32_t>(block) * kShBlockSplats;
+				const uint32_t laneCount  = std::min(kShBlockSplats, static_cast<uint32_t>(count) - blockFirst);
+				for (uint32_t lane = 0; lane < laneCount; ++lane)
+				{
+					const uint32_t          global     = blockFirst + lane;
+					const uint32_t          mesh       = packed.meshIndices[global];
+					const engine::SplatSoA &splats     = *models[mesh].splats;
+					const uint32_t          perSplat   = splats.shCoeffsPerSplat;
+					const uint32_t          perChannel = perSplat / 3u;
+					const uint32_t          copyCoeffs = std::min(numCoeffs, perChannel);
+					if (copyCoeffs == 0)
+					{
+						continue;
+					}
+					const uint32_t src  = packed.sourceIndices[global];
+					const size_t   base = size_t(src) * perSplat;
+					for (uint32_t coeff = 0; coeff < copyCoeffs; ++coeff)
+					{
+						for (uint32_t channel = 0; channel < 3; ++channel)
+						{
+							blockValues[size_t(coeff * 3u + channel) * kShBlockSplats + lane] = splats.fRest[base + size_t(channel) * perChannel + coeff];
+						}
+					}
+				}
+				PackShRestMxInt8Block(std::span(blockValues.data(), usedValues), shDegree, std::span(packed.shRest).subspan(block * blockWords, blockWords));
+			}
+		});
 	}
 	return packed;
 }
@@ -190,12 +459,13 @@ Result<SplatScene> SplatScene::Create(Device &device, std::span<const SplatModel
 		return std::unexpected(Error{ErrorCategory::Unsupported, std::format("splat scene: {} splats exceed the device's limit of {} at SH degree {}", count, limit, shDegree)});
 	}
 
-	const PackedSplats packed = PackSplats(models);
+	PackedSplats packed = PackSplats(models);
 
 	SplatScene scene;
 	scene.m_inputs.count    = static_cast<uint32_t>(count);
 	scene.m_inputs.shDegree = shDegree;
 	scene.m_modelMatrices   = packed.modelMatrices;
+	scene.m_sourceIndices   = std::move(packed.sourceIndices);
 	scene.m_positions.resize(count);
 	uint32_t first = 0;
 	for (uint32_t i = 0; i < models.size(); ++i)
@@ -253,7 +523,8 @@ void SplatScene::SetMatrix(uint32_t model, const engine::SplatSoA &splats, const
 	const uint32_t first = m_firstSplat[model];
 	for (uint32_t i = 0; i < splats.numSplats; ++i)
 	{
-		const math::vec3 world(matrix * math::vec4(splats.posX[i], splats.posY[i], splats.posZ[i], 1.0f));
+		const uint32_t   src = m_sourceIndices[first + i];
+		const math::vec3 world(matrix * math::vec4(splats.posX[src], splats.posY[src], splats.posZ[src], 1.0f));
 		const bool       finite = std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z);
 		m_positions[first + i]  = finite ? world : math::vec3(0.0f);
 	}
