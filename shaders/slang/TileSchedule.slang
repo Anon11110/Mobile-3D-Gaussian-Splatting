@@ -15,7 +15,7 @@ struct TileScheduleRoot
     rojoRHI::Addr ranges;    // int2(first, end) per tile; (-1, -1) for empty tiles
     rojoRHI::Addr histogram; // uint[256]: zeroed before tileHistogram; holds reverse prefix offsets after tileScanReverse
     rojoRHI::Addr tileOrder; // uint[activeTiles]: heavy-first tile indices written by tileScatter
-    rojoRHI::Addr tileArgs;  // rojoRHI::DispatchIndirectArgs: uint3(activeTiles, 1, 1)
+    rojoRHI::Addr tileArgs;  // uint4(groupsX, groupsY, 1, activeTiles): first 12 B are DispatchIndirectArgs
     uint tileCount;
     uint pad0;
     uint pad1;
@@ -87,7 +87,10 @@ void tileScanReverse(uint lid : SV_GroupIndex)
     if (lid == 0u)
     {
         uint activeTiles = sBins[NUM_BINS - 1u];
-        rojoRHI::store<uint3>(root.tileArgs, 0, uint3(activeTiles, 1u, 1u));
+        // Split into a 2D indirect grid whenever activeTiles > 65,535 to stay within Limits::maxDispatchGroups.
+        uint groupsY = activeTiles > 0u ? (activeTiles + 65534u) / 65535u : 1u;
+        uint groupsX = activeTiles > 0u ? (activeTiles + groupsY - 1u) / groupsY : 0u;
+        rojoRHI::store<uint4>(root.tileArgs, 0, uint4(groupsX, groupsY, 1u, activeTiles));
         sBins[NUM_BINS - 1u] = 0u;
     }
 

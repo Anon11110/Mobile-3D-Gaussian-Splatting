@@ -603,6 +603,7 @@ struct Drawn
 	uint32_t                counter     = 0;
 	uint32_t                depthBits   = 0;
 	uint32_t                activeTiles = 0;
+	glm::uvec3              tileGroups{0, 0, 0};
 	std::vector<Gaussian2D> gaussians;
 	std::vector<glm::ivec2> ranges;
 	std::vector<uint32_t>   tileOrder;
@@ -682,16 +683,17 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 			const Buffer        gaussian    = transfer.Readback(list, written.gaussians, std::max(scene.Count(), 1u) * sizeof(Gaussian2D));
 			const Buffer        ranges      = transfer.Readback(list, raster->TileRanges(), tiles * sizeof(glm::ivec2));
 			const Buffer        tileOrder   = transfer.Readback(list, raster->TileOrder(), tiles * sizeof(uint32_t));
-			const Buffer        tileArgs    = transfer.Readback(list, raster->TileArgs(), 3 * sizeof(uint32_t));
+			const Buffer        tileArgs    = transfer.Readback(list, raster->TileArgs(), 4 * sizeof(uint32_t));
 			const Buffer        sortedPairs = transfer.Readback(list, raster->SortedPairs(), capacity * sizeof(glm::uvec2));
 			Submit(device, list, fence, ++value);
 			device.wait({fence, value}, UINT64_MAX);
 
-			const std::vector<uint32_t> args = transfer.Read<uint32_t>(tileArgs, 3);
+			const std::vector<uint32_t> args = transfer.Read<uint32_t>(tileArgs, 4);
 			Drawn                       drawn{.capacity    = capacity,
 			                                  .counter     = transfer.Read<uint32_t>(counter, 1)[0],
 			                                  .depthBits   = ComputeRaster::DepthBits(tiles),
-			                                  .activeTiles = args[0],
+			                                  .activeTiles = args[3],
+			                                  .tileGroups  = {args[0], args[1], args[2]},
 			                                  .gaussians   = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
 			                                  .ranges      = transfer.Read<glm::ivec2>(ranges, tiles),
 			                                  .tileOrder   = transfer.Read<uint32_t>(tileOrder, tiles),
@@ -2113,9 +2115,39 @@ ROJO_TEST(ComputeTileScheduleOrdersHeavyFirstAndSkipsEmpty)
 	const uint32_t tileMedium = 3 * 8 + 4;
 	const uint32_t tileHeavy  = 6 * 8 + 6;
 	ROJO_ASSERT_EQ(uint32_t(3), drawn->front().activeTiles);
+	ROJO_ASSERT_EQ(uint32_t(3), drawn->front().tileGroups.x);
+	ROJO_ASSERT_EQ(uint32_t(1), drawn->front().tileGroups.y);
+	ROJO_ASSERT_EQ(uint32_t(1), drawn->front().tileGroups.z);
 	ROJO_ASSERT_EQ(tileHeavy, drawn->front().tileOrder[0]);
 	ROJO_ASSERT_EQ(tileMedium, drawn->front().tileOrder[1]);
 	ROJO_ASSERT_EQ(tileLight, drawn->front().tileOrder[2]);
+#endif
+	return true;
+}
+
+// More than 65,535 active tiles split across a 2D indirect dispatch within Limits::maxDispatchGroups.
+ROJO_TEST(ComputeTileScheduleUses2DDispatchPast65535ActiveTiles)
+{
+	const Extent2D   extent{4096, 2056};        // 256 x 257 = 65,792 (16x8) tiles
+	const uint32_t   tiles = 256 * 257;
+	const SplatFrame frame = MakeFrame(extent, 1.0f, ViewMatrix(), 8192.0f);
+	const View       view{frame, extent};
+	Scene            scene;
+	scene.Add(Round(frame, {2048.0f, 1028.0f}, 4.0f, 2000.0f, {0.2f, 0.8f, 0.4f, 0.8f}));
+
+	const auto drawn = Draw(scene, std::array{view}, {.tilesPerSplat = tiles});
+	ROJO_ASSERT(drawn.has_value());
+#ifndef MSPLAT_ROJO_NULL
+	ROJO_ASSERT_EQ(tiles, drawn->front().activeTiles);
+	ROJO_ASSERT(drawn->front().tileGroups.x > 0 && drawn->front().tileGroups.x <= 65'535);
+	ROJO_ASSERT(drawn->front().tileGroups.y > 1 && drawn->front().tileGroups.y <= 65'535);
+	ROJO_ASSERT_EQ(uint32_t(1), drawn->front().tileGroups.z);
+	ROJO_ASSERT(uint64_t(drawn->front().tileGroups.x) * drawn->front().tileGroups.y >= tiles);
+	// Check pixels in both the first and last tile (the latter dispatched via group.y > 0)
+	const size_t firstPx = 0;
+	const size_t lastPx  = (size_t(extent.height - 1) * extent.width + (extent.width - 1)) * 4;
+	ROJO_ASSERT(drawn->front().image[firstPx + 1] > 50);
+	ROJO_ASSERT(drawn->front().image[lastPx + 1] > 50);
 #endif
 	return true;
 }

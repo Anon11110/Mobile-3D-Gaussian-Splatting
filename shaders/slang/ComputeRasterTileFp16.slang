@@ -38,9 +38,12 @@ struct RasterRoot
     rojoRHI::Addr sortedPairs; // uint2(packedKey, splatIndex) sorted by tile and depth
     rojoRHI::Addr ranges;
     rojoRHI::Addr tileOrder;   // uint[activeTiles]: heavy-first active tile indices
+    rojoRHI::Addr tileArgs;    // uint4(groupsX, groupsY, 1, activeTiles)
     uint2 size;                // Of the output, in pixels
     uint tilesX;
     uint output;               // Storage view
+    uint pad0;
+    uint pad1;
 };
 
 // ~5.4 KB total threadgroup memory: disjoint per-thread writes during staging, adjacent pair reads during blending.
@@ -64,7 +67,14 @@ void rasterizeFp16(uint lid : SV_GroupIndex, uint3 group : SV_GroupID)
     uint localX = ((wave & 1u) << 3) | (lane & 7u);
     uint localY = ((wave >> 1) << 2) | (lane >> 3);
 
-    uint tileId = rojoRHI::load<uint>(root.tileOrder, group.x);
+    uint4 dispatchArgs = rojoRHI::load<uint4>(root.tileArgs, 0);
+    uint rank = group.y * dispatchArgs.x + group.x;
+    if (rank >= dispatchArgs.w)
+    {
+        return;
+    }
+
+    uint tileId = rojoRHI::load<uint>(root.tileOrder, rank);
     uint tileX = tileId % root.tilesX;
     uint tileY = tileId / root.tilesX;
     uint2 pixel = uint2(tileX * TILE_WIDTH + localX, tileY * TILE_HEIGHT + localY);

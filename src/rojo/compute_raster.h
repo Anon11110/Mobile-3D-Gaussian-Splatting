@@ -139,12 +139,12 @@ class ComputeRaster
 	{
 		return m_sorter.SortedPairs();
 	}
-	// Heavy-first active tile indices written by TileSchedule (length is TileArgs().x).
+	// Heavy-first active tile indices written by TileSchedule (length is word 3 of TileArgs()).
 	rojoRHI::Buffer TileOrder() const
 	{
 		return m_tileOrder;
 	}
-	// DispatchIndirectArgs { activeTileCount, 1, 1 } written by TileSchedule.
+	// uint4(groupsX, groupsY, 1, activeTileCount) written by TileSchedule (first 12 B are DispatchIndirectArgs).
 	rojoRHI::Buffer TileArgs() const
 	{
 		return m_tileArgs;
@@ -179,7 +179,7 @@ class ComputeRaster
 	rojoRHI::Buffer                         m_counter;
 	rojoRHI::Buffer                         m_groups;              // rojoRHI::DispatchIndirectArgs over those instances
 	rojoRHI::Buffer                         m_scheduleHist;        // uint[256] log-linear tile-count histogram / offsets
-	rojoRHI::Buffer                         m_tileArgs;            // rojoRHI::DispatchIndirectArgs { activeTileCount, 1, 1 }
+	rojoRHI::Buffer                         m_tileArgs;            // uint4(groupsX, groupsY, 1, activeTileCount)
 	std::array<rojoRHI::Buffer, kReadbacks> m_readbacks;
 	uint32_t                                m_readback = 0;        // The one the next Rasterize writes
 

@@ -98,15 +98,18 @@ struct alignas(16) RasterRoot
 	Addr     sortedPairs;
 	Addr     ranges;
 	Addr     tileOrder;
+	Addr     tileArgs;
 	uint32_t size[2];
 	uint32_t tilesX;
 	uint32_t output;
+	uint32_t pad[2] = {};
 };
-static_assert(sizeof(RasterRoot) == 48);
+static_assert(sizeof(RasterRoot) == 64);
 static_assert(offsetof(RasterRoot, tileOrder) == 24);
-static_assert(offsetof(RasterRoot, size) == 32);
-static_assert(offsetof(RasterRoot, tilesX) == 40);
-static_assert(offsetof(RasterRoot, output) == 44);
+static_assert(offsetof(RasterRoot, tileArgs) == 32);
+static_assert(offsetof(RasterRoot, size) == 40);
+static_assert(offsetof(RasterRoot, tilesX) == 48);
+static_assert(offsetof(RasterRoot, output) == 52);
 
 // Matches CompositeRoot in shaders/slang/ComputeRasterComposite.slang.
 struct alignas(16) CompositeRoot
@@ -378,7 +381,7 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 	}
 	if (result)
 	{
-		result = CreateBuffer(device, m_tileArgs, {.size = sizeof(DispatchIndirectArgs), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "active tile groups"});
+		result = CreateBuffer(device, m_tileArgs, {.size = 4 * sizeof(uint32_t), .usage = BufferUsage::ShaderWrite | BufferUsage::IndirectArgs, .label = "active tile groups"});
 	}
 	for (Buffer &readback : m_readbacks)
 	{
@@ -650,10 +653,11 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	                         .sortedPairs = device.address(sortedPairs),
 	                         .ranges      = device.address(m_tileRanges),
 	                         .tileOrder   = device.address(m_tileOrder),
+	                         .tileArgs    = device.address(m_tileArgs),
 	                         .size        = {m_extent.width, m_extent.height},
 	                         .tilesX      = tilesX,
 	                         .output      = static_cast<uint32_t>(m_storageView)});
-	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges), Read(m_tileOrder),
+	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges), Read(m_tileOrder), Read(m_tileArgs),
 	                              ResourceAccess{.texture = m_output, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}});
 	list.dispatchIndirect(device.address(m_tileArgs));
 	list.endScope();
