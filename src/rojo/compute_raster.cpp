@@ -86,7 +86,7 @@ struct alignas(16) RangesRoot
 static_assert(sizeof(RangesRoot) == 48);
 static_assert(offsetof(RangesRoot, tileCount) == 32);
 
-// Matches RasterRoot in shaders/slang/ComputeRaster.slang.
+// Matches RasterRoot in shaders/slang/ComputeRasterTile.slang.
 struct alignas(16) RasterRoot
 {
 	Addr     gaussians;
@@ -108,8 +108,8 @@ struct alignas(16) CompositeRoot
 };
 static_assert(sizeof(CompositeRoot) == 16);
 
-// Storage writes of it are guaranteed on every backend, and it holds the colour as the shader has it.
-constexpr Format kOutputFormat = Format::RGBA32Float;
+// Storage writes of it are guaranteed on every backend, and 16-bit floats keep full HDR precision at half the bandwidth.
+constexpr Format kOutputFormat = Format::RGBA16Float;
 
 constexpr uint32_t TileCount(uint32_t pixels)
 {
@@ -207,32 +207,41 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 		return std::unexpected(library.error());
 	}
 
+	Result<ShaderLibrary> tileLibrary = device.loadShaderLibrary(embedded::kComputeRasterTileLibrary, "compute raster tile");
+	if (!tileLibrary)
+	{
+		device.destroy(*library);
+		return std::unexpected(tileLibrary.error());
+	}
+
 	Result<ShaderLibrary> composition = device.loadShaderLibrary(embedded::kComputeRasterCompositeLibrary, "compute raster composite");
 	if (!composition)
 	{
+		device.destroy(*tileLibrary);
 		device.destroy(*library);
 		return std::unexpected(composition.error());
 	}
 
 	struct PipelineToCreate
 	{
-		Pipeline   &pipeline;
-		const char *entry;
+		Pipeline     &pipeline;
+		ShaderLibrary library;
+		const char   *entry;
 	};
 	const std::array pipelines{
-	    PipelineToCreate{m_preprocess[0], "preprocessSh0"},
-	    PipelineToCreate{m_preprocess[1], "preprocessSh1"},
-	    PipelineToCreate{m_preprocess[2], "preprocessSh2"},
-	    PipelineToCreate{m_preprocess[3], "preprocessSh3"},
-	    PipelineToCreate{m_writeInstanceArgs, "writeInstanceArgs"},
-	    PipelineToCreate{m_rekey, "rekey"},
-	    PipelineToCreate{m_identifyRanges, "identifyRanges"},
-	    PipelineToCreate{m_rasterize, "rasterize"},
+	    PipelineToCreate{m_preprocess[0], *library, "preprocessSh0"},
+	    PipelineToCreate{m_preprocess[1], *library, "preprocessSh1"},
+	    PipelineToCreate{m_preprocess[2], *library, "preprocessSh2"},
+	    PipelineToCreate{m_preprocess[3], *library, "preprocessSh3"},
+	    PipelineToCreate{m_writeInstanceArgs, *library, "writeInstanceArgs"},
+	    PipelineToCreate{m_rekey, *library, "rekey"},
+	    PipelineToCreate{m_identifyRanges, *library, "identifyRanges"},
+	    PipelineToCreate{m_rasterize, *tileLibrary, "rasterize"},
 	};
 	Result<void> result;
 	for (const PipelineToCreate &toCreate : pipelines)
 	{
-		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {*library, toCreate.entry}, .label = toCreate.entry});
+		Result<Pipeline> pipeline = device.createPipeline(ComputePipelineDesc{.compute = {toCreate.library, toCreate.entry}, .label = toCreate.entry});
 		if (!pipeline)
 		{
 			result = std::unexpected(pipeline.error());
@@ -275,6 +284,7 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 		device.destroy(*fullscreen);
 	}
 	device.destroy(*composition);
+	device.destroy(*tileLibrary);
 	device.destroy(*library);
 	return result;
 }

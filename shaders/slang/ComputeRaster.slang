@@ -1,5 +1,6 @@
 // Tile-based compute rasterization: projects the splats and makes one instance per 16x16 tile a splat touches,
-// finds each tile's piece of the instances sorted by tile and depth, and blends each tile in a thread group.
+// and finds each tile's piece of the instances sorted by tile and depth. The tile rasterize pass lives in
+// ComputeRasterTile.slang so its groupshared array is not declared in these entries on Metal.
 // The C++ side is src/rojo/compute_raster.cpp, which also sorts the instances between these passes.
 
 import RojoRHI;
@@ -20,16 +21,25 @@ static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / GROUP_SIZE;
 static const uint NOT_RESERVED = 0xffffffffu;
 static const float MAX_HALF = 65504.0;
 
-// Matches Gaussian2D in src/rojo/compute_raster.h: one splat in pixels, y down.
+// Matches Gaussian2D in src/rojo/compute_raster.h and shaders/slang/ComputeRasterTile.slang: one splat in
+// pixels, y down, pre-packed to 16-bit halves except the position.
+// That is why the ellipse is a factor: the inverse covariance itself falls below the normal range of a half when
+// a splat is hundreds of pixels wide, and rounding it can make the exponent positive along a thin one.
 struct Gaussian2D
 {
-    // (l11, l21, l22) and the opacity. The exponent of the Gaussian is -0.5 ((l11 x + l21 y)^2 + (l22 y)^2): L is the
-    // Cholesky factor of the inverse covariance. All fit in a half.
-    float4 factorOpacity;
-    float4 color;
     float2 screenPos;
-    float radius;        // Of the box of tiles around the centre
-    float depth;         // Distance in front of the camera
+    uint factorXY;       // packHalf2x16(l11, l21)
+    uint factorZOpacity; // packHalf2x16(l22, opacity)
+    uint colorRG;        // packHalf2x16(r, g)
+    uint colorBA;        // packHalf2x16(b, 1.0)
+};
+
+// The tiles a splat's box touches, from `first` to `last`. A count of 0 when it misses the target.
+struct TileBox
+{
+    int2 first;
+    int2 last;
+    uint count;
 };
 
 // ---- Preprocess ----
@@ -89,9 +99,25 @@ bool isFiniteBits(float value)
     return (asuint(value) & 0x7f800000u) != 0x7f800000u;
 }
 
-// False when the splat is culled, which leaves `result` as it was.
-bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inout Gaussian2D result)
+TileBox touchedTiles(PreprocessRoot root, float2 screenPos, float radius)
 {
+    TileBox box = {};
+    box.first = max(int2(floor((screenPos - radius) / float(TILE_SIZE))), int2(0, 0));
+    box.last = min(int2(floor((screenPos + radius) / float(TILE_SIZE))), int2(root.tileCount) - 1);
+    if (box.first.x <= box.last.x && box.first.y <= box.last.y)
+    {
+        box.count = uint(box.last.x - box.first.x + 1) * uint(box.last.y - box.first.y + 1);
+    }
+    return box;
+}
+
+// False when the splat is culled or misses the target, leaving `result` and `box` untouched.
+bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBox box, out float depth)
+{
+    result = {};
+    box = {};
+    depth = 0.0;
+
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
     float4 baseColor = float4(halfLo(colorPacked.x), halfHi(colorPacked.x), halfLo(colorPacked.y), halfHi(colorPacked.y));
     float opacity = baseColor.a;
@@ -132,6 +158,10 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     float3x3 cov3D = mul(mul(modelRS, getCovariance3D(settings, splatIndex)), transpose(modelRS));
     Covariance2D projected = projectCovariance3D(settings, view, cov3D, viewPos);
     opacity *= projected.alphaScale;
+    if (!(opacity >= root.alphaCullThreshold))
+    {
+        return false;
+    }
 
     // The covariance has y pointing as in NDC, up, and pixels count down, so the term in x y changes sign.
     // The sign of projection[1][1] is in both the centre and the covariance already.
@@ -182,35 +212,22 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, inou
     }
     float radius = min(sqrt(8.0) * sqrt(max(lambda1, 1e-8)) * root.splatScale, root.maxSplatRadius);
 
+    box = touchedTiles(root, screenPos, radius);
+    if (box.count == 0)
+    {
+        return false;
+    }
+
     float3 viewDir = normalize(root.cameraPos.xyz - center);
     float3 color = computeSH<shDegree>(settings, splatIndex, viewDir, baseColor.rgb);
 
-    result.factorOpacity = float4(factor, opacity);
-    result.color = float4(color, 1.0);
     result.screenPos = screenPos;
-    result.radius = radius;
-    result.depth = linearDepth;
+    result.factorXY = packHalf2x16(factor.xy);
+    result.factorZOpacity = packHalf2x16(float2(factor.z, opacity));
+    result.colorRG = packHalf2x16(color.rg);
+    result.colorBA = packHalf2x16(float2(color.b, 1.0));
+    depth = linearDepth;
     return true;
-}
-
-// The tiles a splat's box touches, from `first` to `last`. A count of 0 when it misses the target.
-struct TileBox
-{
-    int2 first;
-    int2 last;
-    uint count;
-};
-
-TileBox touchedTiles(PreprocessRoot root, Gaussian2D gaussian)
-{
-    TileBox box = {};
-    box.first = max(int2(floor((gaussian.screenPos - gaussian.radius) / float(TILE_SIZE))), int2(0, 0));
-    box.last = min(int2(floor((gaussian.screenPos + gaussian.radius) / float(TILE_SIZE))), int2(root.tileCount) - 1);
-    if (box.first.x <= box.last.x && box.first.y <= box.last.y)
-    {
-        box.count = uint(box.last.x - box.first.x + 1) * uint(box.last.y - box.first.y + 1);
-    }
-    return box;
 }
 
 // Adds `count` instances, RESERVE_SIZE at most, to the counter and returns the first, or NOT_RESERVED at the limit.
@@ -274,16 +291,14 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    Gaussian2D gaussian = {};
-    gaussian.screenPos = float2(-10000.0, -10000.0); // What a culled splat keeps
-    TileBox box = {};                                // No tiles, unless the splat is visible
+    TileBox box = {};
+    float depth = 0.0;
     if (splatIndex < root.splatCount)
     {
-        bool visible = projectSplat<shDegree>(root, splatIndex, gaussian);
-        rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
-        if (visible)
+        Gaussian2D gaussian;
+        if (projectSplat<shDegree>(root, splatIndex, gaussian, box, depth))
         {
-            box = touchedTiles(root, gaussian);
+            rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
         }
     }
 
@@ -311,7 +326,7 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     {
         smallFirst += offset;
     }
-    emitInstances(root, splatIndex, gaussian.depth, box, smallFirst);
+    emitInstances(root, splatIndex, depth, box, smallFirst);
 }
 
 [shader("compute")]
@@ -438,118 +453,5 @@ void identifyRanges(uint3 thread : SV_DispatchThreadID)
     if (index == count - 1)
     {
         rojoRHI::store<int>(root.ranges, tile * 2 + 1, int(index + 1));
-    }
-}
-
-// ---- Tiles ----
-
-// Matches RasterRoot in src/rojo/compute_raster.cpp.
-struct RasterRoot
-{
-    rojoRHI::Addr gaussians;
-    rojoRHI::Addr sortedInstances;
-    rojoRHI::Addr splats;
-    rojoRHI::Addr ranges;
-    uint2 size;  // Of the output, in pixels
-    uint tilesX;
-    uint output; // Storage view
-};
-
-// Instances a group loads at once, one per thread
-static const uint BATCH_SIZE = TILE_SIZE * TILE_SIZE;
-
-// The part of a Gaussian2D the blend needs, packed to 16 bits except the position. That is why the ellipse is a factor:
-// the inverse covariance itself falls below the normal range of a half when a splat is hundreds of pixels wide, and
-// rounding it can make the exponent positive along a thin one.
-struct GaussianShared
-{
-    float2 screenPos;
-    uint factorXY;       // l11, l21
-    uint factorZOpacity; // l22, opacity
-    uint colorRG;
-    uint colorBA;
-};
-
-groupshared GaussianShared sharedSplats[BATCH_SIZE];
-
-uint packFloat16x2(float2 v)
-{
-    return packHalf2x16(v);
-}
-
-float2 unpackFloat16x2(uint packed)
-{
-    return unpackHalf2x16ToFloat(packed);
-}
-
-[shader("compute")]
-[numthreads(TILE_SIZE, TILE_SIZE, 1)]
-void rasterize(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
-{
-    RasterRoot root = rojoRHI::root<RasterRoot>();
-    uint lid = thread.y * TILE_SIZE + thread.x;
-    uint2 pixel = group.xy * TILE_SIZE + thread.xy;
-    bool inBounds = all(pixel < root.size);
-
-    int2 range = rojoRHI::load<int2>(root.ranges, group.y * root.tilesX + group.x);
-
-    float3 accumulated = float3(0.0, 0.0, 0.0);
-    float transmittance = 1.0;
-
-    if (range.x >= 0 && range.y > range.x)
-    {
-        for (int batchStart = range.x; batchStart < range.y; batchStart += BATCH_SIZE)
-        {
-            int load = batchStart + int(lid);
-            if (load < range.y)
-            {
-                uint instance = rojoRHI::load<uint>(root.sortedInstances, load);
-                Gaussian2D gaussian = rojoRHI::load<Gaussian2D>(root.gaussians, rojoRHI::load<uint>(root.splats, instance));
-
-                GaussianShared packed;
-                packed.screenPos = gaussian.screenPos;
-                packed.factorXY = packFloat16x2(gaussian.factorOpacity.xy);
-                packed.factorZOpacity = packFloat16x2(gaussian.factorOpacity.zw);
-                packed.colorRG = packFloat16x2(gaussian.color.rg);
-                packed.colorBA = packFloat16x2(gaussian.color.ba);
-                sharedSplats[lid] = packed;
-            }
-            GroupMemoryBarrierWithGroupSync();
-
-            int batchCount = min(int(BATCH_SIZE), range.y - batchStart);
-            if (inBounds)
-            {
-                float2 pixelCenter = float2(pixel) + 0.5;
-                for (int i = 0; i < batchCount; ++i)
-                {
-                    // Nothing behind shows through any more
-                    if (transmittance < 1.0 / 255.0)
-                    {
-                        break;
-                    }
-
-                    GaussianShared splat = sharedSplats[i];
-                    float2 d = pixelCenter - splat.screenPos;
-                    float2 factorZOpacity = unpackFloat16x2(splat.factorZOpacity);
-                    float2 scaled = float2(dot(unpackFloat16x2(splat.factorXY), d), factorZOpacity.x * d.y);
-                    float alpha = min(0.99, factorZOpacity.y * exp(-0.5 * dot(scaled, scaled)));
-                    if (alpha < 1.0 / 255.0)
-                    {
-                        continue;
-                    }
-
-                    float3 color = float3(unpackFloat16x2(splat.colorRG), unpackFloat16x2(splat.colorBA).x);
-                    accumulated += transmittance * alpha * color;
-                    transmittance *= 1.0 - alpha;
-                }
-            }
-            // Before the next batch overwrites the shared splats
-            GroupMemoryBarrierWithGroupSync();
-        }
-    }
-
-    if (inBounds)
-    {
-        rojoRHI::wTexture2D(root.output).Store(pixel, float4(accumulated, 1.0 - transmittance));
     }
 }

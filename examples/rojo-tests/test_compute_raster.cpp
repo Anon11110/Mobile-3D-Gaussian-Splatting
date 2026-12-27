@@ -297,6 +297,10 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 		c += 0.3;
 		alphaScale = std::clamp(std::sqrt(before / std::max(a * c - b * b, 1e-20)), 0.0, 1.0);
 	}
+	if (ba.y * alphaScale < frame.alphaCullThreshold)
+	{
+		return std::nullopt;
+	}
 	if (a * c - b * b <= 1e-6)
 	{
 		a += 1e-6;
@@ -333,11 +337,56 @@ std::optional<Expected> Project(const Scene &scene, const SplatFrame &frame, uin
 	                .depth   = -viewPosition.z};
 }
 
-// (a, b, c) of a x^2 + 2 b x y + c y^2, as in Expected, from the factor the shader keeps
+bool IsUntouched(const Gaussian2D &gaussian)
+{
+	uint32_t words[6];
+	std::memcpy(words, &gaussian, sizeof(words));
+	for (uint32_t word : words)
+	{
+		if (word != kUntouched)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// (a, b, c) of a x^2 + 2 b x y + c y^2, as in Expected, from the packed factor the shader keeps
 glm::dvec3 Conic(const Gaussian2D &gaussian)
 {
-	const double l11 = gaussian.factorOpacity[0], l21 = gaussian.factorOpacity[1], l22 = gaussian.factorOpacity[2];
+	const glm::vec2 xy  = glm::unpackHalf2x16(gaussian.factorXY);
+	const glm::vec2 zo  = glm::unpackHalf2x16(gaussian.factorZOpacity);
+	const double    l11 = xy.x, l21 = xy.y, l22 = zo.x;
 	return {l11 * l11, l11 * l21, l21 * l21 + l22 * l22};
+}
+
+double Opacity(const Gaussian2D &gaussian)
+{
+	return glm::unpackHalf2x16(gaussian.factorZOpacity).y;
+}
+
+glm::dvec4 Color(const Gaussian2D &gaussian)
+{
+	const glm::vec2 rg = glm::unpackHalf2x16(gaussian.colorRG);
+	const glm::vec2 ba = glm::unpackHalf2x16(gaussian.colorBA);
+	return {rg.x, rg.y, ba.x, ba.y};
+}
+
+double SplatDepth(const Scene &scene, const SplatFrame &frame, uint32_t index)
+{
+	const glm::dmat4 view(glm::make_mat4(frame.view));
+	const glm::dmat4 model(scene.modelMatrices[scene.meshIndices[index]]);
+	return -(view * model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0)).z;
+}
+
+bool MatchesDepthKey(uint32_t key, double expectedDepth)
+{
+	if ((key & 0x80000000u) == 0u)
+	{
+		return false;
+	}
+	const float decoded = std::bit_cast<float>(key & 0x7FFFFFFFu);
+	return std::abs(double(decoded) - expectedDepth) < 1e-4 * std::max(expectedDepth, 1.0);
 }
 
 uint32_t Tiles(uint32_t pixels)
@@ -597,7 +646,7 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 
 // The instances of each tile, in the order they are drawn, after checking that the ranges cut the sorted
 // instances into one piece per tile, each nearest first and, at equal depths, in the order of their indices.
-std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn)
+std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, const Scene &scene, const SplatFrame &frame)
 {
 	const auto fail = [](const std::string &message) {
 		std::cerr << message << std::endl;
@@ -629,8 +678,9 @@ std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn)
 			if (i > range.x)
 			{
 				const uint32_t before = drawn.sorted[i - 1];
-				const float    near = drawn.gaussians[drawn.splats[before]].depth, far = drawn.gaussians[drawn.splats[instance]].depth;
-				if (near > far || (near == far && before > instance))
+				const double   near   = SplatDepth(scene, frame, drawn.splats[before]);
+				const double   far    = SplatDepth(scene, frame, drawn.splats[instance]);
+				if (near > far + 1e-4 * std::max(near, far) || (near == far && before > instance))
 				{
 					return fail(std::format("tile {} draws instance {} at depth {} before instance {} at depth {}", tile, before, near, instance, far));
 				}
@@ -652,7 +702,7 @@ bool ListsTheSplatsOfEachTile(const Drawn &drawn, const Scene &scene, const View
 	// The null backend writes nothing to check.
 	return true;
 #endif
-	const auto lists = TileLists(drawn);
+	const auto lists = TileLists(drawn, scene, view.frame);
 	if (!lists)
 	{
 		return false;
@@ -940,7 +990,7 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 // The first `count` instances are expected ones, each once and with its own index as the sort's value, and nothing
 // past them is written.
 bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]] const Instances &expected,
-                    [[maybe_unused]] uint32_t count)
+                    [[maybe_unused]] const Scene &scene, [[maybe_unused]] const SplatFrame &frame, [[maybe_unused]] uint32_t count)
 {
 #ifdef MSPLAT_ROJO_NULL
 	// The null backend writes nothing to check.
@@ -957,7 +1007,7 @@ bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]
 		const std::pair instance{output.splats[i], output.tiles[i]};
 		const bool      right = i < count ?
 		                            expected.contains(instance) && seen.insert(instance).second &&
-		                                output.pairs[i] == glm::uvec2(std::bit_cast<uint32_t>(output.gaussians[instance.first].depth) | 0x80000000u, i) :
+		                                MatchesDepthKey(output.pairs[i].x, SplatDepth(scene, frame, instance.first)) && output.pairs[i].y == i :
 		                            instance.first == kUntouched && instance.second == kUntouched && output.pairs[i] == glm::uvec2(kUntouched);
 		if (!right)
 		{
@@ -1021,7 +1071,7 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 			ROJO_ASSERT(splat < scene.Count());
 			ROJO_ASSERT(listed.emplace(splat, output->tiles[i]).second);
 			// Nearest first, and the value is the instance's own index
-			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(output->gaussians[splat].depth) | 0x80000000u, output->pairs[i].x);
+			ROJO_ASSERT(MatchesDepthKey(output->pairs[i].x, SplatDepth(scene, frame, splat)));
 			ROJO_ASSERT_EQ(i, output->pairs[i].y);
 		}
 		ROJO_ASSERT_EQ(kUntouched, output->splats[output->counter]);
@@ -1036,25 +1086,9 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 			if (!expected)
 			{
 				++culled;
-				ROJO_ASSERT(actual.screenPos[0] == -10000.0f && actual.radius == 0.0f && actual.factorOpacity[3] == 0.0f);
+				ROJO_ASSERT(IsUntouched(actual));
 				ROJO_ASSERT(first == last);
 				continue;
-			}
-			const glm::dvec3 conic = Conic(actual);
-			const double     scale = std::abs(expected->conic.x) + std::abs(expected->conic.z);
-			bool             same  = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
-			                         std::abs(actual.depth - expected->depth) < 1e-5 * expected->depth &&
-			                         std::abs(actual.radius - expected->radius) < 1e-3 * expected->radius &&
-			                         std::abs(actual.factorOpacity[3] - expected->opacity) < 1e-3 && actual.color[3] == 1.0f;
-			for (int k = 0; k < 3; ++k)
-			{
-				same = same && std::abs(conic[k] - expected->conic[k]) < 2e-3 * scale && std::abs(actual.color[k] - expected->color[k]) < 1e-3;
-			}
-			if (!same)
-			{
-				std::cerr << "splat " << splat << ": expected at " << expected->screen.x << ", " << expected->screen.y << " conic " << expected->conic.x << " " << expected->conic.y << " " << expected->conic.z << " radius " << expected->radius
-				          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << conic.x << " " << conic.y << " " << conic.z << " radius " << actual.radius << std::endl;
-				return false;
 			}
 			// A box edge this close to a tile's edge may fall either way
 			const std::set<uint32_t> inner = TouchedTiles(expected->screen, expected->radius - 0.05, extent);
@@ -1066,6 +1100,28 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 			}
 			ROJO_ASSERT(std::ranges::includes(tiles, inner));
 			ROJO_ASSERT(std::ranges::includes(outer, tiles));
+			if (tiles.empty())
+			{
+				ROJO_ASSERT(IsUntouched(actual));
+				continue;
+			}
+			const glm::dvec3 conic   = Conic(actual);
+			const double     opacity = Opacity(actual);
+			const glm::dvec4 color   = Color(actual);
+			const double     scale   = std::abs(expected->conic.x) + std::abs(expected->conic.z);
+			bool             same    = std::abs(actual.screenPos[0] - expected->screen.x) < 0.02 && std::abs(actual.screenPos[1] - expected->screen.y) < 0.02 &&
+			                           std::abs(opacity - expected->opacity) < std::max(2e-3, 2e-3 * expected->opacity) && color.a == 1.0;
+			for (int k = 0; k < 3; ++k)
+			{
+				same = same && std::abs(conic[k] - expected->conic[k]) < std::max(5e-3 * scale, 1e-3) &&
+				       std::abs(color[k] - expected->color[k]) < std::max(2e-3, 2e-3 * expected->color[k]);
+			}
+			if (!same)
+			{
+				std::cerr << "splat " << splat << ": expected at " << expected->screen.x << ", " << expected->screen.y << " conic " << expected->conic.x << " " << expected->conic.y << " " << expected->conic.z
+				          << "; got at " << actual.screenPos[0] << ", " << actual.screenPos[1] << " conic " << conic.x << " " << conic.y << " " << conic.z << std::endl;
+				return false;
+			}
 			required += inner.size();
 			capped += expected->radius == frame.maxSplatRadius;
 			const double x = (expected->screen.x / extent.width) * 2.0 - 1.0;
@@ -1232,7 +1288,7 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 	ROJO_ASSERT(drawn.has_value());
 	ROJO_ASSERT(ListsTheSplatsOfEachTile(drawn->front(), scene, view));
 #ifndef MSPLAT_ROJO_NULL
-	const auto lists = TileLists(drawn->front());
+	const auto lists = TileLists(drawn->front(), scene, frame);
 	ROJO_ASSERT(lists.has_value());
 	const std::vector<uint32_t> &list = (*lists)[1 * 4 + 1];
 	ROJO_ASSERT_EQ(size_t(kSplats), list.size());
@@ -1250,12 +1306,13 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 		const double      x = 24.5 - g.screenPos[0], y = 24.5 - g.screenPos[1];
 		const glm::dvec3  conic = Conic(g);
 		const double      power = -0.5 * (conic.x * x * x + 2.0 * conic.y * x * y + conic.z * y * y);
-		const double      alpha = std::min(0.99, g.factorOpacity[3] * std::exp(power));
+		const double      alpha = std::min(0.99, Opacity(g) * std::exp(power));
 		if (alpha < 1.0 / 255.0)
 		{
 			continue;
 		}
-		accumulated += transmittance * alpha * glm::dvec3(g.color[0], g.color[1], g.color[2]);
+		const glm::dvec4 color = Color(g);
+		accumulated += transmittance * alpha * glm::dvec3(color.r, color.g, color.b);
 		transmittance *= 1.0 - alpha;
 	}
 	for (int channel = 0; channel < 3; ++channel)
@@ -1394,7 +1451,7 @@ ROJO_TEST(ComputePreprocessListsSmallAndLargeSplatsOfAGroup)
 #ifndef MSPLAT_ROJO_NULL
 	ROJO_ASSERT_EQ(wanted, output->counter);
 #endif
-	ROJO_ASSERT(HoldsInstances(*output, mixed->instances, wanted));
+	ROJO_ASSERT(HoldsInstances(*output, mixed->instances, mixed->scene, frame, wanted));
 	return true;
 }
 
@@ -1414,7 +1471,7 @@ ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
 #ifndef MSPLAT_ROJO_NULL
 		ROJO_ASSERT_EQ(wanted, output->counter);
 #endif
-		ROJO_ASSERT(HoldsInstances(*output, mixed->instances, room));
+		ROJO_ASSERT(HoldsInstances(*output, mixed->instances, mixed->scene, frame, room));
 	}
 
 	// One group of splats of 16 tiles: the room ends inside one of them, in whatever order they take their places
@@ -1441,7 +1498,7 @@ ROJO_TEST(ComputePreprocessCutsAGroupsReservationAtItsRoom)
 #ifndef MSPLAT_ROJO_NULL
 	ROJO_ASSERT_EQ(uint32_t(4096), output->counter);
 #endif
-	ROJO_ASSERT(HoldsInstances(*output, instances, 100));
+	ROJO_ASSERT(HoldsInstances(*output, instances, small, frame, 100));
 	return true;
 }
 
@@ -1471,11 +1528,11 @@ ROJO_TEST(ComputeMakesRoomAfterRunningOut)
 		const Drawn &grown = (*drawn)[f];
 		ROJO_ASSERT_EQ(f < 4 ? scene.Count() : 2 * wanted, grown.capacity);
 		ROJO_ASSERT_EQ(wanted, grown.counter);
-		ROJO_ASSERT(TileLists(grown).has_value());
+		ROJO_ASSERT(TileLists(grown, scene, frame).has_value());
 		ROJO_ASSERT(f < 4 ? grown.image != ample->front().image : grown.image == ample->front().image);
 		// A limit below the need holds
 		ROJO_ASSERT_EQ(f < 4 ? scene.Count() : 12u, (*limit)[f].capacity);
-		ROJO_ASSERT(TileLists((*limit)[f]).has_value());
+		ROJO_ASSERT(TileLists((*limit)[f], scene, frame).has_value());
 	}
 #endif
 	return true;
@@ -1736,7 +1793,7 @@ ROJO_TEST(ComputePreprocessCullsWhatIsNotFinite)
 	bool culled = true;
 	for (uint32_t splat = 1; splat < scene.Count(); ++splat)
 	{
-		if (output->gaussians[splat].screenPos[0] != -10000.0f || output->gaussians[splat].radius != 0.0f)
+		if (!IsUntouched(output->gaussians[splat]))
 		{
 			std::cerr << "splat " << splat << " is not culled" << std::endl;
 			culled = false;

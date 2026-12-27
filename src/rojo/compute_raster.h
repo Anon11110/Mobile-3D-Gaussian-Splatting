@@ -10,17 +10,19 @@
 namespace msplat::rojo
 {
 
-// Mirrors Gaussian2D in shaders/slang/ComputeRaster.slang: one splat in pixels, y down.
+// Mirrors Gaussian2D in shaders/slang/ComputeRaster.slang and ComputeRasterTile.slang: one splat in pixels,
+// y down, pre-packed to 16-bit halves except the position.
 struct Gaussian2D
 {
-	float factorOpacity[4];        // (l11, l21, l22) of the Cholesky factor of the inverse 2x2 covariance, and the opacity
-	float color[4];
-	float screenPos[2];
-	float radius;        // Of the box of tiles around the centre
-	float depth;         // Distance in front of the camera
+	float    screenPos[2];
+	uint32_t factorXY;              // packHalf2x16(l11, l21) of the Cholesky factor of the inverse 2x2 covariance
+	uint32_t factorZOpacity;        // packHalf2x16(l22, opacity)
+	uint32_t colorRG;               // packHalf2x16(r, g)
+	uint32_t colorBA;               // packHalf2x16(b, 1.0)
 };
-static_assert(sizeof(Gaussian2D) == 48);
-static_assert(offsetof(Gaussian2D, screenPos) == 32);
+static_assert(sizeof(Gaussian2D) == 24);
+static_assert(offsetof(Gaussian2D, factorXY) == 8);
+static_assert(offsetof(Gaussian2D, colorRG) == 16);
 
 // What the preprocess pass writes: the projected splats, and one instance per tile that a splat's box
 // touches. All buffers need BufferUsage::ShaderWrite.
