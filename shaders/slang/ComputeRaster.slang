@@ -797,14 +797,17 @@ void writeInstanceArgs()
 // Matches RangesRoot in src/rojo/compute_raster.cpp.
 struct RangesRoot
 {
-    rojoRHI::Addr sortedPairs; // uint2((tile << depthBits) | quantizedDepth, splatIndex) sorted ascending
+    rojoRHI::Addr sortedPairs;  // uint2((tile << depthBits) | quantizedDepth, (subMask << 28) | splatIndex) sorted ascending
+    rojoRHI::Addr sortedSplats; // Compact 4-byte uint32((subMask << 28) | splatIndex) aliasing scratch pairs
     rojoRHI::Addr count;
-    rojoRHI::Addr ranges;      // int2(first, end) per tile, filled with -1 before
+    rojoRHI::Addr ranges;       // int2(first, end) per tile, filled with -1 before
     uint tileCount;
     uint depthBits;
+    uint pad0;
+    uint pad1;
 };
 
-// Where the tile changes, one range ends and the next begins.
+// Where the tile changes, one range ends and the next begins; simultaneously compacts sortedPairs.y to 4 B/instance.
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
 void identifyRanges(uint3 thread : SV_DispatchThreadID)
@@ -817,7 +820,10 @@ void identifyRanges(uint3 thread : SV_DispatchThreadID)
         return;
     }
 
-    uint tile = rojoRHI::load<uint2>(root.sortedPairs, index).x >> root.depthBits;
+    uint2 pair = rojoRHI::load<uint2>(root.sortedPairs, index);
+    rojoRHI::store<uint>(root.sortedSplats, index, pair.y);
+
+    uint tile = pair.x >> root.depthBits;
     if (tile >= root.tileCount)
     {
         return;

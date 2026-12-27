@@ -39,7 +39,7 @@ struct Gaussian2D
 struct RasterRoot
 {
     rojoRHI::Addr gaussians;
-    rojoRHI::Addr sortedPairs; // uint2(packedKey, (subMask << 28) | splatIndex) sorted by super-tile and depth
+    rojoRHI::Addr sortedSplats; // Compact 4-byte uint32((subMask << 28) | splatIndex) sorted by super-tile and depth
     rojoRHI::Addr ranges;
     rojoRHI::Addr tileOrder;   // uint[activeTiles]: heavy-first active super-tile indices
     rojoRHI::Addr tileArgs;    // uint4(groupsX, groupsY, 1, activeTiles)
@@ -125,7 +125,7 @@ void rasterizeFp32(uint lid : SV_GroupIndex, uint3 group : SV_GroupID)
             int load = batchStart + int(lid);
             if (load < range.y)
             {
-                uint packedVal = rojoRHI::load<uint2>(root.sortedPairs, load).y;
+                uint packedVal = rojoRHI::load<uint>(root.sortedSplats, load);
                 uint subMask = packedVal >> SUBTILE_MASK_SHIFT;
                 uint splatIndex = packedVal & SPLAT_INDEX_MASK;
 

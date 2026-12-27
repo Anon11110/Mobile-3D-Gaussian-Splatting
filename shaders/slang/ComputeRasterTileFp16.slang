@@ -43,7 +43,7 @@ struct Gaussian2DFp16
 struct RasterRoot
 {
     rojoRHI::Addr gaussians;
-    rojoRHI::Addr sortedPairs;
+    rojoRHI::Addr sortedSplats;
     rojoRHI::Addr ranges;
     rojoRHI::Addr tileOrder;
     rojoRHI::Addr tileArgs;
@@ -150,7 +150,7 @@ void rasterizeFp16(uint lid : SV_GroupIndex, uint3 group : SV_GroupID)
                 uint subMask = 0u;
                 if (load < range.y)
                 {
-                    uint packedVal = rojoRHI::load<uint2>(root.sortedPairs, load).y;
+                    uint packedVal = rojoRHI::load<uint>(root.sortedSplats, load);
                     subMask = packedVal >> SUBTILE_MASK_SHIFT;
                     uint splatIndex = packedVal & SPLAT_INDEX_MASK;
 

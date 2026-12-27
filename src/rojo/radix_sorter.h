@@ -75,6 +75,11 @@ class RadixSorter
 	{
 		return m_pairs[0];
 	}
+	// Scratch pairs buffer unused after an even-pass RecordPairs (available to alias compact post-sort outputs).
+	rojoRHI::Buffer ScratchPairs() const
+	{
+		return m_pairs[1];
+	}
 	// Total GPU buffer bytes currently allocated by this sorter across active slots.
 	uint64_t GpuMemoryBytes() const
 	{

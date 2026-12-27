@@ -69,14 +69,17 @@ static_assert(offsetof(InstanceArgsRoot, capacity) == 24);
 struct alignas(16) RangesRoot
 {
 	Addr     sortedPairs;
+	Addr     sortedSplats;
 	Addr     count;
 	Addr     ranges;
 	uint32_t tileCount;
 	uint32_t depthBits;
+	uint32_t pad[2] = {};
 };
-static_assert(sizeof(RangesRoot) == 32);
-static_assert(offsetof(RangesRoot, tileCount) == 24);
-static_assert(offsetof(RangesRoot, depthBits) == 28);
+static_assert(sizeof(RangesRoot) == 48);
+static_assert(offsetof(RangesRoot, sortedSplats) == 8);
+static_assert(offsetof(RangesRoot, tileCount) == 32);
+static_assert(offsetof(RangesRoot, depthBits) == 36);
 
 // Matches TileScheduleRoot in shaders/slang/TileSchedule.slang.
 struct alignas(16) TileScheduleRoot
@@ -95,7 +98,7 @@ static_assert(offsetof(TileScheduleRoot, tileCount) == 32);
 struct alignas(16) RasterRoot
 {
 	Addr     gaussians;
-	Addr     sortedPairs;
+	Addr     sortedSplats;
 	Addr     ranges;
 	Addr     tileOrder;
 	Addr     tileArgs;
@@ -105,6 +108,7 @@ struct alignas(16) RasterRoot
 	uint32_t pad[2] = {};
 };
 static_assert(sizeof(RasterRoot) == 64);
+static_assert(offsetof(RasterRoot, sortedSplats) == 8);
 static_assert(offsetof(RasterRoot, tileOrder) == 24);
 static_assert(offsetof(RasterRoot, tileArgs) == 32);
 static_assert(offsetof(RasterRoot, size) == 40);
@@ -619,11 +623,17 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
 
-	const Buffer sortedPairs = m_sorter.SortedPairs();
+	const Buffer sortedPairs  = m_sorter.SortedPairs();
+	const Buffer sortedSplats = m_sorter.ScratchPairs();
 	list.beginScope("ranges");
 	list.setPipeline(m_identifyRanges);
-	list.pushRoot(RangesRoot{.sortedPairs = device.address(sortedPairs), .count = device.address(count), .ranges = device.address(m_tileRanges), .tileCount = tileCount, .depthBits = depthBits});
-	list.declareAccess(std::array{Read(sortedPairs), Read(count), Write(m_tileRanges)});
+	list.pushRoot(RangesRoot{.sortedPairs  = device.address(sortedPairs),
+	                         .sortedSplats = device.address(sortedSplats),
+	                         .count        = device.address(count),
+	                         .ranges       = device.address(m_tileRanges),
+	                         .tileCount    = tileCount,
+	                         .depthBits    = depthBits});
+	list.declareAccess(std::array{Read(sortedPairs), Read(count), Write(m_tileRanges), Write(sortedSplats)});
 	list.dispatchIndirect(device.address(m_groups));
 	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
@@ -666,15 +676,15 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 
 	list.beginScope("tile raster");
 	list.setPipeline(m_rasterize);
-	list.pushRoot(RasterRoot{.gaussians   = device.address(m_gaussians),
-	                         .sortedPairs = device.address(sortedPairs),
-	                         .ranges      = device.address(m_tileRanges),
-	                         .tileOrder   = device.address(m_tileOrder),
-	                         .tileArgs    = device.address(m_tileArgs),
-	                         .size        = {m_extent.width, m_extent.height},
-	                         .tilesX      = tilesX,
-	                         .output      = static_cast<uint32_t>(m_storageView)});
-	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges), Read(m_tileOrder), Read(m_tileArgs),
+	list.pushRoot(RasterRoot{.gaussians    = device.address(m_gaussians),
+	                         .sortedSplats = device.address(sortedSplats),
+	                         .ranges       = device.address(m_tileRanges),
+	                         .tileOrder    = device.address(m_tileOrder),
+	                         .tileArgs     = device.address(m_tileArgs),
+	                         .size         = {m_extent.width, m_extent.height},
+	                         .tilesX       = tilesX,
+	                         .output       = static_cast<uint32_t>(m_storageView)});
+	list.declareAccess(std::array{Read(m_gaussians), Read(sortedSplats), Read(m_tileRanges), Read(m_tileOrder), Read(m_tileArgs),
 	                              ResourceAccess{.texture = m_output, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}});
 	list.dispatchIndirect(device.address(m_tileArgs));
 	list.endScope();
