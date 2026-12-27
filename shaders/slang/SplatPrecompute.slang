@@ -216,10 +216,13 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
         visible = projectSplat<shDegree>(root, splatIndex, projected);
     }
 
-    // Stream compaction: each wave counts its active threads with a ballot and reserves one range in
-    // sVisibleCount, then the group reserves one range of the output with a single device atomic.
-    // In splat order every splat counts.
+    // Stream compaction: on Metal 4 and D3D12 SM 6.6 (where subgroup arithmetic/ballot are part of the
+    // backend floor), each wave reserves one contiguous range in sVisibleCount with a single atomic. On
+    // Vulkan, fall back to portable per-thread shared atomics until RojoRHI checks subgroup capabilities.
+    // The group then reserves one range of the output with a single device atomic. In splat order every
+    // splat counts.
     bool counted = root.keepSplatOrder != 0 ? inRange : visible;
+#if defined(ROJORHI_TARGET_METAL) || defined(ROJORHI_TARGET_HLSL)
     uint active = counted ? 1u : 0u;
     uint waveCount = WaveActiveSum(active);
     uint laneOffset = WavePrefixSum(active);
@@ -229,6 +232,13 @@ void precompute<let shDegree : int>(uint splatIndex, uint threadIndex)
         InterlockedAdd(sVisibleCount, waveCount, waveBase);
     }
     uint slot = WaveReadLaneFirst(waveBase) + laneOffset;
+#else
+    uint slot = 0;
+    if (counted)
+    {
+        InterlockedAdd(sVisibleCount, 1, slot);
+    }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     if (sVisibleCount == 0)
