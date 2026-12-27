@@ -30,8 +30,9 @@ class RadixSorter
 	// Fails with ErrorCategory::Unsupported, before it creates anything, on a device without the wave operations
 	// that CheckWaveOps asks for, or with more elements than MaxElements allows.
 	static rojoRHI::Result<RadixSorter> Create(rojoRHI::Device &device, uint32_t maxElements,
-	                                           SortMethod    method  = SortMethod::Prescan,
-	                                           ShaderVariant variant = ShaderVariant::Portable);
+	                                           SortMethod    method         = SortMethod::Prescan,
+	                                           ShaderVariant variant        = ShaderVariant::Portable,
+	                                           bool          allocateValues = true);
 	// Only the portable prescan runs without wave operations.
 	static rojoRHI::Result<void> CheckWaveOps(const rojoRHI::Capabilities &capabilities, SortMethod method,
 	                                          ShaderVariant variant);
@@ -63,20 +64,29 @@ class RadixSorter
 	{
 		return m_count[m_slot];
 	}
-	// Output: the values in key order. Record ends without a barrier for them: the caller makes them
+	// Output of Record: the values in key order. Record ends without a barrier for them: the caller makes them
 	// visible to the stages that read them, and orders the next Record after those reads.
 	rojoRHI::Buffer SortedValues() const
 	{
 		return m_sortedValues[m_slot];
+	}
+	// Output of RecordPairs: the (key, value) pairs in key order (lands in Pairs() after an even number of passes).
+	rojoRHI::Buffer SortedPairs() const
+	{
+		return m_pairs[0];
 	}
 
 	// Records the sort on a graphics or compute list, outside a render pass. It sorts by the low 8 * passes bits
 	// of the keys, and by the whole key with 4 passes. `passes` is 2 or 4.
 	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, uint32_t passes = 4);
 
+	// As Record, keeping both keys and values in SortedPairs() on the final pass instead of scattering values only.
+	void RecordPairs(rojoRHI::Device &device, rojoRHI::CommandList &list, uint32_t passes = 4);
+
   private:
 	// Creates every buffer and pipeline, stopping at the first failure.
-	rojoRHI::Result<void> CreateResources(rojoRHI::Device &device);
+	rojoRHI::Result<void> CreateResources(rojoRHI::Device &device, bool allocateValues);
+	void                  RecordInternal(rojoRHI::Device &device, rojoRHI::CommandList &list, uint32_t passes, bool keepPairs);
 
 	uint32_t                       m_maxElements = 0;
 	SortMethod                     m_method      = SortMethod::Prescan;

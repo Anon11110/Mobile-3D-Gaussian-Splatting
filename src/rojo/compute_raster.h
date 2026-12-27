@@ -3,6 +3,7 @@
 #include "radix_sorter.h"
 #include "splat_precompute.h"
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <rojoRHI/RHI.h>
@@ -24,14 +25,12 @@ static_assert(sizeof(Gaussian2D) == 24);
 static_assert(offsetof(Gaussian2D, factorXY) == 8);
 static_assert(offsetof(Gaussian2D, colorRG) == 16);
 
-// What the preprocess pass writes: the projected splats, and one instance per tile that a splat's box
-// touches. All buffers need BufferUsage::ShaderWrite.
+// What the preprocess pass writes: the projected splats, and one packed instance per tile that a splat's
+// bounds touch. All buffers need BufferUsage::ShaderWrite.
 struct TileInstances
 {
 	rojoRHI::Buffer gaussians;        // A Gaussian2D per splat
-	rojoRHI::Buffer pairs;            // uint2(depth key, instance index) per instance
-	rojoRHI::Buffer tiles;            // uint per instance: its tile, row by row from the top left
-	rojoRHI::Buffer splats;           // uint per instance: its splat
+	rojoRHI::Buffer pairs;            // uint2((tile << depthBits) | quantizedDepth, splatIndex) per instance
 	// One uint: the instances of the frame, which can exceed `capacity`. Splats stop adding to it at
 	// ComputeRaster::kMaxTileInstances.
 	rojoRHI::Buffer counter;
@@ -46,10 +45,10 @@ struct ComputeRasterSettings
 	uint32_t maxTileInstances = UINT32_MAX;        // A limit below the device's own
 };
 
-// Draws splats with compute shaders: one instance per 16x16 tile a splat touches, sorted by depth and then by
-// tile, and one thread group per tile that blends its instances nearest first into a texture.
-// Both sorts are always the portable prescan, whatever sort method and shader variant are set, and there are no
-// transmittance statistics.
+// Draws splats with compute shaders: one packed (tile, quantizedDepth, splatIndex) instance per 16x16 tile a
+// splat touches, sorted in a single radix pass, and one thread group per tile that blends its instances nearest
+// first into a texture. The sort is always the portable prescan, whatever sort method and shader variant are set,
+// and there are no transmittance statistics.
 class ComputeRaster
 {
   public:
@@ -57,6 +56,8 @@ class ComputeRaster
 	// The most tile instances of a frame on any device. Splats stop adding to the counter from there on, so that
 	// it cannot wrap. The same number as INSTANCE_LIMIT in shaders/slang/ComputeRaster.slang.
 	static constexpr uint32_t kMaxTileInstances = 1u << 30;
+	// Scale of the monotonic depth mapping q = z / (z + kDepthScale).
+	static constexpr float kDepthScale = 10.0f;
 
 	// Creates the pipelines. `targetFormat` is that of Composite's target; `maxSplats` is as for SplatPrecompute.
 	static rojoRHI::Result<ComputeRaster> Create(rojoRHI::Device &device, rojoRHI::Format targetFormat, uint32_t maxSplats,
@@ -67,10 +68,15 @@ class ComputeRaster
 	// takes, up to kMaxTileInstances.
 	static uint32_t MaxTileInstances(const rojoRHI::Limits &limits);
 
-	// The passes of the sort by tile. A tile's index has 16 bits up to 65,536 tiles.
-	static constexpr uint32_t TileSortPasses(uint32_t tileCount)
+	// Bit allocation of the 32-bit packed sort key: high `TileBits` hold the tile index, low `DepthBits` hold
+	// the quantized depth.
+	static constexpr uint32_t TileBits(uint32_t tileCount)
 	{
-		return tileCount <= 0x10000 ? 2 : 4;
+		return tileCount <= 1 ? 1u : static_cast<uint32_t>(std::bit_width(tileCount - 1u));
+	}
+	static constexpr uint32_t DepthBits(uint32_t tileCount)
+	{
+		return 32u - TileBits(tileCount);
 	}
 
 	// Makes the buffers on the first call, the textures for `extent`, neither side 0, and more room for tile
@@ -104,25 +110,25 @@ class ComputeRaster
 	}
 
 	// For reading back what the last Rasterize wrote. The buffers are last written by compute shaders, and are
-	// replaced when Resize makes more room. `pairs` is the sorter's scratch space by then.
+	// replaced when Resize makes more room. `pairs` holds the sorted pairs after Rasterize.
 	TileInstances Instances() const
 	{
-		return {m_gaussians, m_sorter.Pairs(), m_tiles, m_splats, m_counter, m_capacity};
+		return {m_gaussians, m_sorter.Pairs(), m_counter, m_capacity};
 	}
 	// The buffer the next Resize reads: the counter of an earlier frame.
 	rojoRHI::Buffer CountReadback() const
 	{
 		return m_readbacks[m_readback];
 	}
-	// int2(first, end) per tile into SortedInstances; (-1, -1) for a tile without instances.
+	// int2(first, end) per tile into SortedPairs; (-1, -1) for a tile without instances.
 	rojoRHI::Buffer TileRanges() const
 	{
 		return m_tileRanges;
 	}
-	// The instances, tile by tile, each tile's nearest first.
-	rojoRHI::Buffer SortedInstances() const
+	// The sorted uint2((tile << depthBits) | quantizedDepth, splatIndex) pairs, tile by tile, nearest first.
+	rojoRHI::Buffer SortedPairs() const
 	{
-		return m_sorter.SortedValues();
+		return m_sorter.SortedPairs();
 	}
 
   private:
@@ -141,7 +147,6 @@ class ComputeRaster
 
 	std::array<rojoRHI::Pipeline, 4> m_preprocess;        // One per SH degree
 	rojoRHI::Pipeline                m_writeInstanceArgs;
-	rojoRHI::Pipeline                m_rekey;
 	rojoRHI::Pipeline                m_identifyRanges;
 	rojoRHI::Pipeline                m_rasterize;
 	rojoRHI::Pipeline                m_composite;
@@ -154,10 +159,8 @@ class ComputeRaster
 	uint32_t                                m_readback = 0;        // The one the next Rasterize writes
 
 	// Sized by the room for instances
-	RadixSorter     m_sorter;
-	rojoRHI::Buffer m_tiles;
-	rojoRHI::Buffer m_splats;
-	uint32_t        m_capacity = 0;
+	RadixSorter m_sorter;
+	uint32_t    m_capacity = 0;
 
 	// Sized by the target
 	rojoRHI::Extent2D  m_extent{};

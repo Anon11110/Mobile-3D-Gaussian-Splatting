@@ -54,9 +54,7 @@ struct PreprocessRoot
     rojoRHI::Addr meshIndices;
     rojoRHI::Addr modelMatrices; // 4 float4 columns per mesh
     rojoRHI::Addr gaussians;     // Gaussian2D per splat
-    rojoRHI::Addr pairs;         // uint2(depth key, instance index) per instance
-    rojoRHI::Addr tiles;         // uint per instance
-    rojoRHI::Addr splats;        // uint per instance
+    rojoRHI::Addr pairs;         // uint2((tile << depthBits) | quantizedDepth, splatIndex) per instance
     rojoRHI::Addr counter;       // One uint: instances of the frame, which can exceed the capacity
     uint splatCount;
     uint capacity;               // Room for instances
@@ -76,8 +74,8 @@ struct PreprocessRoot
     float alphaCullThreshold;
     float maxSplatRadius;
     uint enableSplatFilter;
-    uint pad0;
-    uint pad1;
+    uint depthBits;              // Low bits of the sort key holding quantized depth
+    float depthScale;            // Monotonic depth mapping scale: q = z / (z + depthScale)
 };
 
 // What the functions shared with the precompute pass read.
@@ -241,11 +239,20 @@ uint reserveInstances(PreprocessRoot root, uint count)
     return rojoRHI::atomicAdd(root.counter, 0, count);
 }
 
+// Quantizes linear depth z > 0 monotonically into [0, (1 << min(depthBits, 24)) - 1] without far-plane clipping.
+uint quantizeDepth(float depth, uint depthBits, float depthScale)
+{
+    uint quantBits = min(depthBits, 24u);
+    uint maxKey = (1u << quantBits) - 1u;
+    float q = depth / (depth + depthScale);
+    return min(uint(round(q * float(maxKey))), maxKey);
+}
+
 // One instance for every tile of the box, row by row. A small splat's are all next to each other, from `smallFirst`
 // on. A large one reserves its own here, up to RESERVE_SIZE next to each other.
 void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBox box, uint smallFirst)
 {
-    uint depthKey = floatToSortableUint(depth, 1); // Nearest first
+    uint depthKey = quantizeDepth(depth, root.depthBits, root.depthScale); // Nearest first
     int2 tile = box.first;
     for (uint begin = 0; begin < box.count; begin += RESERVE_SIZE)
     {
@@ -264,9 +271,9 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBox bo
         uint end = min(instance + reserved, root.capacity);
         for (; instance < end; ++instance)
         {
-            rojoRHI::store<uint2>(root.pairs, instance, uint2(depthKey, instance));
-            rojoRHI::store<uint>(root.tiles, instance, uint(tile.y) * root.tileCount.x + uint(tile.x));
-            rojoRHI::store<uint>(root.splats, instance, splatIndex);
+            uint tileId = uint(tile.y) * root.tileCount.x + uint(tile.x);
+            uint packedKey = (tileId << root.depthBits) | depthKey;
+            rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
             if (++tile.x > box.last.x)
             {
                 tile = int2(box.first.x, tile.y + 1);
@@ -380,40 +387,14 @@ void writeInstanceArgs()
     rojoRHI::store<uint3>(root.groups, 0, uint3((count + GROUP_SIZE - 1) / GROUP_SIZE, 1, 1));
 }
 
-// Matches RekeyRoot in src/rojo/compute_raster.cpp.
-struct RekeyRoot
-{
-    rojoRHI::Addr sortedInstances; // By depth
-    rojoRHI::Addr tiles;
-    rojoRHI::Addr count;
-    rojoRHI::Addr pairs;
-};
-
-// Writes the pairs of the second sort: the instances in depth order, keyed by tile.
-[shader("compute")]
-[numthreads(GROUP_SIZE, 1, 1)]
-void rekey(uint3 thread : SV_DispatchThreadID)
-{
-    RekeyRoot root = rojoRHI::root<RekeyRoot>();
-    if (thread.x >= rojoRHI::load<uint>(root.count, 0))
-    {
-        return;
-    }
-    uint instance = rojoRHI::load<uint>(root.sortedInstances, thread.x);
-    rojoRHI::store<uint2>(root.pairs, thread.x, uint2(rojoRHI::load<uint>(root.tiles, instance), instance));
-}
-
 // Matches RangesRoot in src/rojo/compute_raster.cpp.
 struct RangesRoot
 {
-    rojoRHI::Addr sortedInstances; // By tile, and by depth within a tile
-    rojoRHI::Addr tiles;
+    rojoRHI::Addr sortedPairs; // uint2((tile << depthBits) | quantizedDepth, splatIndex) sorted ascending
     rojoRHI::Addr count;
-    rojoRHI::Addr ranges;          // int2(first, end) per tile, filled with -1 before
+    rojoRHI::Addr ranges;      // int2(first, end) per tile, filled with -1 before
     uint tileCount;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint depthBits;
 };
 
 // Where the tile changes, one range ends and the next begins.
@@ -429,7 +410,7 @@ void identifyRanges(uint3 thread : SV_DispatchThreadID)
         return;
     }
 
-    uint tile = rojoRHI::load<uint>(root.tiles, rojoRHI::load<uint>(root.sortedInstances, index));
+    uint tile = rojoRHI::load<uint2>(root.sortedPairs, index).x >> root.depthBits;
     if (tile >= root.tileCount)
     {
         return;
@@ -440,7 +421,7 @@ void identifyRanges(uint3 thread : SV_DispatchThreadID)
     }
     else
     {
-        uint previous = rojoRHI::load<uint>(root.tiles, rojoRHI::load<uint>(root.sortedInstances, index - 1));
+        uint previous = rojoRHI::load<uint2>(root.sortedPairs, index - 1).x >> root.depthBits;
         if (tile != previous)
         {
             rojoRHI::store<int>(root.ranges, tile * 2, int(index));

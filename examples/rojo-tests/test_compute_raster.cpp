@@ -379,14 +379,22 @@ double SplatDepth(const Scene &scene, const SplatFrame &frame, uint32_t index)
 	return -(view * model * glm::dvec4(glm::dvec3(scene.positions[index]), 1.0)).z;
 }
 
-bool MatchesDepthKey(uint32_t key, double expectedDepth)
+uint32_t QuantizeDepthRef(double depth, uint32_t depthBits, double depthScale = ComputeRaster::kDepthScale)
 {
-	if ((key & 0x80000000u) == 0u)
-	{
-		return false;
-	}
-	const float decoded = std::bit_cast<float>(key & 0x7FFFFFFFu);
-	return std::abs(double(decoded) - expectedDepth) < 1e-4 * std::max(expectedDepth, 1.0);
+	const uint32_t quantBits = std::min(depthBits, 24u);
+	const uint32_t maxKey    = (1u << quantBits) - 1u;
+	const double   q         = depth / (depth + depthScale);
+	return std::min<uint32_t>(static_cast<uint32_t>(std::llround(q * double(maxKey))), maxKey);
+}
+
+bool MatchesPackedDepthKey(uint32_t key, uint32_t depthBits, double expectedDepth)
+{
+	const uint32_t depthMask = depthBits >= 32 ? 0xFFFFFFFFu : ((1u << depthBits) - 1u);
+	const uint32_t actual    = key & depthMask;
+	const uint32_t expected  = QuantizeDepthRef(expectedDepth, depthBits);
+	const uint32_t quantBits = std::min(depthBits, 24u);
+	const uint32_t tolerance = std::max<uint32_t>(2u, 1u << (quantBits > 16 ? quantBits - 16 : 0));
+	return actual >= (expected > tolerance ? expected - tolerance : 0u) && actual <= expected + tolerance;
 }
 
 uint32_t Tiles(uint32_t pixels)
@@ -458,11 +466,10 @@ class Inputs
 // What the preprocess pass left in buffers of the test's own, all filled with garbage before.
 struct Preprocessed
 {
-	uint32_t                counter = 0;
+	uint32_t                counter   = 0;
+	uint32_t                depthBits = 0;
 	std::vector<Gaussian2D> gaussians;
-	std::vector<glm::uvec2> pairs;        // Whole buffer, as the three below
-	std::vector<uint32_t>   tiles;
-	std::vector<uint32_t>   splats;
+	std::vector<glm::uvec2> pairs;        // Whole buffer: uint2((tile << depthBits) | qDepth, splatIndex)
 };
 
 // Runs the pass with room for `capacity` instances in buffers that hold `held`.
@@ -492,8 +499,6 @@ std::optional<Preprocessed> RunPreprocess(const Scene &scene, const SplatFrame &
 	};
 	const TileInstances outputs{.gaussians = create(scene.Count() * sizeof(Gaussian2D)),
 	                            .pairs     = create(held * sizeof(glm::uvec2)),
-	                            .tiles     = create(held * sizeof(uint32_t)),
-	                            .splats    = create(held * sizeof(uint32_t)),
 	                            .counter   = create(sizeof(uint32_t)),
 	                            .capacity  = capacity};
 	Preprocessed        result;
@@ -512,16 +517,13 @@ std::optional<Preprocessed> RunPreprocess(const Scene &scene, const SplatFrame &
 		list.barrier(std::array{kComputeToCopy});
 		const Buffer gaussians = transfer.Readback(list, outputs.gaussians, scene.Count() * sizeof(Gaussian2D));
 		const Buffer pairs     = transfer.Readback(list, outputs.pairs, held * sizeof(glm::uvec2));
-		const Buffer tiles     = transfer.Readback(list, outputs.tiles, held * sizeof(uint32_t));
-		const Buffer splats    = transfer.Readback(list, outputs.splats, held * sizeof(uint32_t));
 		const Buffer counter   = transfer.Readback(list, outputs.counter, sizeof(uint32_t));
 		SubmitAndWait(device, list, fence);
 
 		result = {.counter   = transfer.Read<uint32_t>(counter, 1)[0],
+		          .depthBits = ComputeRaster::DepthBits(Tiles(extent.width) * Tiles(extent.height)),
 		          .gaussians = transfer.Read<Gaussian2D>(gaussians, scene.Count()),
-		          .pairs     = transfer.Read<glm::uvec2>(pairs, held),
-		          .tiles     = transfer.Read<uint32_t>(tiles, held),
-		          .splats    = transfer.Read<uint32_t>(splats, held)};
+		          .pairs     = transfer.Read<glm::uvec2>(pairs, held)};
 		device.destroy(fence);
 	}
 	for (Buffer buffer : buffers)
@@ -535,13 +537,12 @@ std::optional<Preprocessed> RunPreprocess(const Scene &scene, const SplatFrame &
 // One frame of a ComputeRaster, read back.
 struct Drawn
 {
-	uint32_t                capacity = 0;
-	uint32_t                counter  = 0;
+	uint32_t                capacity  = 0;
+	uint32_t                counter   = 0;
+	uint32_t                depthBits = 0;
 	std::vector<Gaussian2D> gaussians;
 	std::vector<glm::ivec2> ranges;
-	std::vector<uint32_t>   sorted;        // Of the whole capacity, as the two below
-	std::vector<uint32_t>   tiles;
-	std::vector<uint32_t>   splats;
+	std::vector<glm::uvec2> sortedPairs;        // Of the whole capacity: uint2(packedKey, splatIndex)
 	Image                   image;
 
 	// The instances the passes after preprocess see
@@ -610,26 +611,23 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 			list.barrier(std::array{kComputeToCopy}, {}, toCopy);
 			list.copyTextureToBuffer(target, {.extent = {width, height, 1}}, pixels, {.rowPitch = rowPitch});
 
-			const TileInstances written  = raster->Instances();
-			const uint32_t      capacity = raster->Capacity();
-			const uint32_t      tiles    = Tiles(width) * Tiles(height);
-			const Buffer        counter  = transfer.Readback(list, written.counter, sizeof(uint32_t));
-			const Buffer        gaussian = transfer.Readback(list, written.gaussians, std::max(scene.Count(), 1u) * sizeof(Gaussian2D));
-			const Buffer        ranges   = transfer.Readback(list, raster->TileRanges(), tiles * sizeof(glm::ivec2));
-			const Buffer        sorted   = transfer.Readback(list, raster->SortedInstances(), capacity * sizeof(uint32_t));
-			const Buffer        tileIds  = transfer.Readback(list, written.tiles, capacity * sizeof(uint32_t));
-			const Buffer        splatIds = transfer.Readback(list, written.splats, capacity * sizeof(uint32_t));
+			const TileInstances written     = raster->Instances();
+			const uint32_t      capacity    = raster->Capacity();
+			const uint32_t      tiles       = Tiles(width) * Tiles(height);
+			const Buffer        counter     = transfer.Readback(list, written.counter, sizeof(uint32_t));
+			const Buffer        gaussian    = transfer.Readback(list, written.gaussians, std::max(scene.Count(), 1u) * sizeof(Gaussian2D));
+			const Buffer        ranges      = transfer.Readback(list, raster->TileRanges(), tiles * sizeof(glm::ivec2));
+			const Buffer        sortedPairs = transfer.Readback(list, raster->SortedPairs(), capacity * sizeof(glm::uvec2));
 			Submit(device, list, fence, ++value);
 			device.wait({fence, value}, UINT64_MAX);
 
-			Drawn drawn{.capacity  = capacity,
-			            .counter   = transfer.Read<uint32_t>(counter, 1)[0],
-			            .gaussians = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
-			            .ranges    = transfer.Read<glm::ivec2>(ranges, tiles),
-			            .sorted    = transfer.Read<uint32_t>(sorted, capacity),
-			            .tiles     = transfer.Read<uint32_t>(tileIds, capacity),
-			            .splats    = transfer.Read<uint32_t>(splatIds, capacity),
-			            .image     = Image(size_t(width) * height * 4)};
+			Drawn drawn{.capacity    = capacity,
+			            .counter     = transfer.Read<uint32_t>(counter, 1)[0],
+			            .depthBits   = ComputeRaster::DepthBits(tiles),
+			            .gaussians   = transfer.Read<Gaussian2D>(gaussian, scene.Count()),
+			            .ranges      = transfer.Read<glm::ivec2>(ranges, tiles),
+			            .sortedPairs = transfer.Read<glm::uvec2>(sortedPairs, capacity),
+			            .image       = Image(size_t(width) * height * 4)};
 			for (uint32_t row = 0; row < height; ++row)
 			{
 				std::memcpy(drawn.image.data() + size_t(row) * width * 4, device.cpuPointer(pixels) + size_t(row) * rowPitch, width * 4);
@@ -644,8 +642,8 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 	return results;
 }
 
-// The instances of each tile, in the order they are drawn, after checking that the ranges cut the sorted
-// instances into one piece per tile, each nearest first and, at equal depths, in the order of their indices.
+// The splats of each tile, in the order they are drawn, after checking that the ranges cut the sorted
+// pairs into one piece per tile, each nearest first by quantized depth.
 std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, const Scene &scene, const SplatFrame &frame)
 {
 	const auto fail = [](const std::string &message) {
@@ -653,7 +651,6 @@ std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, 
 		return std::nullopt;
 	};
 	std::vector<std::vector<uint32_t>> lists(drawn.ranges.size());
-	std::vector<bool>                  seen(drawn.Instances(), false);
 	uint32_t                           listed = 0;
 	for (uint32_t tile = 0; tile < drawn.ranges.size(); ++tile)
 	{
@@ -666,26 +663,32 @@ std::optional<std::vector<std::vector<uint32_t>>> TileLists(const Drawn &drawn, 
 		{
 			return fail(std::format("tile {} has the range {} to {} of {} instances", tile, range.x, range.y, drawn.Instances()));
 		}
+		std::set<uint32_t> seenInTile;
 		for (int i = range.x; i < range.y; ++i)
 		{
-			const uint32_t instance = drawn.sorted[i];
-			if (instance >= drawn.Instances() || seen[instance] || drawn.tiles[instance] != tile || drawn.splats[instance] >= drawn.gaussians.size())
+			const glm::uvec2 pair  = drawn.sortedPairs[i];
+			const uint32_t   pairT = pair.x >> drawn.depthBits;
+			const uint32_t   splat = pair.y;
+			if (pairT != tile || splat >= drawn.gaussians.size() || !seenInTile.insert(splat).second)
 			{
-				return fail(std::format("tile {} lists instance {} at {}, which is not one of its own", tile, instance, i));
+				return fail(std::format("tile {} lists splat {} (tile {}) at {}, which is not a unique entry of its own", tile, splat, pairT, i));
 			}
-			seen[instance] = true;
 			++listed;
 			if (i > range.x)
 			{
-				const uint32_t before = drawn.sorted[i - 1];
-				const double   near   = SplatDepth(scene, frame, drawn.splats[before]);
-				const double   far    = SplatDepth(scene, frame, drawn.splats[instance]);
-				if (near > far + 1e-4 * std::max(near, far) || (near == far && before > instance))
+				const glm::uvec2 prev = drawn.sortedPairs[i - 1];
+				if (prev.x > pair.x)
 				{
-					return fail(std::format("tile {} draws instance {} at depth {} before instance {} at depth {}", tile, before, near, instance, far));
+					return fail(std::format("tile {} has out-of-order key {} before {}", tile, prev.x, pair.x));
+				}
+				const double near = SplatDepth(scene, frame, prev.y);
+				const double far  = SplatDepth(scene, frame, splat);
+				if (near > far + 1e-3 * std::max(near, far))
+				{
+					return fail(std::format("tile {} draws splat {} at depth {} before splat {} at depth {}", tile, prev.y, near, splat, far));
 				}
 			}
-			lists[tile].push_back(instance);
+			lists[tile].push_back(splat);
 		}
 	}
 	if (listed != drawn.Instances())
@@ -727,11 +730,7 @@ bool ListsTheSplatsOfEachTile(const Drawn &drawn, const Scene &scene, const View
 	}
 	for (uint32_t tile = 0; tile < lists->size(); ++tile)
 	{
-		std::set<uint32_t> listed;
-		for (uint32_t instance : (*lists)[tile])
-		{
-			listed.insert(drawn.splats[instance]);
-		}
+		std::set<uint32_t> listed((*lists)[tile].begin(), (*lists)[tile].end());
 		if (listed != expected[tile])
 		{
 			std::cerr << "tile " << tile << " lists " << listed.size() << " splats, expected " << expected[tile].size() << std::endl;
@@ -987,8 +986,7 @@ std::optional<MixedScene> MixedSizes(const SplatFrame &frame, Extent2D extent)
 	return mixed;
 }
 
-// The first `count` instances are expected ones, each once and with its own index as the sort's value, and nothing
-// past them is written.
+// The first `count` instances are expected ones, each once with a valid packed key, and nothing past them is written.
 bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]] const Instances &expected,
                     [[maybe_unused]] const Scene &scene, [[maybe_unused]] const SplatFrame &frame, [[maybe_unused]] uint32_t count)
 {
@@ -996,23 +994,24 @@ bool HoldsInstances([[maybe_unused]] const Preprocessed &output, [[maybe_unused]
 	// The null backend writes nothing to check.
 	return true;
 #else
-	if (count > output.splats.size())
+	if (count > output.pairs.size())
 	{
-		std::cerr << count << " instances cannot be in buffers that hold " << output.splats.size() << std::endl;
+		std::cerr << count << " instances cannot be in buffers that hold " << output.pairs.size() << std::endl;
 		return false;
 	}
 	Instances seen;
-	for (uint32_t i = 0; i < output.splats.size(); ++i)
+	for (uint32_t i = 0; i < output.pairs.size(); ++i)
 	{
-		const std::pair instance{output.splats[i], output.tiles[i]};
-		const bool      right = i < count ?
-		                            expected.contains(instance) && seen.insert(instance).second &&
-		                                MatchesDepthKey(output.pairs[i].x, SplatDepth(scene, frame, instance.first)) && output.pairs[i].y == i :
-		                            instance.first == kUntouched && instance.second == kUntouched && output.pairs[i] == glm::uvec2(kUntouched);
+		const glm::uvec2 pair = output.pairs[i];
+		const std::pair  instance{pair.y, pair.x >> output.depthBits};
+		const bool       right = i < count ?
+		                             expected.contains(instance) && seen.insert(instance).second &&
+		                                 MatchesPackedDepthKey(pair.x, output.depthBits, SplatDepth(scene, frame, instance.first)) :
+		                             pair == glm::uvec2(kUntouched);
 		if (!right)
 		{
 			std::cerr << "instance " << i << " of " << count << " is splat " << instance.first << " in tile " << instance.second
-			          << ", with the depth key " << output.pairs[i].x << " and the value " << output.pairs[i].y << std::endl;
+			          << ", with packed key " << pair.x << std::endl;
 			return false;
 		}
 	}
@@ -1067,14 +1066,14 @@ ROJO_TEST(ComputePreprocessMatchesTheReference)
 		ROJO_ASSERT(output->counter <= held);
 		for (uint32_t i = 0; i < output->counter; ++i)
 		{
-			const uint32_t splat = output->splats[i];
+			const glm::uvec2 pair  = output->pairs[i];
+			const uint32_t   splat = pair.y;
+			const uint32_t   tile  = pair.x >> output->depthBits;
 			ROJO_ASSERT(splat < scene.Count());
-			ROJO_ASSERT(listed.emplace(splat, output->tiles[i]).second);
-			// Nearest first, and the value is the instance's own index
-			ROJO_ASSERT(MatchesDepthKey(output->pairs[i].x, SplatDepth(scene, frame, splat)));
-			ROJO_ASSERT_EQ(i, output->pairs[i].y);
+			ROJO_ASSERT(listed.emplace(splat, tile).second);
+			ROJO_ASSERT(MatchesPackedDepthKey(pair.x, output->depthBits, SplatDepth(scene, frame, splat)));
 		}
-		ROJO_ASSERT_EQ(kUntouched, output->splats[output->counter]);
+		ROJO_ASSERT(output->pairs[output->counter] == glm::uvec2(kUntouched));
 
 		size_t required = 0;
 		for (uint32_t splat = 0; splat < scene.Count(); ++splat)
@@ -1296,13 +1295,13 @@ ROJO_TEST(ComputeBlendsATileNearestFirstAcrossBatches)
 	// The blend of the tile shader at the centre pixel, over the list as checked above
 	glm::dvec3 accumulated(0.0);
 	double     transmittance = 1.0;
-	for (uint32_t instance : list)
+	for (uint32_t splat : list)
 	{
 		if (transmittance < 1.0 / 255.0)
 		{
 			break;
 		}
-		const Gaussian2D &g = drawn->front().gaussians[drawn->front().splats[instance]];
+		const Gaussian2D &g = drawn->front().gaussians[splat];
 		const double      x = 24.5 - g.screenPos[0], y = 24.5 - g.screenPos[1];
 		const glm::dvec3  conic = Conic(g);
 		const double      power = -0.5 * (conic.x * x * x + 2.0 * conic.y * x * y + conic.z * y * y);
@@ -1416,20 +1415,20 @@ ROJO_TEST(ComputePreprocessStaysWithinItsRoom)
 	std::set<std::pair<uint32_t, uint32_t>> all;
 	for (uint32_t i = 0; i < whole->counter; ++i)
 	{
-		all.emplace(whole->splats[i], whole->tiles[i]);
+		all.emplace(whole->pairs[i].y, whole->pairs[i].x >> whole->depthBits);
 	}
 	std::set<std::pair<uint32_t, uint32_t>> some;
 	for (uint32_t i = 0; i < held; ++i)
 	{
 		if (i < room)
 		{
-			ROJO_ASSERT(all.contains({part->splats[i], part->tiles[i]}));
-			ROJO_ASSERT(some.emplace(part->splats[i], part->tiles[i]).second);
-			ROJO_ASSERT_EQ(i, part->pairs[i].y);
+			const std::pair entry{part->pairs[i].y, part->pairs[i].x >> part->depthBits};
+			ROJO_ASSERT(all.contains(entry));
+			ROJO_ASSERT(some.insert(entry).second);
 		}
 		else
 		{
-			ROJO_ASSERT(part->splats[i] == kUntouched && part->tiles[i] == kUntouched && part->pairs[i].x == kUntouched && part->pairs[i].y == kUntouched);
+			ROJO_ASSERT(part->pairs[i] == glm::uvec2(kUntouched));
 		}
 	}
 #endif
@@ -1700,10 +1699,9 @@ ROJO_TEST(ComputeInstanceCounterDoesNotWrap)
 	ROJO_ASSERT(output->counter < 3 * ComputeRaster::kMaxTileInstances);
 	for (uint32_t i = 0; i < room; ++i)
 	{
-		ROJO_ASSERT(output->splats[i] < covers && output->tiles[i] < 128 * 128);
-		ROJO_ASSERT_EQ(i, output->pairs[i].y);
+		ROJO_ASSERT(output->pairs[i].y < covers && (output->pairs[i].x >> output->depthBits) < 128 * 128);
 	}
-	ROJO_ASSERT_EQ(kUntouched, output->splats[room]);
+	ROJO_ASSERT(output->pairs[room] == glm::uvec2(kUntouched));
 #endif
 	return true;
 }
@@ -1723,8 +1721,9 @@ ROJO_TEST(ComputePreprocessListsEveryTileOfAHugeSplat)
 	std::set<uint32_t> listed;
 	for (uint32_t i = 0; i < tiles; ++i)
 	{
-		ROJO_ASSERT_EQ(uint32_t(0), output->splats[i]);
-		ROJO_ASSERT(output->tiles[i] < tiles && listed.insert(output->tiles[i]).second);
+		const uint32_t tile = output->pairs[i].x >> output->depthBits;
+		ROJO_ASSERT_EQ(uint32_t(0), output->pairs[i].y);
+		ROJO_ASSERT(tile < tiles && listed.insert(tile).second);
 	}
 #endif
 	return true;
@@ -1805,11 +1804,16 @@ ROJO_TEST(ComputePreprocessCullsWhatIsNotFinite)
 	return true;
 }
 
-ROJO_TEST(ComputeSortsByTileInTwoPassesWhereThatIsEnough)
+ROJO_TEST(ComputePackedKeyBitBudget)
 {
-	ROJO_ASSERT_EQ(uint32_t(2), ComputeRaster::TileSortPasses(1));
-	ROJO_ASSERT_EQ(uint32_t(2), ComputeRaster::TileSortPasses(65'536));
-	ROJO_ASSERT_EQ(uint32_t(4), ComputeRaster::TileSortPasses(65'537));
+	ROJO_ASSERT_EQ(uint32_t(1), ComputeRaster::TileBits(1));
+	ROJO_ASSERT_EQ(uint32_t(31), ComputeRaster::DepthBits(1));
+	ROJO_ASSERT_EQ(uint32_t(12), ComputeRaster::TileBits(3'600));
+	ROJO_ASSERT_EQ(uint32_t(20), ComputeRaster::DepthBits(3'600));
+	ROJO_ASSERT_EQ(uint32_t(16), ComputeRaster::TileBits(65'536));
+	ROJO_ASSERT_EQ(uint32_t(16), ComputeRaster::DepthBits(65'536));
+	ROJO_ASSERT_EQ(uint32_t(17), ComputeRaster::TileBits(65'537));
+	ROJO_ASSERT_EQ(uint32_t(15), ComputeRaster::DepthBits(65'537));
 	return true;
 }
 
@@ -1995,7 +1999,7 @@ ROJO_TEST(ComputeMakesRoomWhileFramesAreInFlight)
 
 #ifdef MSPLAT_ROJO_NULL
 // Each buffer that the first Resize makes fails in turn. The splat buffers, 7, and the buffers that hold the
-// instances, 9, are each made as a whole or not at all, and Destroy takes back everything.
+// instances, 6, are each made as a whole or not at all, and Destroy takes back everything.
 ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 {
 	TestDevice test(2, false, false);
@@ -2009,7 +2013,7 @@ ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 	size_t free = 0;
 	for (size_t room = 0; !made; ++room)
 	{
-		ROJO_ASSERT(room <= 17);
+		ROJO_ASSERT(room <= 14);
 		table.GiveBack(room);
 		Result<ComputeRaster> raster = ComputeRaster::Create(device, Format::RGBA8Unorm, 4);
 		ROJO_ASSERT(raster.has_value());
@@ -2018,12 +2022,12 @@ ROJO_TEST(ComputeKeepsNothingHalfMadeWhenItsFirstBuffersCannotBeMade)
 		free = room;
 		if (!made)
 		{
-			const size_t kept = room < 7 ? 0 : room < 16 ? 7 :
-			                                               16;
+			const size_t kept = room < 7 ? 0 : room < 13 ? 7 :
+			                                               13;
 			ROJO_ASSERT_EQ(room - kept, table.Fill());
 			// A later call with room starts over, or goes on
-			table.GiveBack(17);
-			free = kept + 17;
+			table.GiveBack(14);
+			free = kept + 14;
 			ROJO_ASSERT(raster->Resize(device, extent).has_value());
 		}
 		raster->Destroy(device);
@@ -2056,14 +2060,13 @@ ROJO_TEST(ComputeKeepsItsRoomWhenItCannotGrow)
 
 		BufferTable table(device);
 		table.Fill();
-		for (size_t room = 0; room < 9; ++room)
+		for (size_t room = 0; room < 6; ++room)
 		{
 			table.GiveBack(room);
 			ROJO_ASSERT(!raster->Resize(device, extent).has_value());
 			GiveBackViews(device);
 			ROJO_ASSERT_EQ(room, table.Fill());
 			ROJO_ASSERT_EQ(before, raster->Capacity());
-			ROJO_ASSERT_EQ(held.tiles.bits, raster->Instances().tiles.bits);
 			ROJO_ASSERT_EQ(held.pairs.bits, raster->Instances().pairs.bits);
 		}
 		table.GiveBack(table.Size());

@@ -566,6 +566,59 @@ ROJO_TEST(RadixSortElementCountFitsOneBufferAndOneAddr)
 	return true;
 }
 
+// RecordPairs keeps both keys and values in SortedPairs(), without allocating a separate values buffer.
+ROJO_TEST(RadixSortPairsKeepsSortedKeysAndValues)
+{
+	constexpr uint32_t      kCount = 4099;
+	const std::vector<Pair> pairs  = RandomPairs(kCount, 19, 0xFFFFFFFF);
+	std::vector<Pair>       expected4(pairs);
+	std::ranges::stable_sort(expected4, {}, &Pair::key);
+	std::vector<Pair> expected2(pairs);
+	std::ranges::stable_sort(expected2, {}, [](const Pair &p) { return p.key & 0xFFFFu; });
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	Device &device = test.device;
+
+	for (const Combination &combination : kCombinations)
+	{
+		RadixSorter sorter = RadixSorter::Create(device, kCount, combination.method, combination.variant, false).value();
+		Fence       fence  = device.createFence(0, "sort pairs").value();
+		uint64_t    value  = 0;
+		for (const auto &[passes, expected] : {std::pair{4u, &expected4}, std::pair{2u, &expected2}})
+		{
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList list = device.acquireCommandList(QueueType::Graphics, "sort pairs");
+			transfer.Upload(list, std::span(pairs), sorter.Pairs());
+			transfer.Upload(list, std::span<const uint32_t>(&kCount, 1), sorter.Count());
+			list.barrier(std::array{kCopyToCompute});
+			sorter.RecordPairs(device, list, passes);
+			list.barrier(std::array{kComputeToCopy});
+			const Buffer readback = transfer.Readback(list, sorter.SortedPairs(), kCount * sizeof(Pair));
+			Submit(device, list, fence, ++value);
+			device.wait({fence, value}, UINT64_MAX);
+#ifndef MSPLAT_ROJO_NULL
+			const std::vector<Pair> actual = transfer.Read<Pair>(readback, kCount);
+			for (uint32_t i = 0; i < kCount; ++i)
+			{
+				if (actual[i].key != (*expected)[i].key || actual[i].value != (*expected)[i].value)
+				{
+					std::cerr << combination.name << " (" << passes << " passes) at " << i << ": expected (" << (*expected)[i].key << ", " << (*expected)[i].value
+					          << "), got (" << actual[i].key << ", " << actual[i].value << ")" << std::endl;
+					device.destroy(fence);
+					sorter.Destroy(device);
+					return false;
+				}
+			}
+#endif
+		}
+		device.destroy(fence);
+		sorter.Destroy(device);
+	}
+	return true;
+}
+
 #ifdef MSPLAT_ROJO_NULL
 // Only the null backend's limit is small enough to reach: it is D3D12's 536,870,911 bytes per Addr,
 // which holds 67,108,863 pairs of 8 bytes.

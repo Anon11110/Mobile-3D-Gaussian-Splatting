@@ -93,7 +93,7 @@ std::vector<std::string> ExpectedLabels(const SplatSettings &settings)
 {
 	if (settings.technique == SplatTechnique::ComputeRaster)
 	{
-		return {"precompute", "depth sort", "tile sort", "ranges", "tile raster", "splats", "total"};
+		return {"precompute", "sort", "ranges", "tile raster", "splats", "total"};
 	}
 	std::vector<std::string> labels{"precompute"};
 	if (settings.sort == SortDevice::Gpu)
@@ -453,7 +453,7 @@ ROJO_TEST(TimingsOfACaptureArePrinted)
 			continue;
 		}
 		ROJO_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
-		for (const char *label : {"precompute ", "depth sort ", "tile sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
+		for (const char *label : {"precompute ", "sort ", "ranges ", "tile raster ", "splats ", "ui ", "total "})
 		{
 			ROJO_ASSERT(Has(text, std::string("\n") + label));
 		}

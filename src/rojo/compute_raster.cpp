@@ -27,8 +27,6 @@ struct alignas(16) PreprocessRoot
 	Addr     modelMatrices;
 	Addr     gaussians;
 	Addr     pairs;
-	Addr     tiles;
-	Addr     splats;
 	Addr     counter;
 	uint32_t splatCount;
 	uint32_t capacity;
@@ -42,14 +40,17 @@ struct alignas(16) PreprocessRoot
 	float    alphaCullThreshold;
 	float    maxSplatRadius;
 	uint32_t enableSplatFilter;
-	uint32_t pad[2] = {};
+	uint32_t depthBits;
+	float    depthScale;
 };
-static_assert(sizeof(PreprocessRoot) == 288);
-static_assert(offsetof(PreprocessRoot, splatCount) == 88);
-static_assert(offsetof(PreprocessRoot, view) == 96);
-static_assert(offsetof(PreprocessRoot, cameraPos) == 224);
-static_assert(offsetof(PreprocessRoot, tileCount) == 256);
-static_assert(offsetof(PreprocessRoot, enableSplatFilter) == 276);
+static_assert(sizeof(PreprocessRoot) == 272);
+static_assert(offsetof(PreprocessRoot, splatCount) == 72);
+static_assert(offsetof(PreprocessRoot, view) == 80);
+static_assert(offsetof(PreprocessRoot, cameraPos) == 208);
+static_assert(offsetof(PreprocessRoot, tileCount) == 240);
+static_assert(offsetof(PreprocessRoot, enableSplatFilter) == 260);
+static_assert(offsetof(PreprocessRoot, depthBits) == 264);
+static_assert(offsetof(PreprocessRoot, depthScale) == 268);
 
 // Matches InstanceArgsRoot in shaders/slang/ComputeRaster.slang.
 struct alignas(16) InstanceArgsRoot
@@ -63,42 +64,34 @@ struct alignas(16) InstanceArgsRoot
 static_assert(sizeof(InstanceArgsRoot) == 32);
 static_assert(offsetof(InstanceArgsRoot, capacity) == 24);
 
-// Matches RekeyRoot in shaders/slang/ComputeRaster.slang.
-struct alignas(16) RekeyRoot
-{
-	Addr sortedInstances;
-	Addr tiles;
-	Addr count;
-	Addr pairs;
-};
-static_assert(sizeof(RekeyRoot) == 32);
-
 // Matches RangesRoot in shaders/slang/ComputeRaster.slang.
 struct alignas(16) RangesRoot
 {
-	Addr     sortedInstances;
-	Addr     tiles;
+	Addr     sortedPairs;
 	Addr     count;
 	Addr     ranges;
 	uint32_t tileCount;
-	uint32_t pad[3] = {};
+	uint32_t depthBits;
 };
-static_assert(sizeof(RangesRoot) == 48);
-static_assert(offsetof(RangesRoot, tileCount) == 32);
+static_assert(sizeof(RangesRoot) == 32);
+static_assert(offsetof(RangesRoot, tileCount) == 24);
+static_assert(offsetof(RangesRoot, depthBits) == 28);
 
 // Matches RasterRoot in shaders/slang/ComputeRasterTile.slang.
 struct alignas(16) RasterRoot
 {
 	Addr     gaussians;
-	Addr     sortedInstances;
-	Addr     splats;
+	Addr     sortedPairs;
 	Addr     ranges;
 	uint32_t size[2];
 	uint32_t tilesX;
 	uint32_t output;
+	uint32_t pad[2] = {};
 };
 static_assert(sizeof(RasterRoot) == 48);
-static_assert(offsetof(RasterRoot, size) == 32);
+static_assert(offsetof(RasterRoot, size) == 24);
+static_assert(offsetof(RasterRoot, tilesX) == 32);
+static_assert(offsetof(RasterRoot, output) == 36);
 
 // Matches CompositeRoot in shaders/slang/ComputeRasterComposite.slang.
 struct alignas(16) CompositeRoot
@@ -234,7 +227,6 @@ Result<void> ComputeRaster::CreateResources(Device &device, Format targetFormat)
 	    PipelineToCreate{m_preprocess[2], *library, "preprocessSh2"},
 	    PipelineToCreate{m_preprocess[3], *library, "preprocessSh3"},
 	    PipelineToCreate{m_writeInstanceArgs, *library, "writeInstanceArgs"},
-	    PipelineToCreate{m_rekey, *library, "rekey"},
 	    PipelineToCreate{m_identifyRanges, *library, "identifyRanges"},
 	    PipelineToCreate{m_rasterize, *tileLibrary, "rasterize"},
 	};
@@ -295,7 +287,7 @@ void ComputeRaster::Destroy(Device &device)
 	m_sorter.Destroy(device);
 	m_sorter   = {};
 	m_capacity = 0;
-	for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups, &m_tiles, &m_splats})
+	for (Buffer *buffer : {&m_gaussians, &m_counter, &m_groups})
 	{
 		DestroyIfMade(device, *buffer);
 	}
@@ -307,7 +299,7 @@ void ComputeRaster::Destroy(Device &device)
 	{
 		DestroyIfMade(device, pipeline);
 	}
-	for (Pipeline *pipeline : {&m_writeInstanceArgs, &m_rekey, &m_identifyRanges, &m_rasterize, &m_composite})
+	for (Pipeline *pipeline : {&m_writeInstanceArgs, &m_identifyRanges, &m_rasterize, &m_composite})
 	{
 		DestroyIfMade(device, *pipeline);
 	}
@@ -368,33 +360,15 @@ Result<void> ComputeRaster::CreateSplatBuffers(Device &device)
 
 Result<void> ComputeRaster::SetCapacity(Device &device, uint32_t capacity)
 {
-	Result<RadixSorter> sorter = RadixSorter::Create(device, capacity);
+	Result<RadixSorter> sorter = RadixSorter::Create(device, capacity, RadixSorter::SortMethod::Prescan, RadixSorter::ShaderVariant::Portable, false);
 	if (!sorter)
 	{
 		return std::unexpected(sorter.error());
 	}
-	Buffer       tiles;
-	Buffer       splats;
-	const auto   size   = uint64_t(capacity) * sizeof(uint32_t);
-	Result<void> result = CreateBuffer(device, tiles, {.size = size, .usage = BufferUsage::ShaderWrite, .label = "instance tiles"});
-	if (result)
-	{
-		result = CreateBuffer(device, splats, {.size = size, .usage = BufferUsage::ShaderWrite, .label = "instance splats"});
-	}
-	if (!result)
-	{
-		DestroyIfMade(device, tiles);
-		sorter->Destroy(device);
-		return result;
-	}
 
 	// Frames in flight keep the old ones
 	m_sorter.Destroy(device);
-	DestroyIfMade(device, m_tiles);
-	DestroyIfMade(device, m_splats);
 	m_sorter   = *sorter;
-	m_tiles    = tiles;
-	m_splats   = splats;
 	m_capacity = capacity;
 	return {};
 }
@@ -487,6 +461,10 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	assert(inputs.count <= m_maxSplats);
 	assert(inputs.count <= SplatPrecompute::MaxSplats(device, inputs.shDegree));
 
+	const uint32_t tilesX    = TileCount(extent.width);
+	const uint32_t tilesY    = TileCount(extent.height);
+	const uint32_t depthBits = DepthBits(tilesX * tilesY);
+
 	list.fillBuffer(outputs.counter, 0, sizeof(uint32_t), 0);
 	list.barrier(std::array{kFillToCompute});
 
@@ -499,16 +477,16 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	    .modelMatrices      = inputs.modelMatrices,
 	    .gaussians          = device.address(outputs.gaussians),
 	    .pairs              = device.address(outputs.pairs),
-	    .tiles              = device.address(outputs.tiles),
-	    .splats             = device.address(outputs.splats),
 	    .counter            = device.address(outputs.counter),
 	    .splatCount         = inputs.count,
 	    .capacity           = outputs.capacity,
-	    .tileCount          = {TileCount(extent.width), TileCount(extent.height)},
+	    .tileCount          = {tilesX, tilesY},
 	    .splatScale         = frame.splatScale,
 	    .alphaCullThreshold = frame.alphaCullThreshold,
 	    .maxSplatRadius     = frame.maxSplatRadius,
-	    .enableSplatFilter  = frame.enableSplatFilter};
+	    .enableSplatFilter  = frame.enableSplatFilter,
+	    .depthBits          = depthBits,
+	    .depthScale         = kDepthScale};
 	std::memcpy(root.view, frame.view, sizeof(root.view));
 	std::memcpy(root.projection, frame.projection, sizeof(root.projection));
 	std::memcpy(root.cameraPos, frame.cameraPos, sizeof(root.cameraPos));
@@ -518,7 +496,7 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	list.setPipeline(m_preprocess[std::min(inputs.shDegree, 3u)]);
 	list.pushRoot(root);
 	const std::array accesses{
-	    Write(outputs.gaussians), Write(outputs.pairs), Write(outputs.tiles), Write(outputs.splats),
+	    Write(outputs.gaussians), Write(outputs.pairs),
 	    ResourceAccess{.buffer = outputs.counter, .stage = Stage::ComputeShader, .access = Access::ShaderRead | Access::ShaderWrite}};
 	list.declareAccess(accesses);
 	// At least one group, so that every output is last written by a compute shader
@@ -529,12 +507,14 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 {
 	assert(m_capacity != 0 && m_extent.width != 0 && m_extent.height != 0);
 
-	const uint32_t tilesX = TileCount(m_extent.width);
-	const uint32_t tilesY = TileCount(m_extent.height);
+	const uint32_t tilesX    = TileCount(m_extent.width);
+	const uint32_t tilesY    = TileCount(m_extent.height);
+	const uint32_t tileCount = tilesX * tilesY;
+	const uint32_t depthBits = DepthBits(tileCount);
 
 	list.barrier(std::array{kFrameStart});
 	// Every tile starts empty. Preprocess's barrier after its own fill covers this one too.
-	list.fillBuffer(m_tileRanges, 0, uint64_t(tilesX) * tilesY * 2 * sizeof(int32_t), 0xFFFFFFFF);
+	list.fillBuffer(m_tileRanges, 0, uint64_t(tileCount) * 2 * sizeof(int32_t), 0xFFFFFFFF);
 	list.beginScope("precompute");
 	Preprocess(device, list, inputs, frame, m_extent, Instances());
 	list.barrier(std::array{kPreprocessToCount});
@@ -550,29 +530,17 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 	list.endScope();
 	list.barrier(std::array{kCountToSort});
 
-	// Nearest first
-	list.beginScope("depth sort");
-	m_sorter.Record(device, list);
+	// Single radix sort by packed key: (tileId << depthBits) | quantizedDepth, nearest first within each tile.
+	list.beginScope("sort");
+	m_sorter.RecordPairs(device, list);
 	list.endScope();
 	list.barrier(std::array{kComputeToCompute});
 
-	// Then by tile, which the stable sort keeps nearest first
-	const Buffer sorted = m_sorter.SortedValues();
-	list.beginScope("tile sort");
-	list.setPipeline(m_rekey);
-	list.pushRoot(RekeyRoot{.sortedInstances = device.address(sorted), .tiles = device.address(m_tiles), .count = device.address(count), .pairs = device.address(m_sorter.Pairs())});
-	list.declareAccess(std::array{Read(sorted), Read(m_tiles), Read(count), Write(m_sorter.Pairs())});
-	list.dispatchIndirect(device.address(m_groups));
-	list.barrier(std::array{kComputeToCompute});
-
-	m_sorter.Record(device, list, TileSortPasses(tilesX * tilesY));
-	list.endScope();
-	list.barrier(std::array{kComputeToCompute});
-
+	const Buffer sortedPairs = m_sorter.SortedPairs();
 	list.beginScope("ranges");
 	list.setPipeline(m_identifyRanges);
-	list.pushRoot(RangesRoot{.sortedInstances = device.address(sorted), .tiles = device.address(m_tiles), .count = device.address(count), .ranges = device.address(m_tileRanges), .tileCount = tilesX * tilesY});
-	list.declareAccess(std::array{Read(sorted), Read(m_tiles), Read(count), Write(m_tileRanges)});
+	list.pushRoot(RangesRoot{.sortedPairs = device.address(sortedPairs), .count = device.address(count), .ranges = device.address(m_tileRanges), .tileCount = tileCount, .depthBits = depthBits});
+	list.declareAccess(std::array{Read(sortedPairs), Read(count), Write(m_tileRanges)});
 	list.dispatchIndirect(device.address(m_groups));
 	list.endScope();
 
@@ -582,14 +550,13 @@ void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInpu
 
 	list.beginScope("tile raster");
 	list.setPipeline(m_rasterize);
-	list.pushRoot(RasterRoot{.gaussians       = device.address(m_gaussians),
-	                         .sortedInstances = device.address(sorted),
-	                         .splats          = device.address(m_splats),
-	                         .ranges          = device.address(m_tileRanges),
-	                         .size            = {m_extent.width, m_extent.height},
-	                         .tilesX          = tilesX,
-	                         .output          = static_cast<uint32_t>(m_storageView)});
-	list.declareAccess(std::array{Read(m_gaussians), Read(sorted), Read(m_splats), Read(m_tileRanges),
+	list.pushRoot(RasterRoot{.gaussians   = device.address(m_gaussians),
+	                         .sortedPairs = device.address(sortedPairs),
+	                         .ranges      = device.address(m_tileRanges),
+	                         .size        = {m_extent.width, m_extent.height},
+	                         .tilesX      = tilesX,
+	                         .output      = static_cast<uint32_t>(m_storageView)});
+	list.declareAccess(std::array{Read(m_gaussians), Read(sortedPairs), Read(m_tileRanges),
 	                              ResourceAccess{.texture = m_output, .stage = Stage::ComputeShader, .access = Access::ShaderWrite}});
 	list.dispatch(tilesX, tilesY, 1);
 	list.endScope();

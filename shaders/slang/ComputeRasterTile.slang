@@ -24,12 +24,13 @@ struct Gaussian2D
 struct RasterRoot
 {
     rojoRHI::Addr gaussians;
-    rojoRHI::Addr sortedInstances;
-    rojoRHI::Addr splats;
+    rojoRHI::Addr sortedPairs; // uint2(packedKey, splatIndex) sorted by tile and depth
     rojoRHI::Addr ranges;
     uint2 size;  // Of the output, in pixels
     uint tilesX;
     uint output; // Storage view
+    uint pad0;
+    uint pad1;
 };
 
 groupshared Gaussian2D sharedSplats[BATCH_SIZE];
@@ -59,8 +60,8 @@ void rasterize(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
             int load = batchStart + int(lid);
             if (load < range.y)
             {
-                uint instance = rojoRHI::load<uint>(root.sortedInstances, load);
-                sharedSplats[lid] = rojoRHI::load<Gaussian2D>(root.gaussians, rojoRHI::load<uint>(root.splats, instance));
+                uint splatIndex = rojoRHI::load<uint2>(root.sortedPairs, load).y;
+                sharedSplats[lid] = rojoRHI::load<Gaussian2D>(root.gaussians, splatIndex);
             }
             if (lid == 0)
             {
