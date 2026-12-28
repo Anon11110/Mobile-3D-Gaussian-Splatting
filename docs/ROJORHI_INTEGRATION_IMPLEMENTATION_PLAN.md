@@ -2,8 +2,8 @@
 
 This plan covers porting the renderer from its in-house RHI (rendering hardware interface) to
 [RojoRHI](https://github.com/AmanThuL/rojo-rhi) and removing the in-house RHI. RojoRHI is pinned at the public
-release [v1.4.1](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.1), as the submodule `rojo-rhi`. The
-port was made on v1.3.3; see Move to v1.4.0 and Move to v1.4.1.
+release [v1.4.2](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.2), as the submodule `rojo-rhi`. The
+port was made on v1.3.3; see Move to v1.4.0, Move to v1.4.1 and Move to v1.4.2.
 
 The work is experimental; it is not merged into `dev` or `main`. RojoRHI is its only backend, on macOS (Metal)
 and Windows (D3D12).
@@ -198,8 +198,8 @@ with the current renderer apply the projection correction to it (see Known diffe
   `cmake/rojorhi.cmake` resolves Slang first and normalises its path.
 - Known issues of v1.4.0 that matter here: on Metal, `--timings` and the panel can show too little time for
   compute passes (render passes are not affected; the before-and-after comparisons also used whole-frame
-  intervals); and in a shader file with several compute entry points only the first can read the wave lane
-  count, so our shaders keep it out of shared functions.
+  intervals); and in a shader file with several compute entry points only the first could read the wave lane
+  count, so our shaders kept it out of shared functions (fixed in v1.4.2).
 
 ## Move to v1.4.1
 - Commit `141e399` pins v1.4.1 and removes the workaround in `cmake/rojorhi.cmake` for the Ninja "defined as
@@ -227,8 +227,8 @@ with the current renderer apply the projection correction to it (see Known diffe
   garden, train at iteration 30000), one capture each: `1cf6703` against v1.4.0 differs by at most 2 levels of
   255 in at most 33 of 2.76 million values, and 19 of 32 are identical. Seven differing cases were captured 12
   times per build: v1.4.0 against itself differs by at most 2 levels in 32 values, v1.4.1 (`141e399`) stays
-  within that, and `1cf6703` reached 4 levels in 42 values in one capture of train with transmittance culling,
-  a difference seen once and only with `1cf6703`.
+  within that, and `1cf6703` reached 4 levels in 42 values in one capture of train with transmittance culling;
+  later captures of one v1.4.2 build also differed by 4 levels there, so that is within run-to-run differences.
 - Metal frame times in Release at 1280x720, offscreen, still camera, median of 8 interleaved rounds (each the
   mean over 500 frames), in whole-frame ms:
 
@@ -256,8 +256,56 @@ with the current renderer apply the projection correction to it (see Known diffe
   queue and `PresentMode::Fifo`, which our app does not ask for, so devices without present waits are still
   refused; and v1.4.1 fixes the issue where a Metal device that records pipelines recompiles them at every
   start, while our Metal setting (`pipelineCacheData = false`) is unchanged.
-- Our shaders still keep the wave lane count out of shared functions; the v1.4.1 release notes do not list the
-  v1.4.0 issue with it as fixed.
+- At v1.4.1 our shaders still kept the wave lane count out of shared functions; the v1.4.1 release notes did not
+  list the v1.4.0 issue with it as fixed (fixed in v1.4.2).
+
+## Move to v1.4.2
+- Commit `8d6f9f9` pins v1.4.2; no build change was needed.
+- Commit `2d5ba39` uses the new `Capabilities::waveOps`: on a device without wave operations, the integrated-scan
+  and subgroup sorts are refused with a message, and the panel disables them and falls back to the portable
+  prescan sort. This matters only for Vulkan; Metal and D3D12 always have them. The refusal is tested only with
+  made-up capabilities, and several GPU tests assume wave operations.
+- v1.4.2 covers the wave operations the sorts use and fixes the Metal defect with the wave lane count in shared
+  functions.
+- Commit `3b2cc1d` declared group-shared atomics as `Atomic<uint>`, the only form v1.4.2 covers. It made Metal
+  frames slower, and commit `5cf603d` reverted it. Our `Interlocked` calls on plain group-shared variables are not
+  covered by RojoRHI v1.4.2; the tests pass with them on Metal and D3D12.
+- On macOS (Metal, Apple M4 Pro, macOS 27.3, Xcode 27.3, Ninja), from fresh build folders at commit `5cf603d`:
+  218 of 218 `rojo-tests` pass in Debug with Metal's API and shader validation and in Release, and 228 of 228 pass
+  on the null backend. There are no new compiler warnings.
+- Metal pictures at `3b2cc1d` against v1.4.1 (`7cc5b2e`), 1280x720, 8 modes in 4 views: at most 1 level of 255 in
+  at most 10 of 2.76 million values, and 21 of 32 are identical. v1.4.1 against itself differs by up to 2 levels
+  in 32 values. Pictures were not repeated at `5cf603d`. Two captures of one v1.4.2 build differed by 4 levels on
+  train with transmittance culling, so the single 4-level capture recorded under v1.4.1 is within run-to-run
+  differences.
+- Metal frame times in Release at 1280x720, offscreen, still camera, median of 8 interleaved rounds of 500 frames,
+  in whole-frame ms:
+
+  | Scene       | Technique             | v1.4.1 (`7cc5b2e`) | v1.4.2 without `3b2cc1d` | v1.4.2 with `3b2cc1d` |
+  |-------------|-----------------------|--------------------|--------------------------|-----------------------|
+  | `flowers_1` | Hardware              | 6.26               | 6.26                     | 6.38                  |
+  | `flowers_1` | Transmittance culling | 5.75               | 5.77                     | 5.91                  |
+  | `flowers_1` | Compute raster        | 8.18               | 8.17                     | 8.68                  |
+  | garden      | Hardware              | 16.06              | 16.08                    | 16.62                 |
+  | garden      | Transmittance culling | 12.63              | 12.63                    | 13.03                 |
+  | garden      | Compute raster        | 18.80              | 18.82                    | 19.98                 |
+  | train       | Hardware              | 9.09               | 9.09                     | 9.28                  |
+  | train       | Transmittance culling | 7.65               | 7.63                     | 7.79                  |
+  | train       | Compute raster        | 17.48              | 17.46                    | 18.84                 |
+
+  v1.4.2 without `3b2cc1d` has the shader code of `5cf603d` and differs from v1.4.1 by at most 0.6% in median in
+  both directions (v1.4.1 against itself gives up to 0.5%): no measurable change. `3b2cc1d` alone added 1.9% to
+  7.8% and was slower in all 72 comparisons. The cause is not proven.
+- On Windows (D3D12, NVIDIA RTX 3080 Ti, Ninja Release), from fresh build folders with no compiler warnings: at
+  commit `3b2cc1d`, 217 of 217 `rojo-tests` and 72 of 72 unit tests pass, and pictures of flowers, garden and
+  train in 7 modes differ from `7cc5b2e` by at most 1 level, the same as two runs of `7cc5b2e`. At commit
+  `5cf603d`, 217 of 217 `rojo-tests` pass.
+- v1.4.2 compiles D3D12 compute entries that use wave operations with DXC's optimizer off. Three wave shaders
+  compared have 2 to 2.4 times as many DXIL instructions; nothing was timed. The default sort and compute raster's
+  sort use no wave operations.
+- Not run with v1.4.2: Vulkan; Android builds; on D3D12, Visual Studio, Debug, GPU-based validation, a window and
+  timing; on Metal, a window, the unit tests, several models, and timing of a moving camera, async compute, CPU
+  sort or start time.
 
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.
@@ -400,9 +448,9 @@ cmake --build build/android
 - Programs are linked for 16 KB memory pages; without that they crashed at once on the emulator.
 - Most passes use 256 threads in a compute group and Android guarantees only 128, so a device with less than
   256 is refused with a message. The emulator allows 1024; the refusal is tested with made-up limits.
-- Limits: the emulator's driver cannot time GPU passes and says nothing about phone speed; the subgroup sort
-  variants may not work on every device (the default sort does not use them); a capture larger than the
-  device's texture limit is not refused cleanly.
+- Limits: the emulator's driver cannot time GPU passes and says nothing about phone speed; on a device without
+  `Capabilities::waveOps` the integrated-scan and subgroup sorts are refused and the panel disables them (the
+  default sort does not use them); a capture larger than the device's texture limit is not refused cleanly.
 
 ## Known differences from the current renderer
 - The port corrects a transposed projection Jacobian that the current renderer had; `archive/in-house-rhi`
@@ -417,9 +465,9 @@ cmake --build build/android
   a 32-bit number can count is refused; the current renderer does not check this.
 - Compute raster always sorts with the portable prescan sort, whatever `--sort-method` and
   `--sort-variant` say.
-- The integrated-scan and subgroup sorts use wave operations, which RojoRHI v1.3.3 does not promise in
-  its docs; the API levels it requires provide what they use (Metal Apple7, D3D12 feature level 12_2,
-  Vulkan 1.4). Precompute and compute raster use atomics instead.
+- The integrated-scan and subgroup sorts use wave operations, which RojoRHI v1.4.2 covers on devices with
+  `Capabilities::waveOps`; on a device without it they are refused with a message and the panel falls back to the
+  portable prescan sort. Precompute and compute raster use atomics instead.
 - In precompute, the last workgroup no longer writes the indirect arguments. A separate one-group
   dispatch does.
 - An empty sort stays empty. The current renderer's compute raster path forces at least one element.

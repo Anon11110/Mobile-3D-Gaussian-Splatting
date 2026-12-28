@@ -8,7 +8,7 @@ not run on a phone (see the Android section of the integration plan). iOS is not
 
 ## Direction: RojoRHI only
 
-[RojoRHI](https://github.com/AmanThuL/rojo-rhi), the submodule `rojo-rhi/` pinned at v1.4.1, is the only
+[RojoRHI](https://github.com/AmanThuL/rojo-rhi), the submodule `rojo-rhi/` pinned at v1.4.2, is the only
 graphics backend. The in-house rendering hardware interface and the renderer built on it were removed; they
 are kept on the branch `archive/in-house-rhi`. Status, test results and limits are in the
 [integration plan](docs/ROJORHI_INTEGRATION_IMPLEMENTATION_PLAN.md).
