@@ -37,7 +37,7 @@ void writeSortArgs()
 
 // ---- Histogram ----
 
-groupshared Atomic<uint> ldsHist[RADIX_SORT_BINS];
+groupshared uint ldsHist[RADIX_SORT_BINS];
 
 [shader("compute")]
 [numthreads(WORKGROUP_SIZE, 1, 1)]
@@ -49,7 +49,7 @@ void histogram(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupI
     const RadixSortRoot root = rojoRHI::root<RadixSortRoot>();
     const SortArgs args = rojoRHI::load<SortArgs>(root.args, 0);
 
-    ldsHist[lid].store(0u);
+    ldsHist[lid] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     const uint wgSpan = args.numBlocksPerWorkgroup * WORKGROUP_SIZE;
@@ -62,12 +62,12 @@ void histogram(uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupI
         {
             const uint key = rojoRHI::load<uint2>(root.pairs, elemId).x;
             const uint bin = (key >> root.shift) & (RADIX_SORT_BINS - 1);
-            ldsHist[bin].add(1u);
+            InterlockedAdd(ldsHist[bin], 1u);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    rojoRHI::store<uint>(root.histograms, lid * args.numWorkgroups + wid, ldsHist[lid].load());
+    rojoRHI::store<uint>(root.histograms, lid * args.numWorkgroups + wid, ldsHist[lid]);
 }
 
 // ---- Prefix scan of the histogram ----

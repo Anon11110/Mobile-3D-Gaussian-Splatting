@@ -8,7 +8,6 @@
 #define MAX_SORT_WORKGROUPS 256
 #define ELEMENTS_PER_THREAD 4
 #define SCAN_BLOCK_SIZE (WORKGROUP_SIZE * ELEMENTS_PER_THREAD)
-#define BIN_FLAGS_WORDS (WORKGROUP_SIZE / 32)
 
 // Matches RadixSortRoot in C++. Each entry reads only the fields it needs.
 struct RadixSortRoot
@@ -48,8 +47,12 @@ struct SortArgs
 
 // ---- Scatter ----
 
+struct BinFlags
+{
+    uint flags[WORKGROUP_SIZE / 32];
+};
 groupshared uint localOffsets[RADIX_SORT_BINS];
-groupshared Atomic<uint> binFlags[RADIX_SORT_BINS * BIN_FLAGS_WORDS];
+groupshared BinFlags binFlags[RADIX_SORT_BINS];
 
 // Moves each element to its place for this digit, one block of 256 at a time to stay stable.
 // localOffsets holds where this workgroup's elements of each digit start. The order within a digit comes
@@ -64,9 +67,9 @@ void scatterBlocks(uint lid, uint wid, RadixSortRoot root, SortArgs args, bool v
         const uint elementId = wid * args.numBlocksPerWorkgroup * WORKGROUP_SIZE + index * WORKGROUP_SIZE + lid;
 
         [unroll]
-        for (int i = 0; i < BIN_FLAGS_WORDS; i++)
+        for (int i = 0; i < WORKGROUP_SIZE / 32; i++)
         {
-            binFlags[lid * BIN_FLAGS_WORDS + i].store(0U);
+            binFlags[lid].flags[i] = 0U;
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -77,7 +80,7 @@ void scatterBlocks(uint lid, uint wid, RadixSortRoot root, SortArgs args, bool v
         {
             pair = rojoRHI::load<uint2>(root.pairs, elementId);
             binID = (pair.x >> root.shift) & (RADIX_SORT_BINS - 1);
-            binFlags[binID * BIN_FLAGS_WORDS + flagsBin].or(flagsBit);
+            InterlockedOr(binFlags[binID].flags[flagsBin], flagsBit);
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -85,9 +88,9 @@ void scatterBlocks(uint lid, uint wid, RadixSortRoot root, SortArgs args, bool v
         {
             // Rank among the earlier elements of this block with the same digit
             uint prefix = 0;
-            for (uint i = 0; i < BIN_FLAGS_WORDS; i++)
+            for (uint i = 0; i < WORKGROUP_SIZE / 32; i++)
             {
-                const uint bits = binFlags[binID * BIN_FLAGS_WORDS + i].load();
+                const uint bits = binFlags[binID].flags[i];
                 const uint fullCount = countbits(bits);
                 const uint partialCount = countbits(bits & (flagsBit - 1));
                 prefix += (i < flagsBin) ? fullCount : 0U;
@@ -108,9 +111,9 @@ void scatterBlocks(uint lid, uint wid, RadixSortRoot root, SortArgs args, bool v
 
         // Thread `lid` advances the offset of bin `lid` for the next block
         uint count = 0;
-        for (uint k = 0; k < BIN_FLAGS_WORDS; k++)
+        for (uint k = 0; k < WORKGROUP_SIZE / 32; k++)
         {
-            count += countbits(binFlags[lid * BIN_FLAGS_WORDS + k].load());
+            count += countbits(binFlags[lid].flags[k]);
         }
         localOffsets[lid] += count;
         GroupMemoryBarrierWithGroupSync();

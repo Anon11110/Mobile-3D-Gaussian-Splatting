@@ -258,7 +258,7 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBox bo
     }
 }
 
-groupshared Atomic<uint> sSmallCount; // Instances of the group's small splats
+groupshared uint sSmallCount; // Instances of the group's small splats
 groupshared uint sSmallFirst; // The first of them, or NOT_RESERVED
 
 // So that fewer atomics meet on the counter, small splats reserve once per thread group: each takes its place among
@@ -270,7 +270,7 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     // Cleared before any thread adds to it
     if (threadIndex == 0)
     {
-        sSmallCount.store(0);
+        sSmallCount = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -290,18 +290,17 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     uint offset = 0;
     if (box.count > 0 && box.count <= SMALL_SPLAT_TILES)
     {
-        offset = sSmallCount.add(box.count);
+        InterlockedAdd(sSmallCount, box.count, offset);
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (threadIndex == 0)
     {
         sSmallFirst = NOT_RESERVED;
-        const uint smallCount = sSmallCount.load();
         // A group without small splats leaves the counter alone
-        if (smallCount > 0)
+        if (sSmallCount > 0)
         {
-            sSmallFirst = reserveInstances(root, smallCount);
+            sSmallFirst = reserveInstances(root, sSmallCount);
         }
     }
     GroupMemoryBarrierWithGroupSync();
