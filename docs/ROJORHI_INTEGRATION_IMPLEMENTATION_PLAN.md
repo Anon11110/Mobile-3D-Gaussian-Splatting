@@ -2,8 +2,8 @@
 
 This plan covers porting the renderer from its in-house RHI (rendering hardware interface) to
 [RojoRHI](https://github.com/AmanThuL/rojo-rhi) and removing the in-house RHI. RojoRHI is pinned at the public
-release [v1.4.2](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.4.2), as the submodule `rojo-rhi`. The
-port was made on v1.3.3; see Move to v1.4.0, Move to v1.4.1 and Move to v1.4.2.
+release [v1.5.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.5.0), as the submodule `rojo-rhi`. The
+port was made on v1.3.3; see Move to v1.4.0, Move to v1.4.1, Move to v1.4.2 and Move to v1.5.0.
 
 The work is experimental; it is not merged into `dev` or `main`. RojoRHI is its only backend, on macOS (Metal)
 and Windows (D3D12).
@@ -307,6 +307,29 @@ with the current renderer apply the projection correction to it (see Known diffe
   timing; on Metal, a window, the unit tests, several models, and timing of a moving camera, async compute, CPU
   sort or start time.
 
+## Move to v1.5.0
+- Commit `5a63d49` pins v1.5.0, which includes v1.4.3 and v1.4.4. Only the submodule pin changed.
+- v1.4.3 raises the shader ABI to 4 (from 3), and the build repackages the shader libraries by itself. We use none
+  of the new features: in-pass colour attachment reads (v1.4.3), transient attachments (v1.4.4) or iOS builds
+  (v1.5.0). iOS is still not implemented in this project.
+- RojoRHI v1.5.0 still does not cover plain reads of our group-shared atomics; `Atomic<uint>` and `Atomic<int>`
+  remain the only covered form. A rework with `Atomic<uint>` and fewer atomic loads was tried; compute raster
+  stayed slower in rough timing, so the shaders are unchanged.
+- On macOS (Metal, Apple M4 Pro, macOS 27.3) at commit `5a63d49`: 218 of 218 `rojo-tests` pass in Release and in
+  Debug with Metal's API and shader validation, and 228 of 228 pass on the null backend.
+- Metal pictures at `5a63d49` against `14a173b`, 8 modes in 4 views: 22 of 32 are identical, and the rest differ
+  by at most 2 levels of 255 in at most 12 values. Two captures of `14a173b` itself differ by up to 2 levels in 32
+  values.
+- The generated Metal code of the five main shader files (sort, precompute, both rasters, transmittance) is
+  identical apart from `#line` entries. There are no timing figures.
+- On Windows (D3D12, NVIDIA RTX 3080 Ti, Ninja Release) at commit `5a63d49`: 217 of 217 `rojo-tests` and 72 of 72
+  unit tests pass with no compiler warnings. An existing build folder repackaged the shader libraries by itself; no
+  fresh build folder was tried.
+- Known issue that remains in v1.5.0: on Metal, `--timings` and the panel can still show too little time for
+  compute passes (render passes are not affected).
+- Not run with v1.5.0: Vulkan; Android builds; on D3D12, Visual Studio, Debug, GPU-based validation, a window,
+  pictures and timing; on Metal, a window, the unit tests, several models and timing.
+
 ## Stage 5: Windows
 - **Goal**: D3D12 through CMake on Windows. Vulkan needs a RojoRHI release that builds it with CMake.
 - **Success Criteria**: Every shader packages for d3d12, `rojo-tests` passes and `rojo-renderer` matches
@@ -428,11 +451,11 @@ cmake --build build/android
   crash or hang. On Windows (D3D12, Ninja
   Release) 215 of 215 `rojo-tests` and 72 of 72 unit tests pass, pictures are unchanged, and a window resized,
   minimised, restored and closed by script ran without errors.
-- The app needs present waits to open a window. RojoRHI v1.4.1 can present without them if the swapchain asks
-  for `LatencyBound::Images` and the device has present fences, a second graphics queue and `PresentMode::Fifo`,
-  but our app does not ask for this, so devices without present waits are still refused and the app exits with a
-  logged reason (not run). RojoRHI v1.4.1's specification says 51 of 252 recent devices report present waits,
-  and that it has presented on one phone chip, the Exynos 2400e.
+- The app needs present waits to open a window. Since v1.4.1, RojoRHI can present without them if the swapchain
+  asks for `LatencyBound::Images` and the device has present fences, a second graphics queue and
+  `PresentMode::Fifo`, but our app does not ask for this, so devices without present waits are still refused and
+  the app exits with a logged reason (not run). RojoRHI v1.5.0's specification says 51 of 252 recent devices
+  report present waits, and that it has presented on one phone chip, the Exynos 2400e.
 - The app answers no events while a scene loads, so a load of more than about 5 s may bring up Android's
   "not responding" dialog.
 - A Debug APK needs `ROJORHI_VULKAN_DEBUG=off`, because no validation layer is packaged. Debug and Release
@@ -465,7 +488,7 @@ cmake --build build/android
   a 32-bit number can count is refused; the current renderer does not check this.
 - Compute raster always sorts with the portable prescan sort, whatever `--sort-method` and
   `--sort-variant` say.
-- The integrated-scan and subgroup sorts use wave operations, which RojoRHI v1.4.2 covers on devices with
+- The integrated-scan and subgroup sorts use wave operations, which RojoRHI covers on devices with
   `Capabilities::waveOps`; on a device without it they are refused with a message and the panel falls back to the
   portable prescan sort. Precompute and compute raster use atomics instead.
 - In precompute, the last workgroup no longer writes the indirect arguments. A separate one-group
