@@ -59,6 +59,21 @@ void Run(const Options &options, std::vector<Model> loaded)
 	const std::string_view adapter = device.capabilities().adapterName;
 	std::cout << "RojoRHI device: " << adapter << ", backend " << backend << " (" << device.capabilities().floorName << ")" << std::endl;
 
+	const SplatSettings &s = options.splats;
+	if (s.ppwPreset != MobilePpwPreset::Ultra || s.foveationEnabled || s.foveationVis ||
+	    s.hdrComputeOutput || s.demoOccluder || s.shLodPixels > 0.0f || s.ellipseTightness != 1.0f)
+	{
+		std::cout << std::format(
+		                 "Mobile PPW: preset {}{}, foveation {}, shLod {:.1f} px, tightness {:.2f}, stop {:.4f}, alphaCull {:.4f}, output {}, occluder {}",
+		                 MobilePpwPresetName(s.ppwPreset),
+		                 s.ppwPreset == MobilePpwPreset::AutoBudget ? std::format(" (target {:.2f} ms)", s.targetFrameMs) : "",
+		                 s.foveationEnabled ? std::format("({:.2f},{:.2f}){}", s.foveaInnerRadius, s.foveaOuterRadius, s.foveationVis ? "+vis" : "") : "off",
+		                 s.shLodPixels, s.ellipseTightness, s.transmittanceStop, s.alphaCullThreshold,
+		                 s.hdrComputeOutput ? "HDR-RGBA16F" : "SDR-RGBA8",
+		                 s.demoOccluder ? "on" : "off")
+		          << std::endl;
+	}
+
 	Result<SceneModels> created = SceneModels::Create(device, std::move(loaded));
 	if (!created)
 	{

@@ -90,6 +90,38 @@ float3 scaleRegGrad(float3 logScale, float weight)
     return weight * s;
 }
 
+// 2DGS-inspired flat-surfel L1 shortest-axis scale regularization gradient w.r.t. logScale:
+// L_flat = flatWeight * min(s.x, s.y, s.z) where s = exp(clamp(logScale, -12, 10)).
+// Applies gradient flatWeight * s[k*] ONLY on k* = argmin(s.x, s.y, s.z), gated by min(s) > flatMinScale
+// to prevent degenerate collapse to -inf / NaN.
+float3 flatScaleRegGrad(float3 logScale, float flatWeight, float flatMinScale)
+{
+    if (flatWeight <= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 s = exp(clamp(logScale, float3(-12.0), float3(10.0)));
+    float sMin = min(s.x, min(s.y, s.z));
+    if (sMin <= flatMinScale)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 gFlat = float3(0.0, 0.0, 0.0);
+    if (s.x <= s.y && s.x <= s.z)
+    {
+        gFlat.x = flatWeight * s.x;
+    }
+    else if (s.y <= s.z)
+    {
+        gFlat.y = flatWeight * s.y;
+    }
+    else
+    {
+        gFlat.z = flatWeight * s.z;
+    }
+    return gFlat;
+}
+
 // Safe unit quaternion re-normalization (x, y, z, w) with identity fallback on degenerate/non-finite input.
 float4 normalizeQuatSafe(float4 q)
 {

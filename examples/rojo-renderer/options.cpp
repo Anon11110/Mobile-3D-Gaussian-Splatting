@@ -98,6 +98,66 @@ std::optional<RadixSorter::ShaderVariant> ParseSortVariant(std::string_view text
 	return std::nullopt;
 }
 
+std::optional<MobilePpwPreset> ParsePpwPreset(std::string_view text)
+{
+	if (text == "ultra")
+	{
+		return MobilePpwPreset::Ultra;
+	}
+	if (text == "balanced")
+	{
+		return MobilePpwPreset::Balanced;
+	}
+	if (text == "eco")
+	{
+		return MobilePpwPreset::Eco;
+	}
+	if (text == "max-ppw")
+	{
+		return MobilePpwPreset::MaxPpw;
+	}
+	if (text == "auto")
+	{
+		return MobilePpwPreset::AutoBudget;
+	}
+	return std::nullopt;
+}
+
+void ApplyPresetTuning(SplatSettings &splats, MobilePpwPreset preset)
+{
+	const MobilePpwTuning tuning = TuningForPreset(preset);
+	splats.foveationEnabled      = tuning.foveationEnabled;
+	if (tuning.foveationEnabled)
+	{
+		splats.foveaInnerRadius = tuning.foveaInnerRadius;
+		splats.foveaOuterRadius = tuning.foveaOuterRadius;
+	}
+	splats.shLodPixels        = tuning.shLodPixels;
+	splats.ellipseTightness   = tuning.ellipseTightness;
+	splats.transmittanceStop  = tuning.transmittanceStop;
+	splats.alphaCullThreshold = tuning.alphaCullThreshold;
+}
+
+bool ParseFoveation(std::string_view text, Options &options)
+{
+	const size_t comma = text.find(',');
+	if (comma == std::string_view::npos || text.find(',', comma + 1) != std::string_view::npos)
+	{
+		return false;
+	}
+	const std::optional<float> inner = ParseNumber(std::string(text.substr(0, comma)));
+	const std::optional<float> outer = ParseNumber(std::string(text.substr(comma + 1)));
+	if (!inner || !outer || *inner < 0.0f || *outer <= *inner || *outer > 2.5f)
+	{
+		return false;
+	}
+	options.splats.foveationEnabled = true;
+	options.splats.foveaInnerRadius = *inner;
+	options.splats.foveaOuterRadius = *outer;
+	options.splats.ppwPreset        = MobilePpwPreset::Custom;
+	return true;
+}
+
 bool ParseCamera(std::string_view text, Options &options)
 {
 	std::array<float, 6> values{};
@@ -177,9 +237,35 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 			options.noUi = true;
 			continue;
 		}
+		if (name == "--no-foveation")
+		{
+			options.splats.foveationEnabled = false;
+			if (options.splats.ppwPreset != MobilePpwPreset::Ultra)
+			{
+				options.splats.ppwPreset = MobilePpwPreset::Custom;
+			}
+			continue;
+		}
+		if (name == "--foveation-vis")
+		{
+			options.splats.foveationVis = true;
+			continue;
+		}
+		if (name == "--hdr-compute-output")
+		{
+			options.splats.hdrComputeOutput = true;
+			continue;
+		}
+		if (name == "--demo-occluder")
+		{
+			options.splats.demoOccluder = true;
+			continue;
+		}
 		if (name != "--scene" && name != "--camera" && name != "--size" && name != "--frames" && name != "--capture" &&
-		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold" && name != "--sh-lod-px" && name != "--sort" && name != "--sort-method" &&
-		    name != "--sort-variant")
+		    name != "--technique" && name != "--chunks" && name != "--saturation-threshold" && name != "--sh-lod-px" &&
+		    name != "--ppw-preset" && name != "--target-ms" && name != "--foveation" && name != "--ellipse-tightness" &&
+		    name != "--stop-transmittance" && name != "--alpha-cull" &&
+		    name != "--sort" && name != "--sort-method" && name != "--sort-variant")
 		{
 			return std::unexpected(std::format("unknown option {}", name));
 		}
@@ -251,7 +337,71 @@ std::expected<Options, std::string> ParseOptions(std::span<const char *const> ar
 		{
 			const std::optional<float> pixels = ParseNumber(std::string(value));
 			valid                             = pixels && *pixels >= 0.0f && *pixels <= 64.0f;
-			options.splats.shLodPixels        = pixels.value_or(0.0f);
+			if (valid)
+			{
+				options.splats.shLodPixels = *pixels;
+				if (*pixels > 0.0f || options.splats.ppwPreset != MobilePpwPreset::Ultra)
+				{
+					options.splats.ppwPreset = MobilePpwPreset::Custom;
+				}
+			}
+		}
+		else if (name == "--ppw-preset")
+		{
+			const std::optional<MobilePpwPreset> preset = ParsePpwPreset(value);
+			valid                                       = preset.has_value();
+			if (valid)
+			{
+				options.splats.ppwPreset = *preset;
+				if (*preset != MobilePpwPreset::AutoBudget)
+				{
+					ApplyPresetTuning(options.splats, *preset);
+				}
+			}
+		}
+		else if (name == "--target-ms")
+		{
+			const std::optional<float> targetMs = ParseNumber(std::string(value));
+			valid                               = targetMs && *targetMs >= 0.5f && *targetMs <= 1000.0f;
+			if (valid)
+			{
+				options.splats.targetFrameMs = *targetMs;
+				options.splats.ppwPreset     = MobilePpwPreset::AutoBudget;
+			}
+		}
+		else if (name == "--foveation")
+		{
+			valid = ParseFoveation(value, options);
+		}
+		else if (name == "--ellipse-tightness")
+		{
+			const std::optional<float> tightness = ParseNumber(std::string(value));
+			valid                                = tightness && *tightness >= 0.2f && *tightness <= 2.0f;
+			if (valid)
+			{
+				options.splats.ellipseTightness = *tightness;
+				options.splats.ppwPreset        = MobilePpwPreset::Custom;
+			}
+		}
+		else if (name == "--stop-transmittance")
+		{
+			const std::optional<float> stop = ParseNumber(std::string(value));
+			valid                           = stop && *stop >= 0.0001f && *stop <= 0.5f;
+			if (valid)
+			{
+				options.splats.transmittanceStop = *stop;
+				options.splats.ppwPreset         = MobilePpwPreset::Custom;
+			}
+		}
+		else if (name == "--alpha-cull")
+		{
+			const std::optional<float> alpha = ParseNumber(std::string(value));
+			valid                            = alpha && *alpha >= 0.0001f && *alpha <= 0.5f;
+			if (valid)
+			{
+				options.splats.alphaCullThreshold = *alpha;
+				options.splats.ppwPreset          = MobilePpwPreset::Custom;
+			}
 		}
 		else
 		{

@@ -22,9 +22,13 @@ const char *ThermalStateName(ThermalState state)
 }
 
 #if !defined(__APPLE__)
+// Cross-platform fallback stub for Windows/Android when non-root GPU telemetry is unavailable.
 GpuTelemetrySample SampleGpuTelemetry()
 {
-	return {};
+	GpuTelemetrySample sample{};
+	sample.thermalState = ThermalState::Unknown;
+	sample.available    = false;
+	return sample;
 }
 #endif
 

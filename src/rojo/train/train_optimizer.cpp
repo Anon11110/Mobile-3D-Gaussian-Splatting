@@ -186,12 +186,19 @@ TrainStepParams TrainOptimizer::BuildStepParams(const TrainConfig &config, uint3
 	p.opacityRegWeight = h.opacityRegWeight + lateOpacityReg;
 	// Only apply scale regularization during the active densification phase (off during final polish, matching InstantGS).
 	p.scaleRegWeight = (step <= sched.densifyStop) ? h.scaleRegWeight : 0.0f;
-	p.compactBoxMult = (h.compactBoxMult > 0.0f) ? h.compactBoxMult : 1.0f;
-	p.minLogScale    = -12.0f;
-	p.maxLogScale    = std::log(std::max(extent * 2.0f, 0.25f));
-	p.skipAdam       = false;
-	p.accumDensify   = inDensify;
-	p.enableReg      = (p.opacityRegWeight > 0.0f) || (p.scaleRegWeight > 0.0f);
+	// 2DGS flat-surfel shortest-axis L1 regularizer: active only in the final (1 - flatScaleStartFraction) of steps
+	// (default final 50%) with scale floor 5e-4 * sceneExtent to avoid degenerate collapse.
+	const double   flatFrac      = std::clamp(static_cast<double>(h.flatScaleStartFraction), 0.0, 1.0);
+	const uint32_t flatStartStep = static_cast<uint32_t>(std::lround(static_cast<double>(std::max(config.totalSteps, 1u)) * flatFrac));
+	const bool     flatActive    = (h.flatScaleRegWeight > 0.0f) && (step >= flatStartStep);
+	p.flatScaleRegWeight         = flatActive ? h.flatScaleRegWeight : 0.0f;
+	p.flatScaleMin               = flatActive ? (5e-4f * extent) : 0.0f;
+	p.compactBoxMult             = (h.compactBoxMult > 0.0f) ? h.compactBoxMult : 1.0f;
+	p.minLogScale                = -12.0f;
+	p.maxLogScale                = std::log(std::max(extent * 2.0f, 0.25f));
+	p.skipAdam                   = false;
+	p.accumDensify               = inDensify;
+	p.enableReg                  = (p.opacityRegWeight > 0.0f) || (p.scaleRegWeight > 0.0f) || (p.flatScaleRegWeight > 0.0f);
 
 	if (sched.resStep1 > 0 && step < sched.resStep1)
 	{

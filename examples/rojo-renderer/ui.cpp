@@ -7,6 +7,7 @@
 #include <array>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <msplat/core/profiling/gpu_telemetry.h>
 #if !defined(__ANDROID__)
 #	include <imgui_impl_glfw.h>
 #endif
@@ -94,10 +95,150 @@ void BuildSortChoice(SplatSettings &settings, bool waveOps)
 	ImGui::Checkbox("Async Compute", &settings.asyncCompute);
 }
 
+void ApplyUiPresetTuning(SplatSettings &settings, MobilePpwPreset preset)
+{
+	const MobilePpwTuning tuning = TuningForPreset(preset);
+	settings.foveationEnabled    = tuning.foveationEnabled;
+	if (tuning.foveationEnabled)
+	{
+		settings.foveaInnerRadius = tuning.foveaInnerRadius;
+		settings.foveaOuterRadius = tuning.foveaOuterRadius;
+	}
+	settings.shLodPixels        = tuning.shLodPixels;
+	settings.ellipseTightness   = tuning.ellipseTightness;
+	settings.transmittanceStop  = tuning.transmittanceStop;
+	settings.alphaCullThreshold = tuning.alphaCullThreshold;
+}
+
+void BuildMobilePpwSection(SplatSettings &settings, const MobilePpwMetrics &ppwMetrics, float scale)
+{
+	if (!ImGui::CollapsingHeader("Mobile PPW"))
+	{
+		return;
+	}
+
+	constexpr std::array<MobilePpwPreset, 6> kPresets{
+	    MobilePpwPreset::Custom,
+	    MobilePpwPreset::Ultra,
+	    MobilePpwPreset::Balanced,
+	    MobilePpwPreset::Eco,
+	    MobilePpwPreset::MaxPpw,
+	    MobilePpwPreset::AutoBudget,
+	};
+
+	ImGui::SetNextItemWidth(180.0f * scale);
+	if (ImGui::BeginCombo("PPW preset", MobilePpwPresetName(settings.ppwPreset)))
+	{
+		for (MobilePpwPreset candidate : kPresets)
+		{
+			const bool selected = (settings.ppwPreset == candidate);
+			if (ImGui::Selectable(MobilePpwPresetName(candidate), selected))
+			{
+				settings.ppwPreset = candidate;
+				if (candidate != MobilePpwPreset::Custom && candidate != MobilePpwPreset::AutoBudget)
+				{
+					ApplyUiPresetTuning(settings, candidate);
+				}
+			}
+			if (selected)
+			{
+				ImGui::SetItemDefaultFocus();
+			}
+		}
+		ImGui::EndCombo();
+	}
+
+	if (settings.ppwPreset == MobilePpwPreset::AutoBudget)
+	{
+		ImGui::SetNextItemWidth(180.0f * scale);
+		ImGui::SliderFloat("Target ms", &settings.targetFrameMs, 2.0f, 33.33f, "%.2f ms", ImGuiSliderFlags_AlwaysClamp);
+	}
+
+	bool manualEdit = false;
+	manualEdit |= ImGui::Checkbox("Foveated 32x16 shading", &settings.foveationEnabled);
+	if (settings.foveationEnabled)
+	{
+		ImGui::Indent();
+		ImGui::SetNextItemWidth(160.0f * scale);
+		if (ImGui::SliderFloat("Fovea inner r", &settings.foveaInnerRadius, 0.05f, 1.25f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			settings.foveaOuterRadius = std::max(settings.foveaOuterRadius, settings.foveaInnerRadius + 0.05f);
+			manualEdit                = true;
+		}
+		ImGui::SetNextItemWidth(160.0f * scale);
+		if (ImGui::SliderFloat("Fovea outer r", &settings.foveaOuterRadius, 0.10f, 1.60f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			settings.foveaInnerRadius = std::min(settings.foveaInnerRadius, settings.foveaOuterRadius - 0.05f);
+			manualEdit                = true;
+		}
+		ImGui::Checkbox("Foveation ring overlay", &settings.foveationVis);
+		ImGui::Unindent();
+	}
+
+	ImGui::SetNextItemWidth(180.0f * scale);
+	manualEdit |= ImGui::SliderFloat("Ellipse tightness", &settings.ellipseTightness, 0.35f, 1.25f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SetNextItemWidth(180.0f * scale);
+	manualEdit |= ImGui::SliderFloat("Stop transmittance", &settings.transmittanceStop, 1.0f / 255.0f, 0.10f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SetNextItemWidth(180.0f * scale);
+	manualEdit |= ImGui::SliderFloat("Alpha cull", &settings.alphaCullThreshold, 1.0f / 255.0f, 0.05f, "%.4f", ImGuiSliderFlags_AlwaysClamp);
+	if (manualEdit)
+	{
+		settings.ppwPreset = MobilePpwPreset::Custom;
+	}
+
+	ImGui::Checkbox("HDR RGBA16F compute output", &settings.hdrComputeOutput);
+	ImGui::Checkbox("Demo AR depth occluder", &settings.demoOccluder);
+	ImGui::Checkbox("TBDR single-pass transmittance", &settings.tbdrSinglePass);
+
+	if (ppwMetrics.valid)
+	{
+		const ComputeRasterStats &s = ppwMetrics.stats;
+		ImGui::Separator();
+		ImGui::Text("Active pairs: %u (%u-pass, %u B/px)", s.activePairs, s.sortPasses, s.outputBpp);
+		ImGui::Text("Splats: %u vis / %u SH / %u occ", s.visibleSplats, s.shEvalSplats, s.occludedSplats);
+		ImGui::Text("Tiles 1x1/2x1/2x2: %u / %u / %u", s.foveatedTiles[0], s.foveatedTiles[1], s.foveatedTiles[2]);
+		ImGui::Text("DRAM: %.1f..%.1f MB/f (nom %.1f)", ppwMetrics.totalDramMinMb, ppwMetrics.totalDramMaxMb, ppwMetrics.totalDramNominalMb);
+		ImGui::Text("DRAM energy: %.2f mJ/f (12 pJ/bit)", ppwMetrics.dramEnergyNominalMj);
+		if (ppwMetrics.gpuMs > 0.0)
+		{
+			ImGui::Text("Modelled A18 Pro: %.2f mJ/f | %.1f FPS/W", ppwMetrics.a18ProTotalMj, ppwMetrics.a18ProFpsPerWatt);
+			ImGui::Text("Modelled SD 8 Elite: %.2f mJ/f | %.1f FPS/W", ppwMetrics.sd8EliteTotalMj, ppwMetrics.sd8EliteFpsPerWatt);
+		}
+	}
+	else
+	{
+		ImGui::TextDisabled("Select Compute for live DRAM & PPW counters");
+	}
+
+	const profiling::GpuTelemetrySample telemetry =
+	    ppwMetrics.telemetry.available ? ppwMetrics.telemetry : profiling::SampleGpuTelemetry();
+	if (telemetry.available)
+	{
+		constexpr double kMiB = 1024.0 * 1024.0;
+		ImGui::Separator();
+		ImGui::Text("Thermal: %s", profiling::ThermalStateName(telemetry.thermalState));
+		if (telemetry.deviceUtilizationPct >= 0.0f)
+		{
+			ImGui::Text("GPU Util: %.0f%% (R %.0f%% / T %.0f%%)",
+			            telemetry.deviceUtilizationPct,
+			            std::max(0.0f, telemetry.rendererUtilizationPct),
+			            std::max(0.0f, telemetry.tilerUtilizationPct));
+		}
+		if (!telemetry.gpuModel.empty())
+		{
+			ImGui::Text("Host GPU: %s (%uc)", telemetry.gpuModel.c_str(), telemetry.gpuCoreCount);
+		}
+		ImGui::Text("TBDR PB: %.1f MB | Tiled: %.1f MB | Splits: %llu",
+		            static_cast<double>(telemetry.allocatedPbBytes) / kMiB,
+		            static_cast<double>(telemetry.tiledSceneBytes) / kMiB,
+		            static_cast<unsigned long long>(telemetry.splitSceneCount));
+	}
+}
+
 // Returns true when "Reset camera" was pressed. `measured` is whether ImGui's frame times are real ones. With
 // `touch`, the panel starts collapsed and cannot be closed, and its size is clamped to the display; `resized` places
 // and sizes it again. A `scale` above 1 is that of the fonts and sizes, which ImGui's style has grown by.
-bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const app::Camera &camera, Extent2D framebuffer, bool measured, bool touch, bool resized, float scale,
+bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const MobilePpwMetrics &ppwMetrics, const app::Camera &camera, Extent2D framebuffer, bool measured, bool touch, bool resized, float scale,
                 bool canResetCamera, SplatSettings &settings, bool &visible, SceneModels *models)
 {
 	bool            reset   = false;
@@ -197,7 +338,11 @@ bool BuildPanel(const UiInfo &info, const std::vector<TimeLine> &timings, const 
 			            static_cast<double>(gpu.computeRasterBytes) / kMiB);
 		}
 		ImGui::SetNextItemWidth(180.0f * scale);
-		ImGui::SliderFloat("SH LOD px", &settings.shLodPixels, 0.0f, 8.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+		if (ImGui::SliderFloat("SH LOD px", &settings.shLodPixels, 0.0f, 12.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			settings.ppwPreset = MobilePpwPreset::Custom;
+		}
+		BuildMobilePpwSection(settings, ppwMetrics, scale);
 	}
 	ImGui::End();
 	return reset;
@@ -308,7 +453,7 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	const bool   fits    = display.x >= kMinDisplay && display.y >= kMinDisplay;
 	const bool   built   = m_visible && fits;
 	const bool   resized = m_touch && (display.x != static_cast<float>(m_panelDisplay.width) || display.y != static_cast<float>(m_panelDisplay.height));
-	const bool   reset   = built && BuildPanel(m_info, m_timings, camera, framebuffer, m_measured, m_touch, resized, m_scale, canResetCamera, settings, m_visible, models);
+	const bool   reset   = built && BuildPanel(m_info, m_timings, m_ppwMetrics, camera, framebuffer, m_measured, m_touch, resized, m_scale, canResetCamera, settings, m_visible, models);
 	if (built)
 	{
 		m_panelDisplay = framebuffer;
@@ -321,13 +466,13 @@ bool Ui::Prepare(CommandList &list)
 {
 	ImDrawData *drawData = ImGui::GetDrawData();
 	imgui::prepare(list, drawData);
-	return drawData != nullptr && drawData->TotalVtxCount > 0;
+	return drawData != nullptr && drawData->TotalVtxCount > 0 && drawData->DisplaySize.x > 0.0f && drawData->DisplaySize.y > 0.0f;
 }
 
 void Ui::RenderInPass(CommandList &list)
 {
 	ImDrawData *drawData = ImGui::GetDrawData();
-	if (drawData == nullptr || drawData->TotalVtxCount == 0)
+	if (drawData == nullptr || drawData->TotalVtxCount == 0 || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f)
 	{
 		return;
 	}

@@ -315,6 +315,14 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
         rojoRHI::store<float4>(root.densifyStats, splatIndex, stats);
     }
 
+    // 7b. Optional regularization gradients (opacity entropy, isotropic scale, and 2DGS flat-surfel shortest-axis L1).
+    if ((root.flags & TRAIN_BWD_FLAG_ENABLE_REG) != 0u)
+    {
+        dL_dopacityLogit += opacityEntropyRegGrad(opacityLogit, root.opacityRegWeight);
+        dL_dlogScale     += scaleRegGrad(logScRaw.xyz, root.scaleRegWeight);
+        dL_dlogScale     += flatScaleRegGrad(logScRaw.xyz, root.flatScaleRegWeight, root.flatScaleMin);
+    }
+
     // 8. Optional raw analytical gradient dump (used by finite-difference unit tests).
     if (dumpGrads)
     {
@@ -336,12 +344,6 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
     // 9. Fused sparse FP16 (m, sqrt(v)) Adam update with vectorized 3 x uint4 adamGeom & 3/6/12 x float4 shRest.
     if ((root.flags & TRAIN_BWD_FLAG_SKIP_ADAM) == 0u)
     {
-        if ((root.flags & TRAIN_BWD_FLAG_ENABLE_REG) != 0u)
-        {
-            dL_dopacityLogit += opacityEntropyRegGrad(opacityLogit, root.opacityRegWeight);
-            dL_dlogScale     += scaleRegGrad(logScRaw.xyz, root.scaleRegWeight);
-        }
-
         uint geomBase4 = splatIndex * 3u;
         uint4 ag0 = rojoRHI::load<uint4>(root.adamGeom, geomBase4 + 0u);
         uint4 ag1 = rojoRHI::load<uint4>(root.adamGeom, geomBase4 + 1u);

@@ -42,6 +42,7 @@ struct CliOptions
 	float                 gradThresh     = -1.0f;        // < 0 uses TrainHyperParams default
 	float                 compactBox     = -1.0f;        // < 0 uses TrainHyperParams default
 	float                 lateEntropyReg = -1.0f;        // < 0 uses TrainHyperParams default
+	float                 flatReg        = -1.0f;        // < 0 uses TrainHyperParams default (0.0)
 	bool                  hasOrbitTarget = false;
 	float                 orbitTarget[3] = {0.0f, 0.0f, 0.0f};
 	float                 orbitRadius    = 0.0f;
@@ -79,6 +80,7 @@ void PrintUsage()
 	    << "  --grad-thresh <F>      Override densification gradient threshold (default: 0.001)\n"
 	    << "  --compact-box <F>      Override training ellipse-vs-tile box multiplier (default: 0.75)\n"
 	    << "  --late-entropy-reg <F> Override late binary-entropy opacity reg weight (default: 0.002)\n"
+	    << "  --flat-reg <F>         2DGS flat-surfel shortest-axis L1 scale reg weight (default: 0.0, final 50% steps)\n"
 	    << "  --eval-every <N>       Run holdout evaluation every N steps (default: 250, 0 disables)\n"
 	    << "  --seed <N>             PRNG seed (default: 42)\n"
 	    << "  --no-densify           Disable adaptive densification and pruning\n"
@@ -274,6 +276,14 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 			if (!next(val) || !ParseFloat(val, opts.lateEntropyReg) || !std::isfinite(opts.lateEntropyReg) || opts.lateEntropyReg < 0.0f)
 			{
 				err = "invalid --late-entropy-reg value (expected >= 0)";
+				return false;
+			}
+		}
+		else if (arg == "--flat-reg")
+		{
+			if (!next(val) || !ParseFloat(val, opts.flatReg) || !std::isfinite(opts.flatReg) || opts.flatReg < 0.0f)
+			{
+				err = "invalid --flat-reg value (expected >= 0)";
 				return false;
 			}
 		}
@@ -522,6 +532,10 @@ int main(int argc, char *argv[])
 	if (opts.lateEntropyReg >= 0.0f)
 	{
 		cfg.hyper.lateOpacityRegWeight = opts.lateEntropyReg;
+	}
+	if (opts.flatReg >= 0.0f)
+	{
+		cfg.hyper.flatScaleRegWeight = opts.flatReg;
 	}
 	cfg.hyper.enableMortonReorder = opts.morton ? 1u : 0u;
 

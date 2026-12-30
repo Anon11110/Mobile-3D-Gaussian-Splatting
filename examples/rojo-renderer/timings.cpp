@@ -274,10 +274,74 @@ double FrameTimings::MedianTotalGpuMs() const
 	return totals.empty() ? m_lastGpuMs : Median(totals);
 }
 
-// Wave P0 stub — Track P3 implements full Mobile PPW & DRAM/mJ/FPS/W/telemetry report formatting.
-std::string FormatMobilePpw(const MobilePpwMetrics &)
+std::string FormatMobilePpw(const MobilePpwMetrics &m)
 {
-	return {};
+	if (!m.valid && !m.telemetry.available)
+	{
+		return {};
+	}
+
+	std::string out;
+	if (m.valid)
+	{
+		const ComputeRasterStats &s          = m.stats;
+		const char               *outputName = s.outputBpp == 4u ? "RGBA8" : "RGBA16F";
+		out += "Mobile PPW (measured GPU counters + LPDDR5X DRAM @ 12 pJ/bit):\n";
+		out += std::format("  {:<24}{}  (sort {}-pass, output {} {} B/px)\n",
+		                   "ActivePairs", s.activePairs, s.sortPasses, outputName, s.outputBpp);
+		out += std::format("  {:<24}{} / {} / {}  (of {} scene splats)\n",
+		                   "Visible / SH / Occluded", s.visibleSplats, s.shEvalSplats, s.occludedSplats, m.totalSceneSplats);
+		out += std::format("  {:<24}{} / {} / {}  (active {} / total {})\n",
+		                   "Tiles (1x1 / 2x1 / 2x2)",
+		                   s.foveatedTiles[0], s.foveatedTiles[1], s.foveatedTiles[2],
+		                   s.activeTiles, s.totalTiles);
+
+		const std::string hizPart = m.hizDepthMb > 0.0 ? std::format(", hiz {:.1f}", m.hizDepthMb) : std::string{};
+		out += std::format("  {:<24}{:.1f} .. {:.1f} MB  (nom {:.1f} MB: pre {:.1f}, sort {:.1f}, rng {:.1f}, tile {:.1f}..{:.1f}, fb {:.1f}{})\n",
+		                   "DRAM MB/frame",
+		                   m.totalDramMinMb, m.totalDramMaxMb, m.totalDramNominalMb,
+		                   m.precomputeMb, m.sortMb, m.rangesScheduleMb,
+		                   m.tileRasterMinMb, m.tileRasterMaxMb, m.framebufferCompositeMb, hizPart);
+		out += std::format("  {:<24}{:.2f} .. {:.2f} mJ/f  (nom {:.2f} mJ/f)\n",
+		                   "DRAM Energy",
+		                   m.dramEnergyMinMj, m.dramEnergyMaxMj, m.dramEnergyNominalMj);
+
+		if (m.gpuMs > 0.0)
+		{
+			out += std::format("  {:<24}{:.2f} mJ/f  |  {:.1f} FPS/W  (Modelled: {:.1f}W GPU + DRAM @ {:.2f} ms)\n",
+			                   "Modelled A18 Pro PPW",
+			                   m.a18ProTotalMj, m.a18ProFpsPerWatt,
+			                   kProfileAppleA18Pro.dynamicPowerWatts, m.gpuMs);
+			out += std::format("  {:<24}{:.2f} mJ/f  |  {:.1f} FPS/W  (Modelled: {:.1f}W SoC + DRAM @ {:.2f} ms)\n",
+			                   "Modelled SD 8 Elite PPW",
+			                   m.sd8EliteTotalMj, m.sd8EliteFpsPerWatt,
+			                   kProfileSnapdragon8Elite.dynamicPowerWatts, m.gpuMs);
+		}
+	}
+
+	if (m.telemetry.available)
+	{
+		const profiling::GpuTelemetrySample &t       = m.telemetry;
+		constexpr double                     kMiB    = 1024.0 * 1024.0;
+		const std::string                    gpuStr  = !t.gpuModel.empty() ?
+		                                                   (t.gpuCoreCount > 0 ? std::format("{} ({}c)", t.gpuModel, t.gpuCoreCount) : t.gpuModel) :
+		                                                   std::string("Host GPU");
+		const std::string                    utilStr = t.deviceUtilizationPct >= 0.0f ?
+		                                                   std::format("{:.0f}% (R {:.0f}% / T {:.0f}%)",
+		                                                               t.deviceUtilizationPct,
+		                                                               std::max(0.0f, t.rendererUtilizationPct),
+		                                                               std::max(0.0f, t.tilerUtilizationPct)) :
+		                                                   std::string("N/A");
+		out += std::format("  {:<24}{} | Thermal: {} | GPU Util: {} | PB {:.1f} MB | Tiled {:.1f} MB | SplitSceneCount: {}\n",
+		                   "Host Telemetry",
+		                   gpuStr,
+		                   profiling::ThermalStateName(t.thermalState),
+		                   utilStr,
+		                   static_cast<double>(t.allocatedPbBytes) / kMiB,
+		                   static_cast<double>(t.tiledSceneBytes) / kMiB,
+		                   t.splitSceneCount);
+	}
+	return out;
 }
 
 }        // namespace msplat::rojo::renderer

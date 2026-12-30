@@ -442,20 +442,22 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 	const uint32_t    depthBits  = tileCount <= 64u ? 10u : (tileCount <= 4096u ? 12u : (tileCount <= 65536u ? 16u : (32u - TileBitsForCount(tileCount))));
 
 	// Zero LRs & disable reg/densify so Adam runs full ALU/memory traffic without modifying trained parameters.
-	TrainStepParams stepParams  = TrainOptimizer::BuildStepParams(m_config, m_step > 0u ? m_step : 1u, m_dataset.sceneExtent, m_dataset.bgColor);
-	stepParams.mipLevel         = 0u;
-	stepParams.lrPos            = 0.0f;
-	stepParams.lrOpacity        = 0.0f;
-	stepParams.lrScale          = 0.0f;
-	stepParams.lrQuat           = 0.0f;
-	stepParams.lrShDC           = 0.0f;
-	stepParams.lrShRest         = 0.0f;
-	stepParams.opacityRegWeight = 0.0f;
-	stepParams.scaleRegWeight   = 0.0f;
-	stepParams.skipAdam         = false;
-	stepParams.accumDensify     = false;
-	stepParams.enableReg        = false;
-	stepParams.emitScopes       = true;
+	TrainStepParams stepParams    = TrainOptimizer::BuildStepParams(m_config, m_step > 0u ? m_step : 1u, m_dataset.sceneExtent, m_dataset.bgColor);
+	stepParams.mipLevel           = 0u;
+	stepParams.lrPos              = 0.0f;
+	stepParams.lrOpacity          = 0.0f;
+	stepParams.lrScale            = 0.0f;
+	stepParams.lrQuat             = 0.0f;
+	stepParams.lrShDC             = 0.0f;
+	stepParams.lrShRest           = 0.0f;
+	stepParams.opacityRegWeight   = 0.0f;
+	stepParams.scaleRegWeight     = 0.0f;
+	stepParams.flatScaleRegWeight = 0.0f;
+	stepParams.flatScaleMin       = 0.0f;
+	stepParams.skipAdam           = false;
+	stepParams.accumDensify       = false;
+	stepParams.enableReg          = false;
+	stepParams.emitScopes         = true;
 
 	const TrainForwardParams fwdParams  = TrainOptimizer::BuildForwardParams(stepParams);
 	const TrainLossParams    lossParams = TrainOptimizer::BuildLossParams(m_config);
@@ -753,41 +755,43 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 	timings.backwardStepMs = runPhase("profile backward step", [&](CommandList &list) {
 		list.barrier(std::array{kComputeToCompute});
 		TrainBackwardStepRoot stepRoot{
-		    .posOpacity        = device.address(m_buffers.PosOpacity()),
-		    .logScale          = device.address(m_buffers.LogScale()),
-		    .quat              = device.address(m_buffers.Quat()),
-		    .shDC              = device.address(m_buffers.ShDC()),
-		    .shRest            = device.address(m_buffers.ShRest()),
-		    .gaussians         = device.address(m_buffers.Gaussians()),
-		    .grad2D            = device.address(m_buffers.Grad2D()),
-		    .densifyStats      = device.address(m_buffers.DensifyStats()),
-		    .adamGeom          = device.address(m_buffers.AdamGeom()),
-		    .adamShDC          = device.address(m_buffers.AdamShDC()),
-		    .adamShRest        = device.address(m_buffers.AdamShRest()),
-		    .debugGrads        = Addr{},
-		    .viewport          = {static_cast<float>(w), static_cast<float>(h)},
-		    .focal             = {cam.focal[0], cam.focal[1]},
-		    .splatCount        = splatCount,
-		    .activeShDegree    = std::min(stepParams.activeShDegree, 3u),
-		    .enableSplatFilter = stepParams.enableSplatFilter,
-		    .flags             = 0u,
-		    .invGradScale      = 1.0f / gradScale,
-		    .lrPos             = 0.0f,
-		    .lrOpacity         = 0.0f,
-		    .lrScale           = 0.0f,
-		    .lrQuat            = 0.0f,
-		    .lrShDC            = 0.0f,
-		    .lrShRest          = 0.0f,
-		    .beta1             = stepParams.beta1,
-		    .beta2             = stepParams.beta2,
-		    .eps               = stepParams.eps,
-		    .opacityRegWeight  = 0.0f,
-		    .scaleRegWeight    = 0.0f,
-		    .minLogScale       = stepParams.minLogScale,
-		    .maxLogScale       = stepParams.maxLogScale,
-		    .ndcGradScaleX     = 0.5f * static_cast<float>(w),
-		    .ndcGradScaleY     = 0.5f * static_cast<float>(h),
-		    .globalStep        = stepParams.globalStep};
+		    .posOpacity         = device.address(m_buffers.PosOpacity()),
+		    .logScale           = device.address(m_buffers.LogScale()),
+		    .quat               = device.address(m_buffers.Quat()),
+		    .shDC               = device.address(m_buffers.ShDC()),
+		    .shRest             = device.address(m_buffers.ShRest()),
+		    .gaussians          = device.address(m_buffers.Gaussians()),
+		    .grad2D             = device.address(m_buffers.Grad2D()),
+		    .densifyStats       = device.address(m_buffers.DensifyStats()),
+		    .adamGeom           = device.address(m_buffers.AdamGeom()),
+		    .adamShDC           = device.address(m_buffers.AdamShDC()),
+		    .adamShRest         = device.address(m_buffers.AdamShRest()),
+		    .debugGrads         = Addr{},
+		    .viewport           = {static_cast<float>(w), static_cast<float>(h)},
+		    .focal              = {cam.focal[0], cam.focal[1]},
+		    .splatCount         = splatCount,
+		    .activeShDegree     = std::min(stepParams.activeShDegree, 3u),
+		    .enableSplatFilter  = stepParams.enableSplatFilter,
+		    .flags              = 0u,
+		    .invGradScale       = 1.0f / gradScale,
+		    .lrPos              = 0.0f,
+		    .lrOpacity          = 0.0f,
+		    .lrScale            = 0.0f,
+		    .lrQuat             = 0.0f,
+		    .lrShDC             = 0.0f,
+		    .lrShRest           = 0.0f,
+		    .beta1              = stepParams.beta1,
+		    .beta2              = stepParams.beta2,
+		    .eps                = stepParams.eps,
+		    .opacityRegWeight   = 0.0f,
+		    .scaleRegWeight     = 0.0f,
+		    .minLogScale        = stepParams.minLogScale,
+		    .maxLogScale        = stepParams.maxLogScale,
+		    .ndcGradScaleX      = 0.5f * static_cast<float>(w),
+		    .ndcGradScaleY      = 0.5f * static_cast<float>(h),
+		    .globalStep         = stepParams.globalStep,
+		    .flatScaleRegWeight = 0.0f,
+		    .flatScaleMin       = 0.0f};
 		std::memcpy(stepRoot.view, cam.view, sizeof(stepRoot.view));
 		std::memcpy(stepRoot.cameraPos, cam.cameraPos, sizeof(stepRoot.cameraPos));
 
