@@ -425,3 +425,85 @@ ROJO_TEST(TrainerConvergesOnSyntheticScene)
 	return true;
 #endif
 }
+
+ROJO_TEST(TrainerProfileOneStepPreservesParams)
+{
+#ifdef MSPLAT_ROJO_NULL
+	return true;
+#else
+	msplat::rojo::test::TestDevice testDevice;
+	ROJO_ASSERT(testDevice.valid);
+	rojoRHI::Device &device = testDevice.device;
+
+	const auto src = MakeSyntheticSplats(96, 45);
+
+	msplat::rojo::train::SyntheticDatasetConfig dsCfg{};
+	dsCfg.width          = 128;
+	dsCfg.height         = 72;
+	dsCfg.numViews       = 8;
+	dsCfg.evalEvery      = 4;
+	dsCfg.initPointCount = 64;
+	dsCfg.initJitter     = 0.03f;
+	dsCfg.seed           = 303;
+
+	auto dsRes = msplat::rojo::train::SyntheticDataset::Create(device, src, dsCfg);
+	ROJO_ASSERT(dsRes.has_value());
+	auto dataset = std::move(*dsRes);
+
+	msplat::rojo::train::TrainConfig trainCfg{};
+	trainCfg.maxSplats                  = 512;
+	trainCfg.totalSteps                 = 100;
+	trainCfg.stepsPerBatch              = 8;
+	trainCfg.seed                       = 303;
+	trainCfg.hyper.shDegreeMax          = 2;
+	trainCfg.hyper.enableDensify        = false;
+	trainCfg.hyper.enableProgressiveRes = false;
+
+	auto trainerRes = msplat::rojo::train::Trainer::Create(device, trainCfg, dataset.InitData(), dataset.AsDatasetView());
+	ROJO_ASSERT(trainerRes.has_value());
+	auto trainer = std::move(*trainerRes);
+
+	auto runRes = trainer.RunSteps(device, 4);
+	ROJO_ASSERT(runRes.has_value());
+	const uint32_t stepBefore   = trainer.CurrentStep();
+	auto           paramsBefore = trainer.ExtractSplats(device);
+	ROJO_ASSERT(paramsBefore.has_value());
+
+	auto profRes = trainer.ProfileOneStep(device, 0);
+	ROJO_ASSERT(profRes.has_value());
+	const auto &t = *profRes;
+
+	std::cout << "  [TrainerProfileOneStep] total=" << t.totalMs << " ms"
+	          << " pre=" << t.preprocessMs << " sort=" << t.sortMs << " rng=" << t.tileRangesMs
+	          << " fwd=" << t.forwardMs << " loss=" << t.lossMs
+	          << " bwdT=" << t.backwardTileMs << " bwdS=" << t.backwardStepMs
+	          << " pairs=" << t.activePairs << " tiles=" << t.activeTiles << "\n";
+
+	ROJO_ASSERT(t.usingWallClock);
+	ROJO_ASSERT(t.activePairs > 0u);
+	ROJO_ASSERT(t.activeTiles > 0u);
+	ROJO_ASSERT(t.totalMs > 0.0);
+	ROJO_ASSERT(t.preprocessMs >= 0.0 && t.sortMs >= 0.0 && t.tileRangesMs >= 0.0 &&
+	            t.forwardMs >= 0.0 && t.lossMs >= 0.0 && t.backwardTileMs >= 0.0 && t.backwardStepMs >= 0.0);
+
+	ROJO_ASSERT_EQ(stepBefore, trainer.CurrentStep());
+	auto paramsAfter = trainer.ExtractSplats(device);
+	ROJO_ASSERT(paramsAfter.has_value());
+	ROJO_ASSERT_EQ(paramsBefore->count, paramsAfter->count);
+	for (size_t i = 0; i < paramsBefore->posOpacity.size(); ++i)
+	{
+		ROJO_ASSERT(paramsBefore->posOpacity[i] == paramsAfter->posOpacity[i]);
+		ROJO_ASSERT(paramsBefore->logScale[i] == paramsAfter->logScale[i]);
+		ROJO_ASSERT(std::abs(paramsBefore->quat[i] - paramsAfter->quat[i]) < 1e-6f);
+		ROJO_ASSERT(paramsBefore->shDC[i] == paramsAfter->shDC[i]);
+	}
+	for (size_t i = 0; i < paramsBefore->shRest.size(); ++i)
+	{
+		ROJO_ASSERT(paramsBefore->shRest[i] == paramsAfter->shRest[i]);
+	}
+
+	trainer.Destroy(device);
+	dataset.Destroy(device);
+	return true;
+#endif
+}

@@ -1,8 +1,11 @@
 #include "trainer.h"
 
+#include "RojoShaders.h"
+#include "compute_raster.h"
 #include "train_optimizer.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -33,6 +36,50 @@ constexpr GlobalBarrier kComputeToCopy{
     .srcAccess = Access::ShaderWrite,
     .dstStage  = Stage::Copy,
     .dstAccess = Access::CopyRead};
+
+constexpr GlobalBarrier kFillToCompute{
+    .srcStage  = Stage::Copy,
+    .srcAccess = Access::CopyWrite,
+    .dstStage  = Stage::ComputeShader,
+    .dstAccess = Access::ShaderRead | Access::ShaderWrite};
+
+constexpr GlobalBarrier kCountToIndirect{
+    .srcStage  = Stage::ComputeShader,
+    .srcAccess = Access::ShaderWrite,
+    .dstStage  = Stage::ComputeShader | Stage::IndirectArgs,
+    .dstAccess = Access::ShaderRead | Access::ShaderWrite | Access::IndirectArgs};
+
+constexpr GlobalBarrier kBeforeZeroGrad{
+    .srcStage  = Stage::ComputeShader | Stage::Copy,
+    .srcAccess = Access::ShaderWrite | Access::CopyWrite,
+    .dstStage  = Stage::Copy,
+    .dstAccess = Access::CopyWrite};
+
+constexpr GlobalBarrier kBeforeBackwardTile{
+    .srcStage  = Stage::Copy | Stage::ComputeShader,
+    .srcAccess = Access::CopyWrite | Access::ShaderWrite,
+    .dstStage  = Stage::ComputeShader | Stage::IndirectArgs,
+    .dstAccess = Access::ShaderRead | Access::ShaderWrite | Access::IndirectArgs};
+
+ResourceAccess ProfRead(Buffer buffer)
+{
+	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = Access::ShaderRead};
+}
+
+ResourceAccess ProfWrite(Buffer buffer)
+{
+	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = Access::ShaderWrite};
+}
+
+ResourceAccess ProfReadWrite(Buffer buffer)
+{
+	return {.buffer = buffer, .stage = Stage::ComputeShader, .access = Access::ShaderRead | Access::ShaderWrite};
+}
+
+constexpr uint32_t TileBitsForCount(uint32_t tileCount)
+{
+	return tileCount <= 1u ? 1u : static_cast<uint32_t>(std::bit_width(tileCount - 1u));
+}
 
 uint32_t XorShift32(uint32_t &state)
 {
@@ -284,6 +331,21 @@ Result<TrainMetrics> Trainer::RunSteps(Device &device, uint32_t numSteps)
 
 			const uint32_t newCount = m_densify.ReadUpdatedSplatCount(device);
 			m_buffers.SetActiveSplats(std::min(newCount, m_config.maxSplats));
+
+			if (m_config.hyper.enableMortonReorder != 0u &&
+			    m_buffers.ActiveSplats() >= 64u &&
+			    m_buffers.ActiveSplats() <= m_buffers.TileInstanceCapacity())
+			{
+				device.beginFrame();
+				CommandList mortonList = device.acquireCommandList(QueueType::Graphics, "train morton reorder");
+				m_densify.RecordMortonReorder(device, mortonList, m_buffers);
+				mortonList.end();
+				const uint64_t   mortonVal = ++m_fenceValue;
+				const std::array mortonSig{FenceValue{m_fence, mortonVal}};
+				device.queue(QueueType::Graphics).submit(std::array{mortonList}, {}, mortonSig);
+				device.wait({m_fence, mortonVal}, UINT64_MAX);
+				device.endFrame();
+			}
 		}
 
 		metrics.activeSplats = m_buffers.ActiveSplats();
@@ -306,11 +368,13 @@ Result<TrainEvalMetrics> Trainer::Evaluate(Device &device, uint32_t mipLevel)
 	{
 		mip = 0;
 	}
-	const uint32_t w          = m_dataset.mipWidths[mip];
-	const uint32_t h          = m_dataset.mipHeights[mip];
-	const auto     stepParams = TrainOptimizer::BuildStepParams(m_config, m_step, m_dataset.sceneExtent, m_dataset.bgColor);
-	const auto     fwdParams  = TrainOptimizer::BuildForwardParams(stepParams);
-	const auto     lossParams = TrainOptimizer::BuildLossParams(m_config);
+	const uint32_t w           = m_dataset.mipWidths[mip];
+	const uint32_t h           = m_dataset.mipHeights[mip];
+	const auto     stepParams  = TrainOptimizer::BuildStepParams(m_config, m_step, m_dataset.sceneExtent, m_dataset.bgColor);
+	auto           fwdParams   = TrainOptimizer::BuildForwardParams(stepParams);
+	fwdParams.compactBoxMult   = 1.0f;
+	fwdParams.uncappedEllipseT = true;
+	const auto lossParams      = TrainOptimizer::BuildLossParams(m_config);
 
 	double sumPsnr  = 0.0;
 	double sumTotal = 0.0;
@@ -354,9 +418,395 @@ Result<TrainEvalMetrics> Trainer::Evaluate(Device &device, uint32_t mipLevel)
 	return eval;
 }
 
-Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &, uint32_t)
+Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t viewIndex)
 {
-	return std::unexpected(Error{ErrorCategory::Unsupported, "Trainer::ProfileOneStep not yet implemented (Wave T3-C)"});
+	if (m_dataset.trainViews.empty() || m_dataset.gtMipBuffers[0].bits == 0)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, "Trainer::ProfileOneStep: dataset has no train views or mip 0 GT"});
+	}
+
+	const uint32_t w = m_dataset.mipWidths[0];
+	const uint32_t h = m_dataset.mipHeights[0];
+	if (Result<void> resized = m_buffers.ResizeTarget(device, w, h); !resized)
+	{
+		return std::unexpected(resized.error());
+	}
+
+	const TrainView  &view       = m_dataset.trainViews[viewIndex % m_dataset.trainViews.size()];
+	const TrainCamera cam        = view.camera.Scaled(w, h);
+	const uint32_t    splatCount = m_buffers.ActiveSplats();
+	const uint32_t    tilesX     = (w + kTrainTileWidth - 1u) / kTrainTileWidth;
+	const uint32_t    tilesY     = (h + kTrainTileHeight - 1u) / kTrainTileHeight;
+	const uint32_t    tileCount  = tilesX * tilesY;
+	const uint32_t    depthBits  = 32u - TileBitsForCount(tileCount);
+
+	// Zero LRs & disable reg/densify so Adam runs full ALU/memory traffic without modifying trained parameters.
+	TrainStepParams stepParams  = TrainOptimizer::BuildStepParams(m_config, m_step > 0u ? m_step : 1u, m_dataset.sceneExtent, m_dataset.bgColor);
+	stepParams.mipLevel         = 0u;
+	stepParams.lrPos            = 0.0f;
+	stepParams.lrOpacity        = 0.0f;
+	stepParams.lrScale          = 0.0f;
+	stepParams.lrQuat           = 0.0f;
+	stepParams.lrShDC           = 0.0f;
+	stepParams.lrShRest         = 0.0f;
+	stepParams.opacityRegWeight = 0.0f;
+	stepParams.scaleRegWeight   = 0.0f;
+	stepParams.skipAdam         = false;
+	stepParams.accumDensify     = false;
+	stepParams.enableReg        = false;
+	stepParams.emitScopes       = true;
+
+	const TrainForwardParams fwdParams  = TrainOptimizer::BuildForwardParams(stepParams);
+	const TrainLossParams    lossParams = TrainOptimizer::BuildLossParams(m_config);
+
+	const bool useWaveOps = m_backward.UsesWaveOps();
+
+	// Create temporary per-pass pipelines + 16-byte counter readback (zero overhead on RunSteps hot loop).
+	Result<ShaderLibrary> preLib   = device.loadShaderLibrary(embedded::kTrainPreprocessLibrary, "profile preprocess");
+	Result<ShaderLibrary> fwdLib   = device.loadShaderLibrary(embedded::kTrainForwardTileLibrary, "profile forward");
+	Result<ShaderLibrary> schedLib = device.loadShaderLibrary(ComputeRaster::TileScheduleLibrary(), "profile schedule");
+	Result<ShaderLibrary> bwdTLib  = useWaveOps ?
+	                                     device.loadShaderLibrary(embedded::kTrainBackwardTileWaveLibrary, "profile bwd tile wave") :
+	                                     device.loadShaderLibrary(embedded::kTrainBackwardTilePortableLibrary, "profile bwd tile portable");
+	Result<ShaderLibrary> bwdSLib  = device.loadShaderLibrary(embedded::kTrainBackwardStepLibrary, "profile bwd step");
+	Result<Buffer>        rbCounts = device.createBuffer({.size = 16u, .memory = Memory::Readback, .label = "profile counts"});
+
+	auto destroyLibs = [&]() {
+		if (preLib)
+			device.destroy(*preLib);
+		if (fwdLib)
+			device.destroy(*fwdLib);
+		if (schedLib)
+			device.destroy(*schedLib);
+		if (bwdTLib)
+			device.destroy(*bwdTLib);
+		if (bwdSLib)
+			device.destroy(*bwdSLib);
+	};
+
+	if (!preLib || !fwdLib || !schedLib || !bwdTLib || !bwdSLib || !rbCounts)
+	{
+		destroyLibs();
+		if (rbCounts)
+			device.destroy(*rbCounts);
+		return std::unexpected(Error{ErrorCategory::Unsupported, "Trainer::ProfileOneStep: failed to load shader libraries or readback buffer"});
+	}
+
+	Pipeline pPreprocess{}, pWriteArgs{}, pRanges{}, pHist{}, pScan{}, pScatter{}, pClear{}, pFwdTile{}, pBwdTile{}, pBwdStep{};
+	auto     cleanupAll = [&]() {
+		for (Pipeline *p : {&pPreprocess, &pWriteArgs, &pRanges, &pHist, &pScan, &pScatter, &pClear, &pFwdTile, &pBwdTile, &pBwdStep})
+		{
+			if (p->bits != 0)
+			{
+				device.destroy(*p);
+				*p = {};
+			}
+		}
+		destroyLibs();
+		device.destroy(*rbCounts);
+	};
+
+	struct Spec
+	{
+		Pipeline     &dst;
+		ShaderLibrary lib;
+		const char   *entry;
+	};
+	const std::array specs{
+	    Spec{pPreprocess, *preLib, "trainPreprocess"},
+	    Spec{pWriteArgs, *preLib, "trainWriteInstanceArgs"},
+	    Spec{pRanges, *preLib, "trainIdentifyRanges"},
+	    Spec{pHist, *schedLib, "tileHistogram"},
+	    Spec{pScan, *schedLib, "tileScanReverse"},
+	    Spec{pScatter, *schedLib, "tileScatter"},
+	    Spec{pClear, *fwdLib, "trainClearOutput"},
+	    Spec{pFwdTile, *fwdLib, "trainForwardTile"},
+	    Spec{pBwdTile, *bwdTLib, useWaveOps ? "trainBackwardTileWave" : "trainBackwardTilePortable"},
+	    Spec{pBwdStep, *bwdSLib, "trainBackwardStep"},
+	};
+	for (const Spec &s : specs)
+	{
+		Result<Pipeline> created = device.createPipeline(ComputePipelineDesc{.compute = {s.lib, s.entry}, .label = s.entry});
+		if (!created)
+		{
+			cleanupAll();
+			return std::unexpected(created.error());
+		}
+		s.dst = *created;
+	}
+
+	auto runPhase = [&](const char *label, auto &&recordFn) -> double {
+		const auto t0 = std::chrono::steady_clock::now();
+		device.beginFrame();
+		CommandList list = device.acquireCommandList(QueueType::Graphics, label);
+		recordFn(list);
+		list.end();
+		const uint64_t   val = ++m_fenceValue;
+		const std::array sig{FenceValue{m_fence, val}};
+		device.queue(QueueType::Graphics).submit(std::array{list}, {}, sig);
+		device.wait({m_fence, val}, UINT64_MAX);
+		device.endFrame();
+		const auto t1 = std::chrono::steady_clock::now();
+		return std::chrono::duration<double, std::milli>(t1 - t0).count();
+	};
+
+	const Buffer        countBuf = m_buffers.Sorter().Count();
+	TrainPreprocessRoot preRoot{
+	    .posOpacity         = device.address(m_buffers.PosOpacity()),
+	    .logScale           = device.address(m_buffers.LogScale()),
+	    .quat               = device.address(m_buffers.Quat()),
+	    .shDC               = device.address(m_buffers.ShDC()),
+	    .shRest             = device.address(m_buffers.ShRest()),
+	    .gaussians          = device.address(m_buffers.Gaussians()),
+	    .pairs              = device.address(m_buffers.Sorter().Pairs()),
+	    .counter            = device.address(m_buffers.InstanceCounter()),
+	    .splatCount         = splatCount,
+	    .capacity           = m_buffers.TileInstanceCapacity(),
+	    .activeShDegree     = std::min(fwdParams.activeShDegree, 3u),
+	    .depthBits          = depthBits,
+	    .viewport           = {static_cast<float>(w), static_cast<float>(h)},
+	    .focal              = {cam.focal[0], cam.focal[1]},
+	    .tileCount          = {tilesX, tilesY},
+	    .enableSplatFilter  = fwdParams.enableSplatFilter,
+	    .alphaCullThreshold = fwdParams.alphaCullThreshold,
+	    .maxSplatRadius     = fwdParams.maxSplatRadius,
+	    .depthScale         = kTrainDepthScale,
+	    .minLogScale        = fwdParams.minLogScale,
+	    .maxLogScale        = fwdParams.maxLogScale,
+	    .compactBoxMult     = fwdParams.compactBoxMult > 0.0f ? fwdParams.compactBoxMult : 1.0f,
+	    .preFlags           = fwdParams.uncappedEllipseT ? kTrainPreFlagUncappedT : 0u};
+	std::memcpy(preRoot.view, cam.view, sizeof(preRoot.view));
+	std::memcpy(preRoot.projection, cam.projection, sizeof(preRoot.projection));
+	std::memcpy(preRoot.cameraPos, cam.cameraPos, sizeof(preRoot.cameraPos));
+
+	TrainPerPassTimings timings{};
+	timings.usingWallClock = true;
+
+	// 1. Preprocess + writeInstanceArgs + readback activePairs.
+	timings.preprocessMs = runPhase("profile preprocess", [&](CommandList &list) {
+		list.barrier(std::array{kStepToStep});
+		list.fillBuffer(m_buffers.InstanceCounter(), 0, sizeof(uint32_t), 0);
+		list.fillBuffer(m_buffers.TileRanges(), 0, uint64_t(tileCount) * 2 * sizeof(int32_t), 0xFFFFFFFFu);
+		list.fillBuffer(m_buffers.ScheduleHist(), 0, kScheduleBins * sizeof(uint32_t), 0);
+		list.barrier(std::array{kFillToCompute});
+
+		list.setPipeline(pPreprocess);
+		list.pushRoot(preRoot);
+		list.declareAccess(std::array{
+		    ProfRead(m_buffers.PosOpacity()), ProfRead(m_buffers.LogScale()), ProfRead(m_buffers.Quat()),
+		    ProfRead(m_buffers.ShDC()), ProfRead(m_buffers.ShRest()),
+		    ProfWrite(m_buffers.Gaussians()), ProfWrite(m_buffers.Sorter().Pairs()), ProfReadWrite(m_buffers.InstanceCounter())});
+		list.dispatch((std::max(splatCount, 1u) + kTrainGroupSize - 1u) / kTrainGroupSize, 1, 1);
+		list.barrier(std::array{kComputeToCompute});
+
+		list.setPipeline(pWriteArgs);
+		list.pushRoot(TrainInstanceArgsRoot{
+		    .counter  = device.address(m_buffers.InstanceCounter()),
+		    .count    = device.address(countBuf),
+		    .groups   = device.address(m_buffers.InstanceArgs()),
+		    .capacity = m_buffers.TileInstanceCapacity()});
+		list.declareAccess(std::array{ProfRead(m_buffers.InstanceCounter()), ProfWrite(countBuf), ProfWrite(m_buffers.InstanceArgs())});
+		list.dispatch(1, 1, 1);
+		list.barrier(std::array{kComputeToCopy});
+		list.copyBuffer(countBuf, 0, *rbCounts, 0, sizeof(uint32_t));
+	});
+
+	// 2. RadixSort.
+	timings.sortMs = runPhase("profile sort", [&](CommandList &list) {
+		list.barrier(std::array{kCountToIndirect});
+		m_buffers.Sorter().RecordPairs(device, list, 4);
+	});
+
+	const Buffer sortedPairs  = m_buffers.Sorter().SortedPairs();
+	const Buffer sortedSplats = m_buffers.Sorter().ScratchPairs();
+
+	// 3. IdentifyRanges + TileSchedule + readback activeTiles.
+	timings.tileRangesMs = runPhase("profile tile ranges", [&](CommandList &list) {
+		list.barrier(std::array{kCountToIndirect});
+		list.setPipeline(pRanges);
+		list.pushRoot(TrainRangesRoot{
+		    .sortedPairs  = device.address(sortedPairs),
+		    .sortedSplats = device.address(sortedSplats),
+		    .count        = device.address(countBuf),
+		    .ranges       = device.address(m_buffers.TileRanges()),
+		    .tileCount    = tileCount,
+		    .depthBits    = depthBits});
+		list.declareAccess(std::array{ProfRead(sortedPairs), ProfRead(countBuf), ProfWrite(m_buffers.TileRanges()), ProfWrite(sortedSplats)});
+		list.dispatchIndirect(device.address(m_buffers.InstanceArgs()));
+		list.barrier(std::array{kComputeToCompute});
+
+		const TrainTileScheduleRoot schedRoot{
+		    .ranges    = device.address(m_buffers.TileRanges()),
+		    .histogram = device.address(m_buffers.ScheduleHist()),
+		    .tileOrder = device.address(m_buffers.TileOrder()),
+		    .tileArgs  = device.address(m_buffers.TileArgs()),
+		    .tileCount = tileCount};
+		const uint32_t tileGroups = (tileCount + kTrainGroupSize - 1u) / kTrainGroupSize;
+
+		list.setPipeline(pHist);
+		list.pushRoot(schedRoot);
+		list.declareAccess(std::array{ProfRead(m_buffers.TileRanges()), ProfReadWrite(m_buffers.ScheduleHist())});
+		list.dispatch(tileGroups, 1, 1);
+		list.barrier(std::array{kComputeToCompute});
+
+		list.setPipeline(pScan);
+		list.pushRoot(schedRoot);
+		list.declareAccess(std::array{ProfReadWrite(m_buffers.ScheduleHist()), ProfWrite(m_buffers.TileArgs())});
+		list.dispatch(1, 1, 1);
+		list.barrier(std::array{kComputeToCompute});
+
+		list.setPipeline(pScatter);
+		list.pushRoot(schedRoot);
+		list.declareAccess(std::array{ProfRead(m_buffers.TileRanges()), ProfReadWrite(m_buffers.ScheduleHist()), ProfWrite(m_buffers.TileOrder())});
+		list.dispatch(tileGroups, 1, 1);
+		list.barrier(std::array{kComputeToCopy});
+		list.copyBuffer(m_buffers.TileArgs(), 0, *rbCounts, sizeof(uint32_t), sizeof(uint32_t));
+	});
+
+	// 4. ClearOutput + ForwardTile.
+	const TrainForwardRoot fwdRoot{
+	    .gaussians        = device.address(m_buffers.Gaussians()),
+	    .sortedSplats     = device.address(sortedSplats),
+	    .tileRanges       = device.address(m_buffers.TileRanges()),
+	    .tileOrder        = device.address(m_buffers.TileOrder()),
+	    .tileArgs         = device.address(m_buffers.TileArgs()),
+	    .outColor         = device.address(m_buffers.OutColor()),
+	    .pixelLastContrib = device.address(m_buffers.PixelLastContrib()),
+	    .size             = {w, h},
+	    .bgColor          = {fwdParams.bgColor[0], fwdParams.bgColor[1], fwdParams.bgColor[2], 0.0f},
+	    .tilesX           = tilesX,
+	    .tilesY           = tilesY,
+	    .flags            = 0u};
+
+	timings.forwardMs = runPhase("profile forward", [&](CommandList &list) {
+		list.barrier(std::array{kCountToIndirect});
+		list.setPipeline(pClear);
+		list.pushRoot(fwdRoot);
+		list.declareAccess(std::array{ProfWrite(m_buffers.OutColor()), ProfWrite(m_buffers.PixelLastContrib())});
+		list.dispatch(tilesX, tilesY, 1);
+		list.barrier(std::array{kCountToIndirect});
+
+		list.setPipeline(pFwdTile);
+		list.pushRoot(fwdRoot);
+		list.declareAccess(std::array{
+		    ProfRead(m_buffers.Gaussians()), ProfRead(sortedSplats), ProfRead(m_buffers.TileRanges()),
+		    ProfRead(m_buffers.TileOrder()), ProfRead(m_buffers.TileArgs()),
+		    ProfWrite(m_buffers.OutColor()), ProfWrite(m_buffers.PixelLastContrib())});
+		list.dispatchIndirect(device.address(m_buffers.TileArgs()));
+	});
+
+	// 5. Loss.
+	timings.lossMs = runPhase("profile loss", [&](CommandList &list) {
+		list.barrier(std::array{kComputeToCompute});
+		m_loss.Record(device, list, m_buffers, m_dataset.gtMipBuffers[0], m_dataset.ViewByteOffset(view.imageIndex, 0), w, h, lossParams);
+	});
+
+	// Resolution-adaptive fixed-point scaling matching TrainBackward::Record.
+	float gradScale = stepParams.gradScale > 0.0f ? stepParams.gradScale : kDefaultGradScale;
+	float tileClamp = stepParams.tileGradClamp > 0.0f ? stepParams.tileGradClamp : kDefaultTileClamp;
+	if (stepParams.gradScale == kDefaultGradScale && stepParams.tileGradClamp == kDefaultTileClamp)
+	{
+		const float boost = std::clamp(static_cast<float>(w) * static_cast<float>(h) / 4096.0f, 1.0f, 64.0f);
+		gradScale *= boost;
+		tileClamp /= boost;
+	}
+
+	// 6. Zero grad2D + BackwardTile.
+	const uint64_t gradBytes = uint64_t(std::max(splatCount, 1u)) * kGrad2DStride * sizeof(int32_t);
+	timings.backwardTileMs   = runPhase("profile backward tile", [&](CommandList &list) {
+		list.barrier(std::array{kBeforeZeroGrad});
+		list.fillBuffer(m_buffers.Grad2D(), 0, gradBytes, 0);
+		list.barrier(std::array{kBeforeBackwardTile});
+
+		const TrainBackwardTileRoot tileRoot{
+		    .gaussians        = device.address(m_buffers.Gaussians()),
+		    .sortedSplats     = device.address(sortedSplats),
+		    .tileRanges       = device.address(m_buffers.TileRanges()),
+		    .tileOrder        = device.address(m_buffers.TileOrder()),
+		    .tileArgs         = device.address(m_buffers.TileArgs()),
+		    .outColor         = device.address(m_buffers.OutColor()),
+		    .pixelLastContrib = device.address(m_buffers.PixelLastContrib()),
+		    .dL_dPixels       = device.address(m_buffers.DL_DPixels()),
+		    .grad2D           = device.address(m_buffers.Grad2D()),
+		    .size             = {w, h},
+		    .bgColor          = {stepParams.bgColor[0], stepParams.bgColor[1], stepParams.bgColor[2], 0.0f},
+		    .tilesX           = tilesX,
+		    .gradScale        = gradScale,
+		    .tileGradClamp    = tileClamp,
+		    .flags            = 0u};
+
+		list.setPipeline(pBwdTile);
+		list.pushRoot(tileRoot);
+		list.declareAccess(std::array{
+		    ProfRead(m_buffers.Gaussians()), ProfRead(sortedSplats), ProfRead(m_buffers.TileRanges()),
+		    ProfRead(m_buffers.TileOrder()), ProfRead(m_buffers.TileArgs()),
+		    ProfRead(m_buffers.OutColor()), ProfRead(m_buffers.PixelLastContrib()), ProfRead(m_buffers.DL_DPixels()),
+		    ProfReadWrite(m_buffers.Grad2D())});
+		list.dispatchIndirect(device.address(m_buffers.TileArgs()));
+	});
+
+	// 7. BackwardStep (full ALU/memory traffic with lr=0 so trained parameters remain unchanged).
+	timings.backwardStepMs = runPhase("profile backward step", [&](CommandList &list) {
+		list.barrier(std::array{kComputeToCompute});
+		TrainBackwardStepRoot stepRoot{
+		    .posOpacity        = device.address(m_buffers.PosOpacity()),
+		    .logScale          = device.address(m_buffers.LogScale()),
+		    .quat              = device.address(m_buffers.Quat()),
+		    .shDC              = device.address(m_buffers.ShDC()),
+		    .shRest            = device.address(m_buffers.ShRest()),
+		    .gaussians         = device.address(m_buffers.Gaussians()),
+		    .grad2D            = device.address(m_buffers.Grad2D()),
+		    .densifyStats      = device.address(m_buffers.DensifyStats()),
+		    .adamGeom          = device.address(m_buffers.AdamGeom()),
+		    .adamShDC          = device.address(m_buffers.AdamShDC()),
+		    .adamShRest        = device.address(m_buffers.AdamShRest()),
+		    .debugGrads        = Addr{},
+		    .viewport          = {static_cast<float>(w), static_cast<float>(h)},
+		    .focal             = {cam.focal[0], cam.focal[1]},
+		    .splatCount        = splatCount,
+		    .activeShDegree    = std::min(stepParams.activeShDegree, 3u),
+		    .enableSplatFilter = stepParams.enableSplatFilter,
+		    .flags             = 0u,
+		    .invGradScale      = 1.0f / gradScale,
+		    .lrPos             = 0.0f,
+		    .lrOpacity         = 0.0f,
+		    .lrScale           = 0.0f,
+		    .lrQuat            = 0.0f,
+		    .lrShDC            = 0.0f,
+		    .lrShRest          = 0.0f,
+		    .beta1             = stepParams.beta1,
+		    .beta2             = stepParams.beta2,
+		    .eps               = stepParams.eps,
+		    .opacityRegWeight  = 0.0f,
+		    .scaleRegWeight    = 0.0f,
+		    .minLogScale       = stepParams.minLogScale,
+		    .maxLogScale       = stepParams.maxLogScale,
+		    .ndcGradScaleX     = 0.5f * static_cast<float>(w),
+		    .ndcGradScaleY     = 0.5f * static_cast<float>(h),
+		    .globalStep        = stepParams.globalStep};
+		std::memcpy(stepRoot.view, cam.view, sizeof(stepRoot.view));
+		std::memcpy(stepRoot.cameraPos, cam.cameraPos, sizeof(stepRoot.cameraPos));
+
+		list.setPipeline(pBwdStep);
+		list.pushRoot(stepRoot);
+		list.declareAccess(std::array{
+		    ProfRead(m_buffers.Gaussians()), ProfRead(m_buffers.Grad2D()),
+		    ProfReadWrite(m_buffers.PosOpacity()), ProfReadWrite(m_buffers.LogScale()), ProfReadWrite(m_buffers.Quat()),
+		    ProfReadWrite(m_buffers.ShDC()), ProfReadWrite(m_buffers.ShRest()),
+		    ProfReadWrite(m_buffers.DensifyStats()),
+		    ProfReadWrite(m_buffers.AdamGeom()), ProfReadWrite(m_buffers.AdamShDC()), ProfReadWrite(m_buffers.AdamShRest())});
+		list.dispatch((std::max(splatCount, 1u) + kTrainGroupSize - 1u) / kTrainGroupSize, 1, 1);
+	});
+
+	uint32_t counts[2] = {};
+	std::memcpy(counts, device.cpuPointer(*rbCounts), sizeof(counts));
+	timings.activePairs = counts[0];
+	timings.activeTiles = counts[1];
+	timings.totalMs     = timings.preprocessMs + timings.sortMs + timings.tileRangesMs +
+	                      timings.forwardMs + timings.lossMs + timings.backwardTileMs + timings.backwardStepMs;
+
+	cleanupAll();
+	return timings;
 }
 
 Result<std::vector<uint32_t>> Trainer::RenderViewRgba8(Device &device, const TrainCamera &camera,
@@ -383,6 +833,8 @@ Result<std::vector<uint32_t>> Trainer::RenderViewRgba8(Device &device, const Tra
 	const TrainStepParams stepParams = TrainOptimizer::BuildStepParams(m_config, m_step, m_dataset.sceneExtent, m_dataset.bgColor);
 	TrainForwardParams    fwd        = TrainOptimizer::BuildForwardParams(stepParams);
 	fwd.activeShDegree               = activeShDegree;
+	fwd.compactBoxMult               = 1.0f;
+	fwd.uncappedEllipseT             = true;
 
 	device.beginFrame();
 	CommandList list = device.acquireCommandList(QueueType::Graphics, "train render view");

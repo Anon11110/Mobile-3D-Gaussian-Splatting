@@ -178,14 +178,20 @@ TrainStepParams TrainOptimizer::BuildStepParams(const TrainConfig &config, uint3
 	p.beta1             = h.beta1;
 	p.beta2             = h.beta2;
 	p.eps               = h.eps;
+	// Windowed late-stage binary-entropy opacity reg sharpens floaters toward 0/1 without hurting early p=0.2 splats.
+	// Scaled by kLateOpacityRegScale so frozen default 0.002f maps to calibrated 5e-7f in pixel-normalized Adam units
+	// (A/B on flowers_1 1K + db/playroom 2K: raw 0.002f drops -2.84..-3.65 dB; 5e-7f gives +0.01 dB & lower render ms).
+	const float lateOpacityReg =
+	    IsLateOpacityRegActive(config, step) ? (h.lateOpacityRegWeight * kLateOpacityRegScale) : 0.0f;
+	p.opacityRegWeight = h.opacityRegWeight + lateOpacityReg;
 	// Only apply scale regularization during the active densification phase (off during final polish, matching InstantGS).
-	p.opacityRegWeight = h.opacityRegWeight;
-	p.scaleRegWeight   = (step <= sched.densifyStop) ? h.scaleRegWeight : 0.0f;
-	p.minLogScale      = -12.0f;
-	p.maxLogScale      = std::log(std::max(extent * 2.0f, 0.25f));
-	p.skipAdam         = false;
-	p.accumDensify     = inDensify;
-	p.enableReg        = (p.opacityRegWeight > 0.0f) || (p.scaleRegWeight > 0.0f);
+	p.scaleRegWeight = (step <= sched.densifyStop) ? h.scaleRegWeight : 0.0f;
+	p.compactBoxMult = (h.compactBoxMult > 0.0f) ? h.compactBoxMult : 1.0f;
+	p.minLogScale    = -12.0f;
+	p.maxLogScale    = std::log(std::max(extent * 2.0f, 0.25f));
+	p.skipAdam       = false;
+	p.accumDensify   = inDensify;
+	p.enableReg      = (p.opacityRegWeight > 0.0f) || (p.scaleRegWeight > 0.0f);
 
 	if (sched.resStep1 > 0 && step < sched.resStep1)
 	{
@@ -212,6 +218,9 @@ TrainForwardParams TrainOptimizer::BuildForwardParams(const TrainStepParams &ste
 	f.bgColor[0]        = stepParams.bgColor[0];
 	f.bgColor[1]        = stepParams.bgColor[1];
 	f.bgColor[2]        = stepParams.bgColor[2];
+	f.compactBoxMult    = (stepParams.compactBoxMult > 0.0f) ? stepParams.compactBoxMult : 1.0f;
+	f.uncappedEllipseT  = (f.compactBoxMult >= 1.0f);
+	f.emitScopes        = stepParams.emitScopes;
 	return f;
 }
 
@@ -283,6 +292,20 @@ bool TrainOptimizer::ShouldDecayOpacity(const TrainConfig &config, uint32_t step
 		return step >= sched.densifyStart && step <= sched.densifyStop && (step % h.opacityDecayStep == 0u);
 	}
 	return (sched.decayStep1 > 0u && step == sched.decayStep1) || (sched.decayStep2 > 0u && step == sched.decayStep2);
+}
+
+bool TrainOptimizer::IsLateOpacityRegActive(const TrainConfig &config, uint32_t step)
+{
+	const uint32_t total = config.totalSteps;
+	if (config.hyper.lateOpacityRegWeight <= 0.0f || total < 400u || step == 0u)
+	{
+		return false;
+	}
+	const uint32_t w1Start = (total * 52u) / 100u;
+	const uint32_t w1End   = (total * 62u) / 100u;
+	const uint32_t w2Start = (total * 76u) / 100u;
+	const uint32_t w2End   = (total * 88u) / 100u;
+	return (step >= w1Start && step <= w1End) || (step >= w2Start && step <= w2End);
 }
 
 }        // namespace msplat::rojo::train

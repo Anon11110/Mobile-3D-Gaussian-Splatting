@@ -57,6 +57,13 @@ class TrainDensify
 	// Reads back the updated live splat count after the submitted densify CommandList finishes.
 	uint32_t ReadUpdatedSplatCount(rojoRHI::Device &device) const;
 
+	// Zero-VRAM GPU 24-bit Morton spatial reorder across all 8 splat & Adam buffers.
+	// Reuses `sorter` (3-pass 24-bit sort) and `scratchGrad2D` (48 B/splat) and zeroes grad2D + densifyStats.
+	// Skips cleanly when activeSplats < 64 or activeSplats > maxPairs.
+	void RecordMortonReorder(rojoRHI::Device &device, rojoRHI::CommandList &list, TrainBuffers &buffers);
+	void RecordMortonReorder(rojoRHI::Device &device, rojoRHI::CommandList &list, const TrainDensifyBufferView &view,
+	                         RadixSorter &sorter, rojoRHI::Buffer scratchGrad2D, uint32_t maxPairs);
+
 	// Standalone FP16 Adam test dispatch (0=scalar, 1=rgbSharedV, 2=opacityEntropyReg, 3=scaleReg, 4=quatRenorm).
 	void RecordAdamTest(rojoRHI::Device &device, rojoRHI::CommandList &list, const TrainAdamTestRoot &root,
 	                    rojoRHI::Buffer paramsBuf, rojoRHI::Buffer gradsBuf, rojoRHI::Buffer momentsBuf);
@@ -85,6 +92,10 @@ class TrainDensify
 	rojoRHI::Pipeline m_executeCompaction;
 	rojoRHI::Pipeline m_resetDensifyStats;
 	rojoRHI::Pipeline m_adamTest;
+	rojoRHI::Pipeline m_mortonBounds;
+	rojoRHI::Pipeline m_mortonKeys;
+	rojoRHI::Pipeline m_mortonGather;
+	rojoRHI::Pipeline m_mortonCopyBack;
 
 	rojoRHI::Buffer m_pruneScores;
 	rojoRHI::Buffer m_flagsBuf;

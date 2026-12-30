@@ -20,8 +20,9 @@ static const uint HIST_META_ELIGIBLE     = 2050u; // Count of eligible splats fo
 static const uint HIST_META_TARGET_PRUNE = 2051u; // Clamped exact count of eligible splats to prune
 static const uint HIST_META_TIE_BUDGET   = 2052u; // Exact count of score == threshold splats to prune
 static const uint HIST_META_TIE_COUNTER  = 2053u; // Atomic counter for tie-breaking score == threshold
-static const uint HIST_META_POST_COUNT   = 2054u; // Clamped live count after clone/split (<= capacity)
-static const uint HIST_META_HARD_KEPT    = 2055u; // Count of splats surviving hard prune
+static const uint HIST_META_POST_COUNT    = 2054u; // Clamped live count after clone/split (<= capacity)
+static const uint HIST_META_HARD_KEPT     = 2055u; // Count of splats surviving hard prune
+static const uint HIST_META_MORTON_BOUNDS = 2060u; // float4(center.xyz, extent) at histogram float4 index 515 (dead during Morton)
 
 static const uint PRUNE_SCORE_HARD_DEAD = 0xFFFFFFFFu; // Hard-pruned (dead opacity / oversized / NaN)
 static const uint PRUNE_SCORE_PROTECTED = 0xFFFFFFFEu; // Protected from quantile prune (fresh clone/split)
@@ -618,5 +619,195 @@ void trainAdamTest(uint3 dispatchThreadId : SV_DispatchThreadID)
                                root.invBiasCorr1, root.invSqrtBiasCorr2);
         rojoRHI::store<float4>(root.params, i, p);
         rojoRHI::store<uint4>(root.moments, i, m);
+    }
+}
+
+// ---- Zero-VRAM GPU 24-bit Morton Spatial Reorder (reuses RadixSorter pairs + grad2D scratch) ----
+
+groupshared float4 sMortonSum[TRAIN_GROUP_SIZE];
+
+uint expandBits8(uint v)
+{
+    v &= 0xFFu;
+    v = (v | (v << 8u)) & 0x0000F00Fu;
+    v = (v | (v << 4u)) & 0x000C30C3u;
+    v = (v | (v << 2u)) & 0x00249249u;
+    return v;
+}
+
+uint morton24(uint3 q)
+{
+    return expandBits8(q.x) | (expandBits8(q.y) << 1u) | (expandBits8(q.z) << 2u);
+}
+
+// Single-workgroup strided mean & RMS radius estimator (zero atomicMin/Max, zero CPU readback, zero extra VRAM).
+[shader("compute")]
+[numthreads(TRAIN_GROUP_SIZE, 1, 1)]
+void trainMortonComputeBounds(uint3 groupThreadId : SV_GroupThreadID)
+{
+    TrainMortonRoot root = rojoRHI::root<TrainMortonRoot>();
+    uint tid    = groupThreadId.x;
+    uint stride = max(1u, root.splatCount / 4096u);
+
+    float3 sumPos = float3(0.0, 0.0, 0.0);
+    float  count  = 0.0;
+    for (uint i = tid * stride; i < root.splatCount; i += TRAIN_GROUP_SIZE * stride)
+    {
+        float3 p = rojoRHI::load<float4>(root.posOpacity, i).xyz;
+        if (isFiniteFloat3(p) && abs(p.x) < 1e15 && abs(p.y) < 1e15 && abs(p.z) < 1e15)
+        {
+            sumPos += p;
+            count  += 1.0;
+        }
+    }
+    sMortonSum[tid] = float4(sumPos, count);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = TRAIN_GROUP_SIZE / 2u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            sMortonSum[tid] += sMortonSum[tid + s];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float  totalCount = sMortonSum[0].w;
+    float3 center     = (totalCount > 0.0) ? (sMortonSum[0].xyz / totalCount) : float3(0.0, 0.0, 0.0);
+    GroupMemoryBarrierWithGroupSync();
+
+    float sumSq = 0.0;
+    for (uint i = tid * stride; i < root.splatCount; i += TRAIN_GROUP_SIZE * stride)
+    {
+        float3 p = rojoRHI::load<float4>(root.posOpacity, i).xyz;
+        if (isFiniteFloat3(p) && abs(p.x) < 1e15 && abs(p.y) < 1e15 && abs(p.z) < 1e15)
+        {
+            float3 d = p - center;
+            float  r2 = dot(d, d);
+            if (trainIsFinite(r2))
+            {
+                sumSq += r2;
+            }
+        }
+    }
+    sMortonSum[tid] = float4(sumSq, 0.0, 0.0, 0.0);
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = TRAIN_GROUP_SIZE / 2u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            sMortonSum[tid].x += sMortonSum[tid + s].x;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0u)
+    {
+        float rms    = (totalCount > 0.0) ? sqrt(max(sMortonSum[0].x / totalCount, 0.0)) : 1.0;
+        float extent = max(rms * 0.5, 1e-3);
+        if (!trainIsFinite(extent))
+        {
+            extent = 1.0;
+        }
+        rojoRHI::store<float4>(root.boundsBuf, HIST_META_MORTON_BOUNDS / 4u, float4(center, extent));
+    }
+}
+
+// Smooth nonlinear mapping R^3 -> (0, 1)^3 -> 24-bit Morton key (8 bits/axis, 3 radix sort passes).
+[shader("compute")]
+[numthreads(TRAIN_GROUP_SIZE, 1, 1)]
+void trainMortonComputeKeys(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    TrainMortonRoot root = rojoRHI::root<TrainMortonRoot>();
+    uint i = dispatchThreadId.x;
+    if (i == 0u)
+    {
+        rojoRHI::store<uint>(root.countBuf, 0u, root.splatCount);
+    }
+    if (i >= root.splatCount)
+    {
+        return;
+    }
+
+    float4 bounds = rojoRHI::load<float4>(root.boundsBuf, HIST_META_MORTON_BOUNDS / 4u);
+    float3 p      = rojoRHI::load<float4>(root.posOpacity, i).xyz;
+    uint   key    = 0x00FFFFFFu;
+    if (isFiniteFloat3(p))
+    {
+        float3 d = (p - bounds.xyz) / max(bounds.w, 1e-3);
+        float3 u = 0.5 + 0.5 * (d / (float3(1.0, 1.0, 1.0) + abs(d)));
+        uint3  q = uint3(clamp(u * 255.0 + float3(0.5, 0.5, 0.5), float3(0.0, 0.0, 0.0), float3(255.0, 255.0, 255.0)));
+        key      = morton24(q);
+    }
+    rojoRHI::store<uint2>(root.pairs, i, uint2(key, i));
+}
+
+[shader("compute")]
+[numthreads(TRAIN_GROUP_SIZE, 1, 1)]
+void trainMortonGather(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    TrainMortonRoot root = rojoRHI::root<TrainMortonRoot>();
+    uint dst = dispatchThreadId.x;
+    if (dst >= root.splatCount)
+    {
+        return;
+    }
+
+    uint src     = min(rojoRHI::load<uint2>(root.pairs, dst).y, root.splatCount - 1u);
+    uint srcBase = src * root.strideU32 + root.chunkOffsetU32;
+    uint dstBase = dst * root.chunkWordsU32;
+
+    if (((root.strideU32 | root.chunkOffsetU32 | root.chunkWordsU32) & 3u) == 0u)
+    {
+        uint vecWords = root.chunkWordsU32 >> 2u;
+        uint srcVec   = srcBase >> 2u;
+        uint dstVec   = dstBase >> 2u;
+        for (uint k = 0u; k < vecWords; ++k)
+        {
+            rojoRHI::store<uint4>(root.scratchBuf, dstVec + k, rojoRHI::load<uint4>(root.dataBuf, srcVec + k));
+        }
+    }
+    else
+    {
+        for (uint k = 0u; k < root.chunkWordsU32; ++k)
+        {
+            rojoRHI::store<uint>(root.scratchBuf, dstBase + k, rojoRHI::load<uint>(root.dataBuf, srcBase + k));
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(TRAIN_GROUP_SIZE, 1, 1)]
+void trainMortonCopyBack(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    TrainMortonRoot root = rojoRHI::root<TrainMortonRoot>();
+    uint dst = dispatchThreadId.x;
+    if (dst >= root.splatCount)
+    {
+        return;
+    }
+
+    uint srcBase = dst * root.chunkWordsU32;
+    uint dstBase = dst * root.strideU32 + root.chunkOffsetU32;
+
+    if (((root.strideU32 | root.chunkOffsetU32 | root.chunkWordsU32) & 3u) == 0u)
+    {
+        uint vecWords = root.chunkWordsU32 >> 2u;
+        uint srcVec   = srcBase >> 2u;
+        uint dstVec   = dstBase >> 2u;
+        for (uint k = 0u; k < vecWords; ++k)
+        {
+            rojoRHI::store<uint4>(root.dataBuf, dstVec + k, rojoRHI::load<uint4>(root.scratchBuf, srcVec + k));
+        }
+    }
+    else
+    {
+        for (uint k = 0u; k < root.chunkWordsU32; ++k)
+        {
+            rojoRHI::store<uint>(root.dataBuf, dstBase + k, rojoRHI::load<uint>(root.scratchBuf, srcBase + k));
+        }
     }
 }

@@ -42,6 +42,13 @@ constexpr GlobalBarrier kCopyToCompute{
     .dstAccess = Access::ShaderRead | Access::ShaderWrite,
 };
 
+constexpr GlobalBarrier kBeforeMorton{
+    .srcStage  = Stage::Copy | Stage::ComputeShader,
+    .srcAccess = Access::CopyRead | Access::CopyWrite | Access::ShaderWrite,
+    .dstStage  = Stage::ComputeShader,
+    .dstAccess = Access::ShaderRead | Access::ShaderWrite,
+};
+
 constexpr GlobalBarrier kCopyWriteToCopyRead{
     .srcStage  = Stage::Copy,
     .srcAccess = Access::CopyWrite,
@@ -129,7 +136,7 @@ Result<TrainDensify> TrainDensify::Create(Device &device, uint32_t maxSplats)
 		Pipeline   &slot;
 		const char *entry;
 	};
-	const std::array<PipeSpec, 11> pipeSpecs{{
+	const std::array<PipeSpec, 15> pipeSpecs{{
 	    {d.m_opacityDecay, "trainOpacityDecay"},
 	    {d.m_classifyCloneSplit, "trainClassifyCloneSplit"},
 	    {d.m_executeCloneSplit, "trainExecuteCloneSplit"},
@@ -141,6 +148,10 @@ Result<TrainDensify> TrainDensify::Create(Device &device, uint32_t maxSplats)
 	    {d.m_executeCompaction, "trainExecuteCompaction"},
 	    {d.m_resetDensifyStats, "trainResetDensifyStats"},
 	    {d.m_adamTest, "trainAdamTest"},
+	    {d.m_mortonBounds, "trainMortonComputeBounds"},
+	    {d.m_mortonKeys, "trainMortonComputeKeys"},
+	    {d.m_mortonGather, "trainMortonGather"},
+	    {d.m_mortonCopyBack, "trainMortonCopyBack"},
 	}};
 
 	Result<void> pipeResult;
@@ -175,7 +186,8 @@ void TrainDensify::Destroy(Device &device)
 	}
 	for (Pipeline *pipe : {&m_opacityDecay, &m_classifyCloneSplit, &m_executeCloneSplit, &m_computePruneScores,
 	                       &m_quantileHistogram, &m_quantileSelectBin, &m_markPruneKeep, &m_collectCompaction,
-	                       &m_executeCompaction, &m_resetDensifyStats, &m_adamTest})
+	                       &m_executeCompaction, &m_resetDensifyStats, &m_adamTest,
+	                       &m_mortonBounds, &m_mortonKeys, &m_mortonGather, &m_mortonCopyBack})
 	{
 		if (pipe->bits != 0)
 		{
@@ -442,6 +454,128 @@ uint32_t TrainDensify::ReadUpdatedSplatCount(Device &device) const
 	uint32_t counts[4] = {};
 	std::memcpy(counts, device.cpuPointer(m_countReadback), sizeof(counts));
 	return counts[0];
+}
+
+void TrainDensify::RecordMortonReorder(Device &device, CommandList &list, TrainBuffers &buffers)
+{
+	RecordMortonReorder(device, list, MakeView(buffers), buffers.Sorter(), buffers.Grad2D(), buffers.TileInstanceCapacity());
+}
+
+void TrainDensify::RecordMortonReorder(Device &device, CommandList &list, const TrainDensifyBufferView &view,
+                                       RadixSorter &sorter, Buffer scratchGrad2D, uint32_t maxPairs)
+{
+	const uint32_t splatCount = view.activeSplats;
+	if (splatCount < 64u || splatCount > maxPairs || splatCount > m_maxSplats || splatCount > view.maxSplats)
+	{
+		return;
+	}
+
+	const uint32_t groups = DivUp(splatCount, kTrainGroupSize);
+	list.barrier(std::array{kBeforeMorton});
+
+	// 1. Single-WG strided center + RMS radius into histogram[2060..2063] (0 extra VRAM, 0 CPU readback).
+	TrainMortonRoot root{};
+	root.posOpacity = device.address(view.posOpacity);
+	root.pairs      = device.address(sorter.Pairs());
+	root.countBuf   = device.address(sorter.Count());
+	root.boundsBuf  = device.address(m_histogram);
+	root.scratchBuf = device.address(scratchGrad2D);
+	root.splatCount = splatCount;
+
+	{
+		const std::array access{
+		    Declared(view.posOpacity, Access::ShaderRead),
+		    Declared(m_histogram, Access::ShaderWrite),
+		};
+		list.declareAccess(access);
+		list.setPipeline(m_mortonBounds);
+		list.pushRoot(root);
+		list.dispatch(1, 1, 1);
+		list.barrier(std::array{kComputeToCompute});
+	}
+
+	// 2. Write (morton24, origIdx) into sorter.Pairs() and activeSplats into sorter.Count().
+	{
+		const std::array access{
+		    Declared(view.posOpacity, Access::ShaderRead),
+		    Declared(m_histogram, Access::ShaderRead),
+		    Declared(sorter.Pairs(), Access::ShaderWrite),
+		    Declared(sorter.Count(), Access::ShaderWrite),
+		};
+		list.declareAccess(access);
+		list.setPipeline(m_mortonKeys);
+		list.pushRoot(root);
+		list.dispatch(groups, 1, 1);
+		list.barrier(std::array{kComputeToCompute});
+	}
+
+	// 3. Sort 24-bit Morton codes ascending in 3 radix passes (8 bits/axis -> 256^3 = 16.7M cells).
+	sorter.RecordPairs(device, list, 3);
+	list.barrier(std::array{kComputeToCompute});
+
+	const Buffer sortedPairs = sorter.SortedPairs();
+	root.pairs               = device.address(sortedPairs);
+
+	// 4. Generic gather+copyBack across all 8 per-splat buffers using grad2D (48 B/splat = 12 uint/splat) as scratch.
+	struct StripeSpec
+	{
+		Buffer   buffer;
+		uint32_t strideU32;
+		uint32_t offsetU32;
+		uint32_t wordsU32;
+	};
+	const std::array<StripeSpec, 13> stripes{{
+	    {view.posOpacity, 4u, 0u, 4u},
+	    {view.logScale, 4u, 0u, 4u},
+	    {view.quat, 4u, 0u, 4u},
+	    {view.shDC, 4u, 0u, 4u},
+	    {view.shRest, kShRestStride, 0u, 12u},
+	    {view.shRest, kShRestStride, 12u, 12u},
+	    {view.shRest, kShRestStride, 24u, 12u},
+	    {view.shRest, kShRestStride, 36u, 12u},
+	    {view.adamGeom, kAdamGeomWords, 0u, kAdamGeomWords},
+	    {view.adamShDC, 2u, 0u, 2u},
+	    {view.adamShRest, kAdamShRestUint2s * 2u, 0u, 12u},
+	    {view.adamShRest, kAdamShRestUint2s * 2u, 12u, 12u},
+	    {view.adamShRest, kAdamShRestUint2s * 2u, 24u, 6u},
+	}};
+
+	for (size_t idx = 0; idx < stripes.size(); ++idx)
+	{
+		const StripeSpec &s = stripes[idx];
+		root.dataBuf        = device.address(s.buffer);
+		root.strideU32      = s.strideU32;
+		root.chunkOffsetU32 = s.offsetU32;
+		root.chunkWordsU32  = s.wordsU32;
+
+		{
+			const std::array access{
+			    Declared(sortedPairs, Access::ShaderRead),
+			    Declared(s.buffer, Access::ShaderRead),
+			    Declared(scratchGrad2D, Access::ShaderWrite),
+			};
+			list.declareAccess(access);
+			list.setPipeline(m_mortonGather);
+			list.pushRoot(root);
+			list.dispatch(groups, 1, 1);
+			list.barrier(std::array{kComputeToCompute});
+		}
+		{
+			const std::array access{
+			    Declared(scratchGrad2D, Access::ShaderRead),
+			    Declared(s.buffer, Access::ShaderWrite),
+			};
+			list.declareAccess(access);
+			list.setPipeline(m_mortonCopyBack);
+			list.pushRoot(root);
+			list.dispatch(groups, 1, 1);
+			list.barrier(std::array{idx + 1u < stripes.size() ? kComputeToCompute : kComputeToCopyWrite});
+		}
+	}
+
+	// 5. Cleanly zero scratch grad2D and densifyStats for the live splat range.
+	list.fillBuffer(scratchGrad2D, 0, uint64_t(splatCount) * kGrad2DStride * sizeof(int32_t), 0);
+	list.fillBuffer(view.densifyStats, 0, uint64_t(splatCount) * 4u * sizeof(float), 0);
 }
 
 void TrainDensify::RecordAdamTest(Device &device, CommandList &list, const TrainAdamTestRoot &root,

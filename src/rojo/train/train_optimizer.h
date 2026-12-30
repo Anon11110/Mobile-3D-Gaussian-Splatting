@@ -33,6 +33,13 @@ class TrainOptimizer
 	// Returns true when multiplicative opacity decay should run right after `step`.
 	static bool ShouldDecayOpacity(const TrainConfig &config, uint32_t step);
 
+	// Scale converting user-facing lateOpacityRegWeight (frozen default 0.002f) to pixel-normalized
+	// Adam gradient units (effective 5e-7f). Raw 0.002f inside Adam dwarfs ~1e-5 photometric grads.
+	static constexpr float kLateOpacityRegScale = 2.5e-4f;
+
+	// Returns true when windowed late-stage binary-entropy opacity regularization is active at `step`.
+	static bool IsLateOpacityRegActive(const TrainConfig &config, uint32_t step);
+
 	// Exponential log-linear position learning rate decay (standard 3DGS schedule).
 	static float ExponentialLr(float lrInit, float lrFinal, uint32_t step, uint32_t maxSteps);
 

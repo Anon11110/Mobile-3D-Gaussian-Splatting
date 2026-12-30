@@ -1066,3 +1066,308 @@ ROJO_TEST(TrainDensifyClonesSplitsPrunesAndCompacts)
 	return true;
 #endif
 }
+
+ROJO_TEST(TrainLateEntropyRegWindowSchedule)
+{
+	TrainConfig cfg{};
+	cfg.totalSteps                 = 1000u;
+	cfg.hyper.opacityRegWeight     = 0.0f;
+	cfg.hyper.lateOpacityRegWeight = 0.002f;
+	cfg.hyper.scaleRegWeight       = 0.0f;
+	cfg.hyper.compactBoxMult       = 0.75f;
+	const float bg[3]              = {0.0f, 0.0f, 0.0f};
+
+	// Early steps & gaps must be strictly 0.
+	for (uint32_t step : {1u, 100u, 300u, 519u, 621u, 700u, 759u, 881u, 950u, 1000u})
+	{
+		ROJO_ASSERT(!TrainOptimizer::IsLateOpacityRegActive(cfg, step));
+		const auto sp = TrainOptimizer::BuildStepParams(cfg, step, 1.0f, bg);
+		ROJO_ASSERT_EQ(0.0f, sp.opacityRegWeight);
+		ROJO_ASSERT(!sp.enableReg);
+	}
+
+	// Late windows [52%..62%] and [76%..88%] must activate gently with scaled lateOpacityRegWeight (0.002 * 2.5e-4 = 5e-7).
+	const float expectedLateReg = 0.002f * TrainOptimizer::kLateOpacityRegScale;
+	for (uint32_t step : {520u, 570u, 620u, 760u, 820u, 880u})
+	{
+		ROJO_ASSERT(TrainOptimizer::IsLateOpacityRegActive(cfg, step));
+		const auto sp = TrainOptimizer::BuildStepParams(cfg, step, 1.0f, bg);
+		ROJO_ASSERT(std::abs(sp.opacityRegWeight - expectedLateReg) < 1e-9f);
+		ROJO_ASSERT(sp.enableReg);
+	}
+
+	// Short runs (< 400 steps) skip late opacity reg completely.
+	TrainConfig shortCfg = cfg;
+	shortCfg.totalSteps  = 399u;
+	for (uint32_t step : {200u, 220u, 320u, 340u})
+	{
+		ROJO_ASSERT(!TrainOptimizer::IsLateOpacityRegActive(shortCfg, step));
+		ROJO_ASSERT_EQ(0.0f, TrainOptimizer::BuildStepParams(shortCfg, step, 1.0f, bg).opacityRegWeight);
+	}
+
+	// Disabled when weight == 0.
+	TrainConfig offCfg                = cfg;
+	offCfg.hyper.lateOpacityRegWeight = 0.0f;
+	ROJO_ASSERT(!TrainOptimizer::IsLateOpacityRegActive(offCfg, 550u));
+	ROJO_ASSERT_EQ(0.0f, TrainOptimizer::BuildStepParams(offCfg, 550u, 1.0f, bg).opacityRegWeight);
+
+	// Verify compactBoxMult propagation: training step carries 0.75f, default step/eval stays exact 1.0f uncapped.
+	const auto trainSp  = TrainOptimizer::BuildStepParams(cfg, 500u, 1.0f, bg);
+	const auto trainFwd = TrainOptimizer::BuildForwardParams(trainSp);
+	ROJO_ASSERT(std::abs(trainSp.compactBoxMult - 0.75f) < 1e-6f);
+	ROJO_ASSERT(std::abs(trainFwd.compactBoxMult - 0.75f) < 1e-6f);
+	ROJO_ASSERT(!trainFwd.uncappedEllipseT);
+
+	const TrainStepParams defaultSp{};
+	const auto            defaultFwd = TrainOptimizer::BuildForwardParams(defaultSp);
+	ROJO_ASSERT(std::abs(defaultFwd.compactBoxMult - 1.0f) < 1e-6f);
+	ROJO_ASSERT(defaultFwd.uncappedEllipseT);
+	return true;
+}
+
+ROJO_TEST(TrainMortonReorderPreservesBijectionAndImprovesLocality)
+{
+#ifdef MSPLAT_ROJO_NULL
+	return true;
+#else
+	TestDevice td;
+	ROJO_ASSERT(td.valid);
+	rojoRHI::Device &device = td.device;
+
+	constexpr uint32_t kCount   = 1024;
+	constexpr float    kCenterX = 123.5f;
+	constexpr float    kCenterY = -45.25f;
+	constexpr float    kCenterZ = 67.75f;
+
+	auto densifyCreated = TrainDensify::Create(device, kCount);
+	ROJO_ASSERT(densifyCreated.has_value());
+	TrainDensify densify = std::move(*densifyCreated);
+
+	auto sorterCreated = msplat::rojo::RadixSorter::Create(
+	    device, kCount, msplat::rojo::RadixSorter::SortMethod::Prescan,
+	    msplat::rojo::RadixSorter::ShaderVariant::Portable, false);
+	ROJO_ASSERT(sorterCreated.has_value());
+	msplat::rojo::RadixSorter sorter = std::move(*sorterCreated);
+
+	auto makeBuf = [&](uint64_t bytes, const char *label) {
+		return device.createBuffer({.size = bytes, .usage = rojoRHI::BufferUsage::ShaderWrite, .label = label}).value();
+	};
+	TrainDensifyBufferView view{};
+	view.posOpacity   = makeBuf(kCount * 4u * sizeof(float), "morton posOpacity");
+	view.logScale     = makeBuf(kCount * 4u * sizeof(float), "morton logScale");
+	view.quat         = makeBuf(kCount * 4u * sizeof(float), "morton quat");
+	view.shDC         = makeBuf(kCount * 4u * sizeof(float), "morton shDC");
+	view.shRest       = makeBuf(kCount * kShRestStride * sizeof(float), "morton shRest");
+	view.adamGeom     = makeBuf(kCount * kAdamGeomWords * sizeof(uint32_t), "morton adamGeom");
+	view.adamShDC     = makeBuf(kCount * 2u * sizeof(uint32_t), "morton adamShDC");
+	view.adamShRest   = makeBuf(kCount * kAdamShRestUint2s * 2u * sizeof(uint32_t), "morton adamShRest");
+	view.densifyStats = makeBuf(kCount * 4u * sizeof(float), "morton stats");
+	view.activeCount  = makeBuf(4u * sizeof(uint32_t), "morton activeCount");
+	view.activeSplats = kCount;
+	view.maxSplats    = kCount;
+	auto grad2D       = makeBuf(kCount * kGrad2DStride * sizeof(int32_t), "morton grad2D scratch");
+
+	std::vector<float>    po(kCount * 4u);
+	std::vector<float>    ls(kCount * 4u);
+	std::vector<float>    qt(kCount * 4u);
+	std::vector<float>    dc(kCount * 4u);
+	std::vector<float>    shR(kCount * kShRestStride);
+	std::vector<uint32_t> adamG(kCount * kAdamGeomWords);
+	std::vector<uint32_t> adamDC(kCount * 2u);
+	std::vector<uint32_t> adamSH(kCount * kAdamShRestUint2s * 2u);
+	std::vector<float>    stats(kCount * 4u, 7.5f);
+	std::vector<uint32_t> gradInit(kCount * kGrad2DStride, 0x12345678u);
+
+	uint32_t rng = 0x9E3779B9u;
+	for (uint32_t i = 0; i < kCount; ++i)
+	{
+		po[i * 4u + 0u] = kCenterX + (DeterministicRand(rng) * 20.0f - 10.0f);
+		po[i * 4u + 1u] = kCenterY + (DeterministicRand(rng) * 20.0f - 10.0f);
+		po[i * 4u + 2u] = kCenterZ + (DeterministicRand(rng) * 20.0f - 10.0f);
+		po[i * 4u + 3u] = -2.0f + 0.005f * static_cast<float>(i);
+
+		ls[i * 4u + 0u] = -4.0f + 0.001f * static_cast<float>(i);
+		ls[i * 4u + 1u] = -3.0f + 0.002f * static_cast<float>(i);
+		ls[i * 4u + 2u] = -2.0f + 0.003f * static_cast<float>(i);
+		ls[i * 4u + 3u] = static_cast<float>(i);
+
+		qt[i * 4u + 0u] = 0.1f + 0.0001f * static_cast<float>(i);
+		qt[i * 4u + 1u] = -0.2f + 0.0002f * static_cast<float>(i);
+		qt[i * 4u + 2u] = 0.3f - 0.0001f * static_cast<float>(i);
+		qt[i * 4u + 3u] = 0.9f;
+
+		// Unique origIdx encoded in shDC.x as exact bit pattern (uint32_t).
+		dc[i * 4u + 0u] = std::bit_cast<float>(0x3F800000u ^ (i + 1u));
+		dc[i * 4u + 1u] = static_cast<float>(i) * 0.25f;
+		dc[i * 4u + 2u] = static_cast<float>(i) * -0.5f;
+		dc[i * 4u + 3u] = static_cast<float>(i);
+
+		for (uint32_t k = 0; k < kShRestStride; ++k)
+		{
+			shR[i * kShRestStride + k] = std::bit_cast<float>(0x40000000u ^ (i * 64u + k));
+		}
+		for (uint32_t k = 0; k < kAdamGeomWords; ++k)
+		{
+			adamG[i * kAdamGeomWords + k] = 0x10000000u + i * 16u + k;
+		}
+		adamDC[i * 2u + 0u] = 0x20000000u + i * 2u;
+		adamDC[i * 2u + 1u] = 0x20000001u + i * 2u;
+		for (uint32_t k = 0; k < kAdamShRestUint2s * 2u; ++k)
+		{
+			adamSH[i * kAdamShRestUint2s * 2u + k] = 0x30000000u + i * 32u + k;
+		}
+	}
+
+	auto meanAdjDist = [](const std::vector<float> &posArr, uint32_t count) -> double {
+		double sum = 0.0;
+		for (uint32_t i = 0; i + 1u < count; ++i)
+		{
+			const double dx = double(posArr[(i + 1u) * 4u + 0u]) - double(posArr[i * 4u + 0u]);
+			const double dy = double(posArr[(i + 1u) * 4u + 1u]) - double(posArr[i * 4u + 1u]);
+			const double dz = double(posArr[(i + 1u) * 4u + 2u]) - double(posArr[i * 4u + 2u]);
+			sum += std::sqrt(dx * dx + dy * dy + dz * dz);
+		}
+		return sum / double(count - 1u);
+	};
+	const double distBefore = meanAdjDist(po, kCount);
+
+	auto     fence    = device.createFence(0, "morton-test-fence").value();
+	uint64_t fenceVal = 0;
+
+	Transfer tx(device);
+	device.beginFrame();
+	auto list = device.acquireCommandList(rojoRHI::QueueType::Graphics, "morton-test");
+	tx.Upload<float>(list, po, view.posOpacity);
+	tx.Upload<float>(list, ls, view.logScale);
+	tx.Upload<float>(list, qt, view.quat);
+	tx.Upload<float>(list, dc, view.shDC);
+	tx.Upload<float>(list, shR, view.shRest);
+	tx.Upload<uint32_t>(list, adamG, view.adamGeom);
+	tx.Upload<uint32_t>(list, adamDC, view.adamShDC);
+	tx.Upload<uint32_t>(list, adamSH, view.adamShRest);
+	tx.Upload<float>(list, stats, view.densifyStats);
+	tx.Upload<uint32_t>(list, gradInit, grad2D);
+	list.barrier(std::array{kCopyToCompute});
+
+	densify.RecordMortonReorder(device, list, view, sorter, grad2D, kCount);
+	const rojoRHI::GlobalBarrier kAfterMortonToCopy{
+	    .srcStage  = rojoRHI::Stage::ComputeShader | rojoRHI::Stage::Copy,
+	    .srcAccess = rojoRHI::Access::ShaderWrite | rojoRHI::Access::CopyWrite,
+	    .dstStage  = rojoRHI::Stage::Copy,
+	    .dstAccess = rojoRHI::Access::CopyRead,
+	};
+	list.barrier(std::array{kAfterMortonToCopy});
+
+	auto rbPo     = tx.Readback(list, view.posOpacity, po.size() * sizeof(float));
+	auto rbLs     = tx.Readback(list, view.logScale, ls.size() * sizeof(float));
+	auto rbQt     = tx.Readback(list, view.quat, qt.size() * sizeof(float));
+	auto rbDc     = tx.Readback(list, view.shDC, dc.size() * sizeof(float));
+	auto rbShR    = tx.Readback(list, view.shRest, shR.size() * sizeof(float));
+	auto rbAdamG  = tx.Readback(list, view.adamGeom, adamG.size() * sizeof(uint32_t));
+	auto rbAdamDC = tx.Readback(list, view.adamShDC, adamDC.size() * sizeof(uint32_t));
+	auto rbAdamSH = tx.Readback(list, view.adamShRest, adamSH.size() * sizeof(uint32_t));
+	auto rbStats  = tx.Readback(list, view.densifyStats, stats.size() * sizeof(float));
+	auto rbGrad2D = tx.Readback(list, grad2D, gradInit.size() * sizeof(uint32_t));
+	Submit(device, list, fence, ++fenceVal);
+	device.wait({fence, fenceVal}, UINT64_MAX);
+
+	const auto gotPo     = tx.Read<float>(rbPo, po.size());
+	const auto gotLs     = tx.Read<float>(rbLs, ls.size());
+	const auto gotQt     = tx.Read<float>(rbQt, qt.size());
+	const auto gotDc     = tx.Read<float>(rbDc, dc.size());
+	const auto gotShR    = tx.Read<float>(rbShR, shR.size());
+	const auto gotAdamG  = tx.Read<uint32_t>(rbAdamG, adamG.size());
+	const auto gotAdamDC = tx.Read<uint32_t>(rbAdamDC, adamDC.size());
+	const auto gotAdamSH = tx.Read<uint32_t>(rbAdamSH, adamSH.size());
+	const auto gotStats  = tx.Read<float>(rbStats, stats.size());
+	const auto gotGrad2D = tx.Read<uint32_t>(rbGrad2D, gradInit.size());
+
+	// 1. Exact 1-to-1 bijection across ALL 8 per-splat & Adam buffers.
+	std::vector<uint32_t> seen(kCount, 0u);
+	for (uint32_t dst = 0; dst < kCount; ++dst)
+	{
+		const uint32_t encoded = std::bit_cast<uint32_t>(gotDc[dst * 4u + 0u]);
+		const uint32_t src     = (encoded ^ 0x3F800000u) - 1u;
+		ROJO_ASSERT(src < kCount);
+		seen[src] += 1u;
+
+		for (uint32_t k = 0; k < 4u; ++k)
+		{
+			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(po[src * 4u + k]), std::bit_cast<uint32_t>(gotPo[dst * 4u + k]));
+			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(ls[src * 4u + k]), std::bit_cast<uint32_t>(gotLs[dst * 4u + k]));
+			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(qt[src * 4u + k]), std::bit_cast<uint32_t>(gotQt[dst * 4u + k]));
+			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(dc[src * 4u + k]), std::bit_cast<uint32_t>(gotDc[dst * 4u + k]));
+		}
+		for (uint32_t k = 0; k < kShRestStride; ++k)
+		{
+			ROJO_ASSERT_EQ(std::bit_cast<uint32_t>(shR[src * kShRestStride + k]),
+			               std::bit_cast<uint32_t>(gotShR[dst * kShRestStride + k]));
+		}
+		for (uint32_t k = 0; k < kAdamGeomWords; ++k)
+		{
+			ROJO_ASSERT_EQ(adamG[src * kAdamGeomWords + k], gotAdamG[dst * kAdamGeomWords + k]);
+		}
+		ROJO_ASSERT_EQ(adamDC[src * 2u + 0u], gotAdamDC[dst * 2u + 0u]);
+		ROJO_ASSERT_EQ(adamDC[src * 2u + 1u], gotAdamDC[dst * 2u + 1u]);
+		for (uint32_t k = 0; k < kAdamShRestUint2s * 2u; ++k)
+		{
+			ROJO_ASSERT_EQ(adamSH[src * kAdamShRestUint2s * 2u + k], gotAdamSH[dst * kAdamShRestUint2s * 2u + k]);
+		}
+	}
+	for (uint32_t i = 0; i < kCount; ++i)
+	{
+		ROJO_ASSERT_EQ(1u, seen[i]);
+	}
+
+	// 2. densifyStats and grad2D scratch zeroed cleanly.
+	for (float v : gotStats)
+	{
+		ROJO_ASSERT_EQ(0.0f, v);
+	}
+	for (uint32_t v : gotGrad2D)
+	{
+		ROJO_ASSERT_EQ(0u, v);
+	}
+
+	// 3. Spatial locality improved substantially (non-origin scene center handled accurately).
+	const double distAfter = meanAdjDist(gotPo, kCount);
+	std::cout << "  [TrainMortonReorder] mean adj dist: " << distBefore << " -> " << distAfter
+	          << " (" << (distBefore / distAfter) << "x tighter)\n";
+	ROJO_ASSERT(distAfter * 3.0 < distBefore);
+
+	// 4. Guard check: activeSplats < 64 skips cleanly without altering buffers.
+	{
+		TrainDensifyBufferView smallView = view;
+		smallView.activeSplats           = 32;
+		std::vector<uint32_t> sentinel(kCount * kGrad2DStride, 0xDEADBEEFu);
+		Transfer              stx(device);
+		device.beginFrame();
+		auto slist = device.acquireCommandList(rojoRHI::QueueType::Graphics, "morton-skip");
+		stx.Upload<uint32_t>(slist, sentinel, grad2D);
+		slist.barrier(std::array{kCopyToCompute});
+		densify.RecordMortonReorder(device, slist, smallView, sorter, grad2D, kCount);
+		slist.barrier(std::array{kComputeToCopy});
+		auto rbCheck = stx.Readback(slist, grad2D, 16u);
+		Submit(device, slist, fence, ++fenceVal);
+		device.wait({fence, fenceVal}, UINT64_MAX);
+		const auto gotCheck = stx.Read<uint32_t>(rbCheck, 4u);
+		ROJO_ASSERT_EQ(0xDEADBEEFu, gotCheck[0]);
+	}
+
+	device.destroy(fence);
+	device.destroy(grad2D);
+	device.destroy(view.posOpacity);
+	device.destroy(view.logScale);
+	device.destroy(view.quat);
+	device.destroy(view.shDC);
+	device.destroy(view.shRest);
+	device.destroy(view.adamGeom);
+	device.destroy(view.adamShDC);
+	device.destroy(view.adamShRest);
+	device.destroy(view.densifyStats);
+	device.destroy(view.activeCount);
+	sorter.Destroy(device);
+	densify.Destroy(device);
+	return true;
+#endif
+}
