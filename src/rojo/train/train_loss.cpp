@@ -201,7 +201,8 @@ void TrainLoss::Record(Device &device, CommandList &list, Buffer predColor, Buff
 
 	list.barrier(std::array{kComputeToCompute});
 
-	// Pass 2: Reduce per-tile float4 sums to scalar mean metrics in m_totalLoss.
+	// Pass 2: Single-workgroup (128 threads = kTrainTileThreads) reduction of per-tile float4 sums to m_totalLoss.
+	// The shader strides across tileCount by TRAIN_TILE_THREADS so one group handles any resolution.
 	const std::array reduceAccess{
 	    Declared(m_tileLoss, Access::ShaderRead),
 	    Declared(m_totalLoss, Access::ShaderWrite),

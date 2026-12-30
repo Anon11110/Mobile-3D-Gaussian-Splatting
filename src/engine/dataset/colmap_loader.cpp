@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <numeric>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -251,6 +253,91 @@ std::vector<uint32_t> ResizeRgba8Bilinear(const std::vector<uint32_t> &src, uint
 		}
 	}
 	return dst;
+}
+
+std::vector<uint32_t> ResizeRgba8AreaAverage(const std::vector<uint32_t> &src, uint32_t srcW, uint32_t srcH,
+                                             uint32_t dstW, uint32_t dstH)
+{
+	if (srcW == dstW && srcH == dstH)
+	{
+		return src;
+	}
+	if (srcW < dstW || srcH < dstH)
+	{
+		return ResizeRgba8Bilinear(src, srcW, srcH, dstW, dstH);
+	}
+
+	std::vector<uint32_t> dst(size_t(dstW) * size_t(dstH));
+	const float           scaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
+	const float           scaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
+
+	struct AxisSpan
+	{
+		uint32_t begin;
+		uint32_t end;
+		float    start;
+		float    stop;
+	};
+	std::vector<AxisSpan> xSpans(dstW);
+	for (uint32_t x = 0; x < dstW; ++x)
+	{
+		const float    xStart = static_cast<float>(x) * scaleX;
+		const float    xStop  = std::min(static_cast<float>(srcW), static_cast<float>(x + 1u) * scaleX);
+		const uint32_t ix0    = std::min(srcW - 1u, static_cast<uint32_t>(std::floor(xStart)));
+		const uint32_t ix1    = std::clamp(static_cast<uint32_t>(std::ceil(xStop)), ix0 + 1u, srcW);
+		xSpans[x]             = {ix0, ix1, xStart, xStop};
+	}
+
+	for (uint32_t y = 0; y < dstH; ++y)
+	{
+		const float    yStart = static_cast<float>(y) * scaleY;
+		const float    yStop  = std::min(static_cast<float>(srcH), static_cast<float>(y + 1u) * scaleY);
+		const uint32_t iy0    = std::min(srcH - 1u, static_cast<uint32_t>(std::floor(yStart)));
+		const uint32_t iy1    = std::clamp(static_cast<uint32_t>(std::ceil(yStop)), iy0 + 1u, srcH);
+
+		for (uint32_t x = 0; x < dstW; ++x)
+		{
+			const AxisSpan xs   = xSpans[x];
+			float          sumR = 0.0f;
+			float          sumG = 0.0f;
+			float          sumB = 0.0f;
+			float          sumW = 0.0f;
+
+			for (uint32_t sy = iy0; sy < iy1; ++sy)
+			{
+				const float     wy  = std::min(yStop, static_cast<float>(sy + 1u)) - std::max(yStart, static_cast<float>(sy));
+				const uint32_t *row = src.data() + size_t(sy) * srcW;
+				for (uint32_t sx = xs.begin; sx < xs.end; ++sx)
+				{
+					const float    wx = std::min(xs.stop, static_cast<float>(sx + 1u)) - std::max(xs.start, static_cast<float>(sx));
+					const float    w  = wx * wy;
+					const uint32_t px = row[sx];
+					sumR += w * static_cast<float>(px & 0xFFu);
+					sumG += w * static_cast<float>((px >> 8) & 0xFFu);
+					sumB += w * static_cast<float>((px >> 16) & 0xFFu);
+					sumW += w;
+				}
+			}
+
+			const float invW          = sumW > 0.0f ? (1.0f / sumW) : 0.0f;
+			dst[size_t(y) * dstW + x] = PackRgba8(
+			    static_cast<uint8_t>(std::clamp(std::lround(sumR * invW), 0l, 255l)),
+			    static_cast<uint8_t>(std::clamp(std::lround(sumG * invW), 0l, 255l)),
+			    static_cast<uint8_t>(std::clamp(std::lround(sumB * invW), 0l, 255l)),
+			    255);
+		}
+	}
+	return dst;
+}
+
+uint64_t ComputeTotalMipChainBytes(uint64_t numImages, uint32_t w, uint32_t h)
+{
+	const uint32_t w1 = std::max(1u, w / 2u);
+	const uint32_t h1 = std::max(1u, h / 2u);
+	const uint32_t w2 = std::max(1u, w1 / 2u);
+	const uint32_t h2 = std::max(1u, h1 / 2u);
+	const uint64_t px = uint64_t(w) * h + uint64_t(w1) * h1 + uint64_t(w2) * h2;
+	return numImages * px * sizeof(uint32_t);
 }
 
 bool ParseCamerasBin(const std::filesystem::path &path, std::unordered_map<uint32_t, ColmapCamera> &out,
@@ -509,17 +596,6 @@ bool ParsePoints3DBin(const std::filesystem::path &path, bool applyConvertAxes, 
 	return true;
 }
 
-uint64_t HashCell(int32_t ix, int32_t iy, int32_t iz)
-{
-	uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(ix)) * 73856093ull;
-	h ^= static_cast<uint64_t>(static_cast<uint32_t>(iy)) * 19349663ull;
-	h ^= static_cast<uint64_t>(static_cast<uint32_t>(iz)) * 83492791ull;
-	h ^= h >> 33;
-	h *= 0xff51afd7ed558ccdull;
-	h ^= h >> 33;
-	return h;
-}
-
 void InsertBestDist(std::array<float, 3> &best, float d2)
 {
 	if (d2 < best[0])
@@ -741,98 +817,202 @@ void InitializeSplatScalesFrom3NN(SplatSoA &splats, float minDistSq, float maxDi
 		return;
 	}
 
-	math::vec3 center{};
-	float      radius = 1.0f;
-	ComputeRobustSceneBounds(splats, center, radius);
-	const float cellSize    = std::max((2.0f * radius) / std::cbrt(static_cast<float>(n)), 1e-4f);
-	const float invCellSize = 1.0f / cellSize;
+	struct KdPoint
+	{
+		float    coord[3];
+		uint32_t origIdx;
+	};
+	struct KdNode
+	{
+		float    splitVal;
+		uint32_t begin;
+		uint32_t count;               // > 0 for leaf; 0 for internal node
+		uint32_t rightAndAxis;        // Internal: bits 0..1 = split axis, bits 2..31 = right child index
+	};
 
-	std::unordered_map<uint64_t, uint32_t> head;
-	head.reserve(n * 2);
-	std::vector<uint32_t> next(n, UINT32_MAX);
-	std::vector<int32_t>  cellX(n), cellY(n), cellZ(n);
-
+	std::vector<KdPoint> pts;
+	pts.reserve(n);
 	for (uint32_t i = 0; i < n; ++i)
 	{
-		const int32_t ix = static_cast<int32_t>(std::floor((splats.posX[i] - center.x) * invCellSize));
-		const int32_t iy = static_cast<int32_t>(std::floor((splats.posY[i] - center.y) * invCellSize));
-		const int32_t iz = static_cast<int32_t>(std::floor((splats.posZ[i] - center.z) * invCellSize));
-		cellX[i]         = ix;
-		cellY[i]         = iy;
-		cellZ[i]         = iz;
-		const uint64_t h = HashCell(ix, iy, iz);
-		auto [it, ins]   = head.emplace(h, i);
-		if (!ins)
+		const float px = splats.posX[i];
+		const float py = splats.posY[i];
+		const float pz = splats.posZ[i];
+		if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))
 		{
-			next[i]    = it->second;
-			it->second = i;
+			pts.push_back({{px, py, pz}, i});
+		}
+		else
+		{
+			const float logS = 0.5f * std::log(minDistSq);
+			splats.scaleX[i] = splats.scaleY[i] = splats.scaleZ[i] = logS;
 		}
 	}
-
-	for (uint32_t i = 0; i < n; ++i)
+	if (pts.size() <= 1)
 	{
-		std::array<float, 3> best{kInf, kInf, kInf};
-		const float          px = splats.posX[i], py = splats.posY[i], pz = splats.posZ[i];
-		const int32_t        cx = cellX[i], cy = cellY[i], cz = cellZ[i];
-
-		for (int32_t ring = 0; ring <= 4; ++ring)
+		const float logS = 0.5f * std::log(std::clamp(1.0f, minDistSq, maxDistSq));
+		for (const KdPoint &p : pts)
 		{
-			for (int32_t dz = -ring; dz <= ring; ++dz)
-			{
-				for (int32_t dy = -ring; dy <= ring; ++dy)
-				{
-					for (int32_t dx = -ring; dx <= ring; ++dx)
-					{
-						if (ring > 0 && std::max({std::abs(dx), std::abs(dy), std::abs(dz)}) != ring)
-						{
-							continue;
-						}
-						const auto it = head.find(HashCell(cx + dx, cy + dy, cz + dz));
-						if (it == head.end())
-						{
-							continue;
-						}
-						for (uint32_t j = it->second; j != UINT32_MAX; j = next[j])
-						{
-							if (j == i)
-							{
-								continue;
-							}
-							const float ddx = splats.posX[j] - px;
-							const float ddy = splats.posY[j] - py;
-							const float ddz = splats.posZ[j] - pz;
-							InsertBestDist(best, ddx * ddx + ddy * ddy + ddz * ddz);
-						}
-					}
-				}
-			}
-			const float minOuterDist = static_cast<float>(ring) * cellSize;
-			if (std::isfinite(best[2]) && best[2] <= minOuterDist * minOuterDist)
-			{
-				break;
-			}
+			splats.scaleX[p.origIdx] = splats.scaleY[p.origIdx] = splats.scaleZ[p.origIdx] = logS;
+		}
+		return;
+	}
+
+	constexpr uint32_t  kLeafSize = 16;
+	std::vector<KdNode> nodes;
+	nodes.reserve((pts.size() / (kLeafSize / 2u)) + 8u);
+
+	struct BuildFrame
+	{
+		uint32_t nodeIdx;
+		uint32_t begin;
+		uint32_t end;
+	};
+	nodes.push_back({});
+	std::vector<BuildFrame> buildStack;
+	buildStack.reserve(64);
+	buildStack.push_back({0u, 0u, static_cast<uint32_t>(pts.size())});
+
+	while (!buildStack.empty())
+	{
+		const BuildFrame frame = buildStack.back();
+		buildStack.pop_back();
+		const uint32_t count = frame.end - frame.begin;
+		if (count <= kLeafSize)
+		{
+			nodes[frame.nodeIdx] = {0.0f, frame.begin, count, 0u};
+			continue;
 		}
 
-		if (!std::isfinite(best[2]))
+		float minC[3] = {kInf, kInf, kInf};
+		float maxC[3] = {-kInf, -kInf, -kInf};
+		for (uint32_t i = frame.begin; i < frame.end; ++i)
 		{
-			// Rare outlier fallback: linear scan keeps output deterministic and accurate.
-			best = {kInf, kInf, kInf};
-			for (uint32_t j = 0; j < n; ++j)
+			for (int a = 0; a < 3; ++a)
 			{
-				if (j == i)
+				minC[a] = std::min(minC[a], pts[i].coord[a]);
+				maxC[a] = std::max(maxC[a], pts[i].coord[a]);
+			}
+		}
+		const float    ext0 = maxC[0] - minC[0];
+		const float    ext1 = maxC[1] - minC[1];
+		const float    ext2 = maxC[2] - minC[2];
+		const uint32_t axis = (ext1 > ext0 && ext1 >= ext2) ? 1u : ((ext2 > ext0 && ext2 > ext1) ? 2u : 0u);
+
+		const uint32_t mid = frame.begin + count / 2u;
+		std::nth_element(pts.begin() + static_cast<std::ptrdiff_t>(frame.begin),
+		                 pts.begin() + static_cast<std::ptrdiff_t>(mid),
+		                 pts.begin() + static_cast<std::ptrdiff_t>(frame.end),
+		                 [axis](const KdPoint &a, const KdPoint &b) { return a.coord[axis] < b.coord[axis]; });
+
+		const float    splitVal = pts[mid].coord[axis];
+		const uint32_t leftIdx  = static_cast<uint32_t>(nodes.size());
+		nodes.push_back({});
+		const uint32_t rightIdx = static_cast<uint32_t>(nodes.size());
+		nodes.push_back({});
+		nodes[frame.nodeIdx] = {splitVal, leftIdx, 0u, (rightIdx << 2) | axis};
+
+		buildStack.push_back({rightIdx, mid, frame.end});
+		buildStack.push_back({leftIdx, frame.begin, mid});
+	}
+
+	// Exact parallel 3-NN query across the balanced KD-tree (O(N log N) even with far outdoor outliers).
+	const size_t numPts     = pts.size();
+	const size_t hwThreads  = std::max<size_t>(1u, std::thread::hardware_concurrency());
+	const size_t numThreads = (numPts >= 4096u) ? std::min<size_t>(hwThreads, numPts / 2048u) : 1u;
+
+	auto queryRange = [&](size_t start, size_t stop) {
+		struct QueryFrame
+		{
+			uint32_t nodeIdx;
+			float    minDistSq;
+		};
+		std::array<QueryFrame, 64> stack{};
+
+		for (size_t qi = start; qi < stop; ++qi)
+		{
+			const KdPoint       &q    = pts[qi];
+			std::array<float, 3> best = {kInf, kInf, kInf};
+
+			uint32_t sp = 0;
+			stack[sp++] = {0u, 0.0f};
+			while (sp > 0)
+			{
+				const QueryFrame cur = stack[--sp];
+				if (cur.minDistSq >= best[2])
 				{
 					continue;
 				}
-				const float ddx = splats.posX[j] - px;
-				const float ddy = splats.posY[j] - py;
-				const float ddz = splats.posZ[j] - pz;
-				InsertBestDist(best, ddx * ddx + ddy * ddy + ddz * ddz);
-			}
-		}
+				const KdNode &node = nodes[cur.nodeIdx];
+				if (node.count > 0)
+				{
+					const uint32_t end = node.begin + node.count;
+					for (uint32_t j = node.begin; j < end; ++j)
+					{
+						if (pts[j].origIdx == q.origIdx)
+						{
+							continue;
+						}
+						const float dx = pts[j].coord[0] - q.coord[0];
+						const float dy = pts[j].coord[1] - q.coord[1];
+						const float dz = pts[j].coord[2] - q.coord[2];
+						InsertBestDist(best, dx * dx + dy * dy + dz * dz);
+					}
+					continue;
+				}
 
-		const float meanD2 = (best[0] + best[1] + best[2]) / 3.0f;
-		const float logS   = 0.5f * std::log(std::clamp(meanD2, minDistSq, maxDistSq));
-		splats.scaleX[i] = splats.scaleY[i] = splats.scaleZ[i] = logS;
+				const uint32_t axis     = node.rightAndAxis & 3u;
+				const uint32_t rightIdx = node.rightAndAxis >> 2;
+				const uint32_t leftIdx  = node.begin;
+				const float    diff     = q.coord[axis] - node.splitVal;
+				const float    diffSq   = diff * diff;
+				const uint32_t nearIdx  = (diff <= 0.0f) ? leftIdx : rightIdx;
+				const uint32_t farIdx   = (diff <= 0.0f) ? rightIdx : leftIdx;
+				if (diffSq < best[2])
+				{
+					stack[sp++] = {farIdx, diffSq};
+				}
+				stack[sp++] = {nearIdx, 0.0f};
+			}
+
+			uint32_t found = 0;
+			float    sum   = 0.0f;
+			for (float d2 : best)
+			{
+				if (std::isfinite(d2))
+				{
+					sum += d2;
+					++found;
+				}
+			}
+			const float meanD2       = found > 0 ? (sum / float(found)) : minDistSq;
+			const float logS         = 0.5f * std::log(std::clamp(meanD2, minDistSq, maxDistSq));
+			splats.scaleX[q.origIdx] = splats.scaleY[q.origIdx] = splats.scaleZ[q.origIdx] = logS;
+		}
+	};
+
+	if (numThreads <= 1)
+	{
+		queryRange(0, numPts);
+	}
+	else
+	{
+		std::vector<std::thread> workers;
+		workers.reserve(numThreads);
+		const size_t chunk = (numPts + numThreads - 1u) / numThreads;
+		for (size_t t = 0; t < numThreads; ++t)
+		{
+			const size_t start = t * chunk;
+			if (start >= numPts)
+			{
+				break;
+			}
+			const size_t stop = std::min(numPts, start + chunk);
+			workers.emplace_back([&, start, stop]() { queryRange(start, stop); });
+		}
+		for (std::thread &worker : workers)
+		{
+			worker.join();
+		}
 	}
 }
 
@@ -887,14 +1067,24 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 	}
 
 	const std::filesystem::path imagesDir = datasetDir / "images";
-	std::vector<ColmapImage>    images;
-	images.reserve(static_cast<size_t>(numImages));
+
+	struct PendingImage
+	{
+		ColmapImage  img;
+		ColmapCamera cam;
+		double       qvec[4]{};
+		double       tvec[3]{};
+	};
+	std::vector<PendingImage> pending;
+	pending.reserve(static_cast<size_t>(numImages));
 
 	uint32_t dstW = options.targetWidth;
 	uint32_t dstH = options.targetHeight;
 
+	// Account for the full 3-level mip chain (w*h + (w/2)*(h/2) + (w/4)*(h/4) ~= 1.3125 * mip0).
 	auto resolveAutoTargetSize = [&](uint32_t srcW, uint32_t srcH) {
-		double scale = 1.0;
+		constexpr double kMipChainFactor = 1.0 + 0.25 + 0.0625;
+		double           scale           = 1.0;
 		if (options.maxDimension > 0)
 		{
 			const uint32_t maxSide = std::max(srcW, srcH);
@@ -906,7 +1096,8 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 		if (options.maxTotalImageBytes > 0 && numImages > 0)
 		{
 			const double fullBytes = static_cast<double>(numImages) * static_cast<double>(srcW) *
-			                         static_cast<double>(srcH) * static_cast<double>(sizeof(uint32_t));
+			                         static_cast<double>(srcH) * static_cast<double>(sizeof(uint32_t)) *
+			                         kMipChainFactor;
 			if (fullBytes > static_cast<double>(options.maxTotalImageBytes))
 			{
 				scale = std::min(scale, std::sqrt(static_cast<double>(options.maxTotalImageBytes) / fullBytes));
@@ -922,18 +1113,48 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 			dstW = srcW;
 			dstH = srcH;
 		}
+
+		// Guarantee exact integer mip-chain total <= maxTotalImageBytes even under odd/tiny rounding.
+		if (options.maxTotalImageBytes > 0 && numImages > 0)
+		{
+			while (ComputeTotalMipChainBytes(numImages, dstW, dstH) > options.maxTotalImageBytes &&
+			       (dstW > 2u || dstH > 2u))
+			{
+				scale *= 0.995;
+				const uint32_t nextW = std::max(2u, static_cast<uint32_t>(std::floor(static_cast<double>(srcW) * scale)) & ~1u);
+				const uint32_t nextH = std::max(2u, static_cast<uint32_t>(std::floor(static_cast<double>(srcH) * scale)) & ~1u);
+				if (nextW == dstW && nextH == dstH)
+				{
+					if (dstW >= dstH && dstW > 2u)
+					{
+						dstW -= 2u;
+					}
+					else if (dstH > 2u)
+					{
+						dstH -= 2u;
+					}
+					else
+					{
+						dstW -= 2u;
+					}
+				}
+				else
+				{
+					dstW = nextW;
+					dstH = nextH;
+				}
+			}
+		}
 	};
 
 	for (uint64_t i = 0; i < numImages; ++i)
 	{
-		ColmapImage img{};
-		double      qvec[4]{};
-		double      tvec[3]{};
-		uint64_t    numPts2D = 0;
-		if (!reader.Read(img.id) ||
-		    !reader.Read(qvec[0]) || !reader.Read(qvec[1]) || !reader.Read(qvec[2]) || !reader.Read(qvec[3]) ||
-		    !reader.Read(tvec[0]) || !reader.Read(tvec[1]) || !reader.Read(tvec[2]) ||
-		    !reader.Read(img.cameraId) || !reader.ReadCString(img.name) || !reader.Read(numPts2D))
+		PendingImage entry{};
+		uint64_t     numPts2D = 0;
+		if (!reader.Read(entry.img.id) ||
+		    !reader.Read(entry.qvec[0]) || !reader.Read(entry.qvec[1]) || !reader.Read(entry.qvec[2]) || !reader.Read(entry.qvec[3]) ||
+		    !reader.Read(entry.tvec[0]) || !reader.Read(entry.tvec[1]) || !reader.Read(entry.tvec[2]) ||
+		    !reader.Read(entry.img.cameraId) || !reader.ReadCString(entry.img.name) || !reader.Read(numPts2D))
 		{
 			SetError(errorOut, "truncated images.bin entry");
 			return false;
@@ -944,40 +1165,121 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 			return false;
 		}
 
-		const auto camIt = cameras.find(img.cameraId);
+		const auto camIt = cameras.find(entry.img.cameraId);
 		if (camIt == cameras.end())
 		{
-			SetError(errorOut, "images.bin references unknown camera_id " + std::to_string(img.cameraId));
+			SetError(errorOut, "images.bin references unknown camera_id " + std::to_string(entry.img.cameraId));
 			return false;
 		}
-		const ColmapCamera &cam = camIt->second;
+		entry.cam = camIt->second;
+		pending.push_back(std::move(entry));
+	}
 
-		uint32_t imgW = cam.width;
-		uint32_t imgH = cam.height;
-		if (options.loadImages)
+	if (options.loadImages)
+	{
+		size_t startIdx = 0;
+		if (dstW == 0 || dstH == 0)
 		{
-			const std::filesystem::path imgPath = imagesDir / img.name;
-			if (!LoadImageRgba8(imgPath, imgW, imgH, img.pixelsRgba8, errorOut))
+			uint32_t              imgW = pending[0].cam.width;
+			uint32_t              imgH = pending[0].cam.height;
+			std::vector<uint32_t> rawPixels;
+			if (!LoadImageRgba8(imagesDir / pending[0].img.name, imgW, imgH, rawPixels, errorOut))
 			{
 				return false;
 			}
-			if (dstW == 0 || dstH == 0)
-			{
-				resolveAutoTargetSize(imgW, imgH);
-			}
+			resolveAutoTargetSize(imgW, imgH);
 			if (imgW != dstW || imgH != dstH)
 			{
-				img.pixelsRgba8 = ResizeRgba8Bilinear(img.pixelsRgba8, imgW, imgH, dstW, dstH);
+				pending[0].img.pixelsRgba8 = ResizeRgba8AreaAverage(rawPixels, imgW, imgH, dstW, dstH);
 			}
-		}
-		else if (dstW == 0 || dstH == 0)
-		{
-			resolveAutoTargetSize(cam.width, cam.height);
+			else
+			{
+				pending[0].img.pixelsRgba8 = std::move(rawPixels);
+			}
+			startIdx = 1;
 		}
 
-		BuildRendererCameraFromColmap(cam, qvec, tvec, dstW, dstH, options.nearPlane, options.farPlane,
-		                              options.applyConvertAxes, img);
-		images.push_back(std::move(img));
+		if (startIdx < pending.size())
+		{
+			const size_t             remaining  = pending.size() - startIdx;
+			const size_t             hwThreads  = std::max<size_t>(1u, std::thread::hardware_concurrency());
+			const size_t             numThreads = std::min<size_t>(hwThreads, remaining);
+			std::atomic<size_t>      nextIdx{startIdx};
+			std::atomic<bool>        failed{false};
+			std::vector<std::string> itemErrors(pending.size());
+
+			auto decodeWorker = [&]() {
+				while (!failed.load(std::memory_order_relaxed))
+				{
+					const size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+					if (idx >= pending.size())
+					{
+						break;
+					}
+					uint32_t              imgW = pending[idx].cam.width;
+					uint32_t              imgH = pending[idx].cam.height;
+					std::vector<uint32_t> rawPixels;
+					std::string           localErr;
+					if (!LoadImageRgba8(imagesDir / pending[idx].img.name, imgW, imgH, rawPixels, &localErr))
+					{
+						itemErrors[idx] = std::move(localErr);
+						failed.store(true, std::memory_order_relaxed);
+						break;
+					}
+					if (imgW != dstW || imgH != dstH)
+					{
+						pending[idx].img.pixelsRgba8 = ResizeRgba8AreaAverage(rawPixels, imgW, imgH, dstW, dstH);
+					}
+					else
+					{
+						pending[idx].img.pixelsRgba8 = std::move(rawPixels);
+					}
+				}
+			};
+
+			if (numThreads <= 1)
+			{
+				decodeWorker();
+			}
+			else
+			{
+				std::vector<std::thread> workers;
+				workers.reserve(numThreads);
+				for (size_t t = 0; t < numThreads; ++t)
+				{
+					workers.emplace_back(decodeWorker);
+				}
+				for (std::thread &worker : workers)
+				{
+					worker.join();
+				}
+			}
+
+			if (failed.load(std::memory_order_relaxed))
+			{
+				for (size_t idx = startIdx; idx < pending.size(); ++idx)
+				{
+					if (!itemErrors[idx].empty())
+					{
+						SetError(errorOut, itemErrors[idx]);
+						return false;
+					}
+				}
+			}
+		}
+	}
+	else if (dstW == 0 || dstH == 0)
+	{
+		resolveAutoTargetSize(pending[0].cam.width, pending[0].cam.height);
+	}
+
+	std::vector<ColmapImage> images;
+	images.reserve(pending.size());
+	for (PendingImage &entry : pending)
+	{
+		BuildRendererCameraFromColmap(entry.cam, entry.qvec, entry.tvec, dstW, dstH, options.nearPlane, options.farPlane,
+		                              options.applyConvertAxes, entry.img);
+		images.push_back(std::move(entry.img));
 	}
 
 	std::sort(images.begin(), images.end(), [](const ColmapImage &a, const ColmapImage &b) {

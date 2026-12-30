@@ -2,8 +2,8 @@
 // Owned by Track 2 (train-optim-author).
 //
 // Portability constraints:
-//   - 16x8 = 128 threads/WG (fits Android Vulkan 1.3 floor)
-//   - <= 10.5 KB TGSM (fits 16 KB Android Vulkan 1.3 floor)
+//   - 16x8 = 128 threads/WG for trainLossTile, 128 threads/WG for trainLossReduce (Android Vulkan 1.3 floor)
+//   - 10,480 B TGSM (trainLossTile) + 2,048 B TGSM (trainLossReduce) = 12,528 B (12.23 KiB <= 12.5 KB < 16 KB floor)
 //   - 0 Float16, 0 StorageInputOutput16, 0 GroupNonUniform* wave ops
 
 import RojoRHI;
@@ -33,21 +33,24 @@ groupshared float  sD2[LOSS_WIN_H][LOSS_WIN_W];
 groupshared float  sDssim[TRAIN_LOSS_TILE_H][TRAIN_LOSS_TILE_W];
 groupshared float4 sTileSum[TRAIN_TILE_THREADS];
 
-float loadPredHalo(uint ch, uint hy, uint hx)
+[ForceInline]
+float loadPredHalo<let CH : uint>(uint hy, uint hx)
 {
-    if (ch == 0u) return sPredR[hy][hx];
-    if (ch == 1u) return sPredG[hy][hx];
+    if (CH == 0u) return sPredR[hy][hx];
+    if (CH == 1u) return sPredG[hy][hx];
     return sPredB[hy][hx];
 }
 
-float loadGtHalo(uint ch, uint hy, uint hx)
+[ForceInline]
+float loadGtHalo<let CH : uint>(uint hy, uint hx)
 {
-    if (ch == 0u) return sGtR[hy][hx];
-    if (ch == 1u) return sGtG[hy][hx];
+    if (CH == 0u) return sGtR[hy][hx];
+    if (CH == 1u) return sGtG[hy][hx];
     return sGtB[hy][hx];
 }
 
-float conv3x3Win(uint cy, uint cx, uint which)
+[ForceInline]
+float conv3x3Win<let WHICH : uint>(uint cy, uint cx)
 {
     float acc = 0.0;
     [unroll]
@@ -56,13 +59,13 @@ float conv3x3Win(uint cy, uint cx, uint which)
         float wy = (dy == 0) ? SSIM_W0 : SSIM_W1;
         uint  ry = uint(int(cy) + dy);
         float v0, v1, v2;
-        if (which == 0u)
+        if (WHICH == 0u)
         {
             v0 = sD0[ry][cx - 1u];
             v1 = sD0[ry][cx];
             v2 = sD0[ry][cx + 1u];
         }
-        else if (which == 1u)
+        else if (WHICH == 1u)
         {
             v0 = sD1[ry][cx - 1u];
             v1 = sD1[ry][cx];
@@ -77,6 +80,92 @@ float conv3x3Win(uint cy, uint cx, uint which)
         acc += wy * (SSIM_W1 * (v0 + v2) + SSIM_W0 * v1);
     }
     return acc;
+}
+
+[ForceInline]
+void evalSsimChannel<let CH : uint>(TrainLossRoot root, uint lx, uint ly, uint lid,
+                                    int tileOriginX, int tileOriginY,
+                                    float xVal, float yVal, float ssimGradScale,
+                                    inout float dssimSum3, out float gradOut)
+{
+    // Stage A: compute per-window SSIM & (d0, d1, d2) across the 18x10 window grid.
+    for (uint idx = lid; idx < LOSS_WIN_PIXELS; idx += TRAIN_TILE_THREADS)
+    {
+        uint wx = idx % LOSS_WIN_W;
+        uint wy = idx / LOSS_WIN_W;
+        int  gx = tileOriginX + int(wx) - 1;
+        int  gy = tileOriginY + int(wy) - 1;
+
+        float d0Val = 0.0;
+        float d1Val = 0.0;
+        float d2Val = 0.0;
+        float dssimVal = 0.0;
+
+        if (gx >= 0 && gx < int(root.width) && gy >= 0 && gy < int(root.height))
+        {
+            uint hx = wx + 1u;
+            uint hy = wy + 1u;
+            float mu1 = 0.0, e11 = 0.0, mu2 = 0.0, e22 = 0.0, e12 = 0.0;
+
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                float vy = (dy == 0) ? SSIM_W0 : SSIM_W1;
+                uint  ry = uint(int(hy) + dy);
+                float x0 = loadPredHalo<CH>(ry, hx - 1u);
+                float x1 = loadPredHalo<CH>(ry, hx);
+                float x2 = loadPredHalo<CH>(ry, hx + 1u);
+                float y0 = loadGtHalo<CH>(ry, hx - 1u);
+                float y1 = loadGtHalo<CH>(ry, hx);
+                float y2 = loadGtHalo<CH>(ry, hx + 1u);
+
+                mu1 += vy * (SSIM_W1 * (x0 + x2) + SSIM_W0 * x1);
+                e11 += vy * (SSIM_W1 * (x0 * x0 + x2 * x2) + SSIM_W0 * (x1 * x1));
+                mu2 += vy * (SSIM_W1 * (y0 + y2) + SSIM_W0 * y1);
+                e22 += vy * (SSIM_W1 * (y0 * y0 + y2 * y2) + SSIM_W0 * (y1 * y1));
+                e12 += vy * (SSIM_W1 * (x0 * y0 + x2 * y2) + SSIM_W0 * (x1 * y1));
+            }
+
+            float sig1  = e11 - mu1 * mu1;
+            float sig2  = e22 - mu2 * mu2;
+            float sig12 = e12 - mu1 * mu2;
+
+            float C = 2.0 * mu1 * mu2 + root.ssimC1;
+            float D = 2.0 * sig12 + root.ssimC2;
+            float A = mu1 * mu1 + mu2 * mu2 + root.ssimC1;
+            float B = sig1 + sig2 + root.ssimC2;
+
+            float invAB    = 1.0 / (A * B);
+            float ssimVal  = (C * D) * invAB;
+            float cdInvAB2 = ssimVal * invAB;
+
+            d0Val    = mu2 * (D - C) * invAB - mu1 * cdInvAB2 * (B - A);
+            d1Val    = -cdInvAB2 * A;
+            d2Val    = C * invAB;
+            dssimVal = 1.0 - ssimVal;
+        }
+
+        sD0[wy][wx] = d0Val;
+        sD1[wy][wx] = d1Val;
+        sD2[wy][wx] = d2Val;
+        if (wx >= 1u && wx <= TRAIN_LOSS_TILE_W && wy >= 1u && wy <= TRAIN_LOSS_TILE_H)
+        {
+            sDssim[wy - 1u][wx - 1u] = dssimVal;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage B: symmetric 3x3 transpose filter over (sD0, sD1, sD2) for interior 16x8 pixels.
+    float f0 = conv3x3Win<0u>(ly + 1u, lx + 1u);
+    float f1 = conv3x3Win<1u>(ly + 1u, lx + 1u);
+    float f2 = conv3x3Win<2u>(ly + 1u, lx + 1u);
+    gradOut  = ssimGradScale * (f0 + xVal * f1 + yVal * f2);
+
+    dssimSum3 += sDssim[ly][lx];
+    if (CH < 2u)
+    {
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 [shader("compute")]
@@ -147,91 +236,10 @@ void trainLossTile(uint3 dispatchThreadId : SV_DispatchThreadID,
         float3 dLSsim    = float3(0.0, 0.0, 0.0);
         float  ssimGradScale = -2.0 * root.lambdaSsim * invN;
 
-        for (uint ch = 0u; ch < 3u; ++ch)
-        {
-            // Stage A: compute per-window SSIM & (d0, d1, d2) across the 18x10 window grid.
-            for (uint idx = lid; idx < LOSS_WIN_PIXELS; idx += TRAIN_TILE_THREADS)
-            {
-                uint wx = idx % LOSS_WIN_W;
-                uint wy = idx / LOSS_WIN_W;
-                int  gx = tileOriginX + int(wx) - 1;
-                int  gy = tileOriginY + int(wy) - 1;
-
-                float d0Val = 0.0;
-                float d1Val = 0.0;
-                float d2Val = 0.0;
-                float dssimVal = 0.0;
-
-                if (gx >= 0 && gx < int(root.width) && gy >= 0 && gy < int(root.height))
-                {
-                    uint hx = wx + 1u;
-                    uint hy = wy + 1u;
-                    float mu1 = 0.0, e11 = 0.0, mu2 = 0.0, e22 = 0.0, e12 = 0.0;
-
-                    [unroll]
-                    for (int dy = -1; dy <= 1; ++dy)
-                    {
-                        float vy = (dy == 0) ? SSIM_W0 : SSIM_W1;
-                        uint  ry = uint(int(hy) + dy);
-                        float x0 = loadPredHalo(ch, ry, hx - 1u);
-                        float x1 = loadPredHalo(ch, ry, hx);
-                        float x2 = loadPredHalo(ch, ry, hx + 1u);
-                        float y0 = loadGtHalo(ch, ry, hx - 1u);
-                        float y1 = loadGtHalo(ch, ry, hx);
-                        float y2 = loadGtHalo(ch, ry, hx + 1u);
-
-                        mu1 += vy * (SSIM_W1 * (x0 + x2) + SSIM_W0 * x1);
-                        e11 += vy * (SSIM_W1 * (x0 * x0 + x2 * x2) + SSIM_W0 * (x1 * x1));
-                        mu2 += vy * (SSIM_W1 * (y0 + y2) + SSIM_W0 * y1);
-                        e22 += vy * (SSIM_W1 * (y0 * y0 + y2 * y2) + SSIM_W0 * (y1 * y1));
-                        e12 += vy * (SSIM_W1 * (x0 * y0 + x2 * y2) + SSIM_W0 * (x1 * y1));
-                    }
-
-                    float sig1  = e11 - mu1 * mu1;
-                    float sig2  = e22 - mu2 * mu2;
-                    float sig12 = e12 - mu1 * mu2;
-
-                    float C = 2.0 * mu1 * mu2 + root.ssimC1;
-                    float D = 2.0 * sig12 + root.ssimC2;
-                    float A = mu1 * mu1 + mu2 * mu2 + root.ssimC1;
-                    float B = sig1 + sig2 + root.ssimC2;
-
-                    float invAB    = 1.0 / (A * B);
-                    float ssimVal  = (C * D) * invAB;
-                    float cdInvAB2 = ssimVal * invAB;
-
-                    d0Val    = mu2 * (D - C) * invAB - mu1 * cdInvAB2 * (B - A);
-                    d1Val    = -cdInvAB2 * A;
-                    d2Val    = C * invAB;
-                    dssimVal = 1.0 - ssimVal;
-                }
-
-                sD0[wy][wx] = d0Val;
-                sD1[wy][wx] = d1Val;
-                sD2[wy][wx] = d2Val;
-                if (wx >= 1u && wx <= TRAIN_LOSS_TILE_W && wy >= 1u && wy <= TRAIN_LOSS_TILE_H)
-                {
-                    sDssim[wy - 1u][wx - 1u] = dssimVal;
-                }
-            }
-            GroupMemoryBarrierWithGroupSync();
-
-            // Stage B: symmetric 3x3 transpose filter over (sD0, sD1, sD2) for interior 16x8 pixels.
-            float f0 = conv3x3Win(ly + 1u, lx + 1u, 0u);
-            float f1 = conv3x3Win(ly + 1u, lx + 1u, 1u);
-            float f2 = conv3x3Win(ly + 1u, lx + 1u, 2u);
-
-            float xVal = (ch == 0u) ? predC.x : ((ch == 1u) ? predC.y : predC.z);
-            float yVal = (ch == 0u) ? gtC.x   : ((ch == 1u) ? gtC.y   : gtC.z);
-            float gCh  = ssimGradScale * (f0 + xVal * f1 + yVal * f2);
-
-            if (ch == 0u)      dLSsim.x = gCh;
-            else if (ch == 1u) dLSsim.y = gCh;
-            else               dLSsim.z = gCh;
-
-            dssimSum3 += sDssim[ly][lx];
-            GroupMemoryBarrierWithGroupSync();
-        }
+        // Compile-time unrolled RGB channels eliminate dynamic channel indexing/branching.
+        evalSsimChannel<0u>(root, lx, ly, lid, tileOriginX, tileOriginY, predC.x, gtC.x, ssimGradScale, dssimSum3, dLSsim.x);
+        evalSsimChannel<1u>(root, lx, ly, lid, tileOriginX, tileOriginY, predC.y, gtC.y, ssimGradScale, dssimSum3, dLSsim.y);
+        evalSsimChannel<2u>(root, lx, ly, lid, tileOriginX, tileOriginY, predC.z, gtC.z, ssimGradScale, dssimSum3, dLSsim.z);
 
         dssimPx = dssimSum3 * (1.0 / 3.0);
         dL += dLSsim;
@@ -271,15 +279,16 @@ void trainLossTile(uint3 dispatchThreadId : SV_DispatchThreadID,
     }
 }
 
-groupshared float4 sReduce[TRAIN_GROUP_SIZE];
+// 128 threads/WG reduction (2,048 B TGSM) matches the strict Android Vulkan 1.3 workgroup floor.
+groupshared float4 sReduce[TRAIN_TILE_THREADS];
 
 [shader("compute")]
-[numthreads(TRAIN_GROUP_SIZE, 1, 1)]
+[numthreads(TRAIN_TILE_THREADS, 1, 1)]
 void trainLossReduce(uint lid : SV_GroupIndex)
 {
     TrainLossRoot root = rojoRHI::root<TrainLossRoot>();
     float4 acc = float4(0.0, 0.0, 0.0, 0.0);
-    for (uint t = lid; t < root.tileCount; t += TRAIN_GROUP_SIZE)
+    for (uint t = lid; t < root.tileCount; t += TRAIN_TILE_THREADS)
     {
         acc += rojoRHI::load<float4>(root.tileLoss, t);
     }
@@ -287,7 +296,7 @@ void trainLossReduce(uint lid : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     [unroll]
-    for (uint stride = TRAIN_GROUP_SIZE / 2u; stride > 0u; stride >>= 1u)
+    for (uint stride = TRAIN_TILE_THREADS / 2u; stride > 0u; stride >>= 1u)
     {
         if (lid < stride)
         {

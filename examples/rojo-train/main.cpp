@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -39,6 +40,8 @@ struct CliOptions
 	uint32_t              seed           = 42;
 	float                 lambdaL2       = -1.0f;        // < 0 uses TrainHyperParams default
 	float                 gradThresh     = -1.0f;        // < 0 uses TrainHyperParams default
+	float                 compactBox     = -1.0f;        // < 0 uses TrainHyperParams default
+	float                 lateEntropyReg = -1.0f;        // < 0 uses TrainHyperParams default
 	bool                  hasOrbitTarget = false;
 	float                 orbitTarget[3] = {0.0f, 0.0f, 0.0f};
 	float                 orbitRadius    = 0.0f;
@@ -46,6 +49,7 @@ struct CliOptions
 	bool                  densify        = true;
 	bool                  progressiveRes = true;
 	bool                  ssim           = true;
+	bool                  morton         = true;
 	bool                  noWaveOps      = false;
 	bool                  timings        = false;
 	bool                  help           = false;
@@ -73,9 +77,12 @@ void PrintUsage()
 	    << "  --sh-degree <0..3>     Max spherical harmonics degree (default: 3)\n"
 	    << "  --lambda-l2 <F>        Override fused L2 loss weight (default: 4.0)\n"
 	    << "  --grad-thresh <F>      Override densification gradient threshold (default: 0.001)\n"
+	    << "  --compact-box <F>      Override training ellipse-vs-tile box multiplier (default: 0.75)\n"
+	    << "  --late-entropy-reg <F> Override late binary-entropy opacity reg weight (default: 0.002)\n"
 	    << "  --eval-every <N>       Run holdout evaluation every N steps (default: 250, 0 disables)\n"
 	    << "  --seed <N>             PRNG seed (default: 42)\n"
 	    << "  --no-densify           Disable adaptive densification and pruning\n"
+	    << "  --no-morton            Disable post-densify/prune GPU Morton reorder\n"
 	    << "  --no-progressive-res   Train at full resolution from step 1\n"
 	    << "  --no-ssim              Disable fused 3x3 SSIM loss (use L1/L2 only)\n"
 	    << "  --no-wave-ops          Force portable TGSM backward reduction\n"
@@ -254,6 +261,22 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 				return false;
 			}
 		}
+		else if (arg == "--compact-box")
+		{
+			if (!next(val) || !ParseFloat(val, opts.compactBox) || !std::isfinite(opts.compactBox) || opts.compactBox <= 0.0f)
+			{
+				err = "invalid --compact-box value (expected > 0)";
+				return false;
+			}
+		}
+		else if (arg == "--late-entropy-reg")
+		{
+			if (!next(val) || !ParseFloat(val, opts.lateEntropyReg) || !std::isfinite(opts.lateEntropyReg) || opts.lateEntropyReg < 0.0f)
+			{
+				err = "invalid --late-entropy-reg value (expected >= 0)";
+				return false;
+			}
+		}
 		else if (arg == "--steps")
 		{
 			if (!next(val) || !ParseUint(val, opts.steps))
@@ -327,6 +350,10 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 		else if (arg == "--no-densify")
 		{
 			opts.densify = false;
+		}
+		else if (arg == "--no-morton")
+		{
+			opts.morton = false;
 		}
 		else if (arg == "--no-progressive-res")
 		{
@@ -488,6 +515,15 @@ int main(int argc, char *argv[])
 	{
 		cfg.hyper.densifyGradThresh = opts.gradThresh;
 	}
+	if (opts.compactBox > 0.0f)
+	{
+		cfg.hyper.compactBoxMult = opts.compactBox;
+	}
+	if (opts.lateEntropyReg >= 0.0f)
+	{
+		cfg.hyper.lateOpacityRegWeight = opts.lateEntropyReg;
+	}
+	cfg.hyper.enableMortonReorder = opts.morton ? 1u : 0u;
 
 	const auto tCreateStart = std::chrono::steady_clock::now();
 	auto       trainerRes   = msplat::rojo::train::Trainer::Create(device, cfg, dataset.InitData(), dataset.AsDatasetView());
@@ -552,10 +588,37 @@ int main(int argc, char *argv[])
 	}
 	const double trainMs = ElapsedMs(tTrainStart);
 
-	if (opts.timings && opts.steps > 0)
+	if (opts.timings)
 	{
-		std::cout << std::format("  train total: {:.1f} ms ({:.2f} ms/step avg)\n",
-		                         trainMs, trainMs / static_cast<double>(opts.steps));
+		if (opts.steps > 0)
+		{
+			std::cout << std::format("  train total: {:.1f} ms ({:.2f} ms/step avg)\n",
+			                         trainMs, trainMs / static_cast<double>(opts.steps));
+		}
+		auto profRes = trainer.ProfileOneStep(device, 0);
+		if (profRes)
+		{
+			const msplat::rojo::train::TrainPerPassTimings &t     = *profRes;
+			const double                                    denom = t.totalMs > 0.0 ? t.totalMs : 1.0;
+			const auto                                      row   = [denom](const char *label, double ms) {
+				std::cout << std::format("    {:<22} {:8.3f} ms ({:5.1f}%)\n", label, ms, (ms / denom) * 100.0);
+			};
+			std::cout << std::format("  per-pass profile (view 0, {}):\n",
+			                         t.usingWallClock ? "wall-clock" : "GPU scopes");
+			row("Preprocess", t.preprocessMs);
+			row("Sort", t.sortMs);
+			row("TileRanges+Schedule", t.tileRangesMs);
+			row("ForwardTile", t.forwardMs);
+			row("Loss", t.lossMs);
+			row("BackwardTile", t.backwardTileMs);
+			row("BackwardStep+Adam", t.backwardStepMs);
+			std::cout << std::format("    {:<22} {:8.3f} ms (100.0%)\n", "Total", t.totalMs);
+			std::cout << std::format("    ActivePairs: {} | ActiveTiles: {}\n", t.activePairs, t.activeTiles);
+		}
+		else
+		{
+			std::cout << std::format("  per-pass profile unavailable: {}\n", profRes.error().message);
+		}
 	}
 
 	if (!opts.evalDir.empty() && !dataset.EvalViews().empty())

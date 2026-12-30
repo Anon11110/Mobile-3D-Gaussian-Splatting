@@ -619,6 +619,176 @@ ROJO_TEST(RadixSortPairsKeepsSortedKeysAndValues)
 	return true;
 }
 
+// Thoroughly validates RecordPairs for 2-pass (16-bit), 3-pass (24-bit), and 4-pass (32-bit) sorts across
+// Prescan/IntegratedScan and Portable/SubgroupOptimized (gated on caps.waveOps), including stability on
+// equal low bits, partial counts, distinct ScratchPairs()/SortedPairs() aliasing, and sequential pass switching.
+ROJO_TEST(RadixSortPairsMultiPassChecksSortedAndScratch)
+{
+	struct PassCase
+	{
+		uint32_t passes;
+		uint32_t passMask;
+	};
+	constexpr std::array kPassCases{
+	    PassCase{2u, 0x0000FFFFu},
+	    PassCase{3u, 0x00FFFFFFu},
+	    PassCase{4u, 0xFFFFFFFFu},
+	};
+	constexpr std::array kCounts{0u, 1u, 255u, 257u, 1025u, 4099u, 65537u};
+	constexpr uint32_t   kMaxCount = 65537u;
+	constexpr uint32_t   kExtraCap = 64u;
+	constexpr uint32_t   kCapacity = kMaxCount + kExtraCap;
+
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+	Device &device = test.device;
+
+	const Capabilities &caps = device.capabilities();
+	for (const Combination &combination : kCombinations)
+	{
+		if (!RadixSorter::CheckWaveOps(caps, combination.method, combination.variant).has_value())
+		{
+			continue;
+		}
+
+		RadixSorter sorter = RadixSorter::Create(device, kCapacity, combination.method, combination.variant, false).value();
+		Fence       fence  = device.createFence(0, "sort pairs multipass").value();
+		uint64_t    value  = 0;
+
+		for (uint32_t count : kCounts)
+		{
+			const uint32_t          seed = count * 31u + 17u;
+			const std::vector<Pair> pairs =
+			    (count > 0 && (count & 1u) != 0u) ? RandomPairs(count, seed, 0xFFFFFFFFu) : RandomPairs(count, seed, 0xFF07030Fu);
+
+			for (const PassCase &pc : kPassCases)
+			{
+				std::vector<Pair> expected(pairs);
+				std::ranges::stable_sort(expected, {}, [mask = pc.passMask](const Pair &p) { return p.key & mask; });
+
+				Transfer transfer(device);
+				device.beginFrame();
+				CommandList list = device.acquireCommandList(QueueType::Graphics, "sort pairs multipass");
+				if (!pairs.empty())
+				{
+					transfer.Upload(list, std::span(pairs), sorter.Pairs());
+					// RojoRHI tracks copy writes at whole-buffer granularity; order Upload before tail fillBuffer.
+					list.barrier(std::array{GlobalBarrier{
+					    .srcStage  = Stage::Copy,
+					    .srcAccess = Access::CopyWrite,
+					    .dstStage  = Stage::Copy,
+					    .dstAccess = Access::CopyWrite}});
+				}
+				// Sentinel past count verifies nothing beyond count is overwritten in SortedPairs().
+				// SortedPairs()/ScratchPairs() reflect the previous call's parity, so pick the non-Pairs() buffer explicitly.
+				const Buffer   otherBuf   = (sorter.ScratchPairs().bits != sorter.Pairs().bits) ? sorter.ScratchPairs() : sorter.SortedPairs();
+				const uint32_t tailOffset = count * sizeof(Pair);
+				const uint32_t tailBytes  = kExtraCap * sizeof(Pair);
+				if (count < kCapacity)
+				{
+					const uint64_t fillBytes = std::min<uint64_t>(tailBytes, uint64_t(kCapacity - count) * sizeof(Pair));
+					list.fillBuffer(sorter.Pairs(), tailOffset, fillBytes, kUntouched);
+					list.fillBuffer(otherBuf, tailOffset, fillBytes, kUntouched);
+				}
+				transfer.Upload(list, std::span<const uint32_t>(&count, 1), sorter.Count());
+				list.barrier(std::array{kCopyToCompute});
+				sorter.RecordPairs(device, list, pc.passes);
+
+				const Buffer sortedBuf  = sorter.SortedPairs();
+				const Buffer scratchBuf = sorter.ScratchPairs();
+				const Buffer inputBuf   = sorter.Pairs();
+				ROJO_ASSERT(sortedBuf.bits != 0 && scratchBuf.bits != 0);
+				ROJO_ASSERT(sortedBuf.bits != scratchBuf.bits);
+				if ((pc.passes & 1u) == 0u)
+				{
+					ROJO_ASSERT_EQ(inputBuf.bits, sortedBuf.bits);
+					ROJO_ASSERT(inputBuf.bits != scratchBuf.bits);
+				}
+				else
+				{
+					ROJO_ASSERT(inputBuf.bits != sortedBuf.bits);
+					ROJO_ASSERT_EQ(inputBuf.bits, scratchBuf.bits);
+				}
+
+				const uint32_t readCount = count + (count < kCapacity ? std::min(kExtraCap, kCapacity - count) : 0u);
+				list.barrier(std::array{kComputeToCopy});
+				const Buffer readback = transfer.Readback(list, sortedBuf, uint64_t(readCount) * sizeof(Pair));
+				Submit(device, list, fence, ++value);
+				device.wait({fence, value}, UINT64_MAX);
+
+#ifndef MSPLAT_ROJO_NULL
+				const std::vector<Pair> actual = transfer.Read<Pair>(readback, readCount);
+				for (uint32_t i = 0; i < count; ++i)
+				{
+					if (actual[i].key != expected[i].key || actual[i].value != expected[i].value)
+					{
+						std::cerr << combination.name << " (" << pc.passes << " passes, count=" << count << ") at " << i
+						          << ": expected (" << expected[i].key << ", " << expected[i].value << "), got ("
+						          << actual[i].key << ", " << actual[i].value << ")" << std::endl;
+						device.destroy(fence);
+						sorter.Destroy(device);
+						return false;
+					}
+				}
+				if (pc.passes == 3u)
+				{
+					for (uint32_t i = count; i < readCount; ++i)
+					{
+						if (actual[i].key != kUntouched || actual[i].value != kUntouched)
+						{
+							std::cerr << combination.name << " (3 passes, count=" << count << ") overwrote tail at " << i << std::endl;
+							device.destroy(fence);
+							sorter.Destroy(device);
+							return false;
+						}
+					}
+				}
+#endif
+			}
+		}
+
+		// Back-to-back odd -> even -> odd switching on the same sorter verifies m_sortedPairIdx never goes stale.
+		const uint32_t          switchCount = 3001u;
+		const std::vector<Pair> switchPairs = RandomPairs(switchCount, 991u, 0xFFFFFFFFu);
+		for (uint32_t passes : {3u, 2u, 3u, 4u})
+		{
+			const uint32_t    mask = (passes == 4u) ? 0xFFFFFFFFu : ((1u << (passes * 8u)) - 1u);
+			std::vector<Pair> expected(switchPairs);
+			std::ranges::stable_sort(expected, {}, [mask](const Pair &p) { return p.key & mask; });
+
+			Transfer transfer(device);
+			device.beginFrame();
+			CommandList list = device.acquireCommandList(QueueType::Graphics, "sort pairs switch");
+			transfer.Upload(list, std::span(switchPairs), sorter.Pairs());
+			transfer.Upload(list, std::span<const uint32_t>(&switchCount, 1), sorter.Count());
+			list.barrier(std::array{kCopyToCompute});
+			sorter.RecordPairs(device, list, passes);
+			ROJO_ASSERT(sorter.SortedPairs().bits != sorter.ScratchPairs().bits);
+			list.barrier(std::array{kComputeToCopy});
+			const Buffer readback = transfer.Readback(list, sorter.SortedPairs(), switchCount * sizeof(Pair));
+			Submit(device, list, fence, ++value);
+			device.wait({fence, value}, UINT64_MAX);
+#ifndef MSPLAT_ROJO_NULL
+			const std::vector<Pair> actual = transfer.Read<Pair>(readback, switchCount);
+			for (uint32_t i = 0; i < switchCount; ++i)
+			{
+				if (actual[i].key != expected[i].key || actual[i].value != expected[i].value)
+				{
+					std::cerr << combination.name << " switch (" << passes << " passes) at " << i << std::endl;
+					device.destroy(fence);
+					sorter.Destroy(device);
+					return false;
+				}
+			}
+#endif
+		}
+
+		device.destroy(fence);
+		sorter.Destroy(device);
+	}
+	return true;
+}
+
 // Exercises both aligned-4 and unaligned workgroup counts in coalesced IntegratedScan, plus nearly-uniform
 // waves (31 matching lanes + 1 outlier) and partial tail waves in histogramWaves.
 ROJO_TEST(RadixSortHandlesSkewedAndPartialWaveHistograms)
