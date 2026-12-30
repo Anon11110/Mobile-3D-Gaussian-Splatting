@@ -29,6 +29,9 @@ class Trainer
 	// Evaluates all holdout evalViews at `mipLevel` (0 = full res) without modifying parameters.
 	rojoRHI::Result<TrainEvalMetrics> Evaluate(rojoRHI::Device &device, uint32_t mipLevel = 0);
 
+	// Profiles a single training step pass-by-pass without mutating persistent training progress.
+	rojoRHI::Result<TrainPerPassTimings> ProfileOneStep(rojoRHI::Device &device, uint32_t viewIndex = 0);
+
 	// Renders one camera at its native resolution via TrainForward and reads back packed RGBA8 pixels.
 	rojoRHI::Result<std::vector<uint32_t>> RenderViewRgba8(rojoRHI::Device &device, const TrainCamera &camera,
 	                                                       uint32_t activeShDegree);

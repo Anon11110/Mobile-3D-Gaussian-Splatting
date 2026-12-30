@@ -204,7 +204,9 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	    .maxSplatRadius     = params.maxSplatRadius,
 	    .depthScale         = kTrainDepthScale,
 	    .minLogScale        = params.minLogScale,
-	    .maxLogScale        = params.maxLogScale};
+	    .maxLogScale        = params.maxLogScale,
+	    .compactBoxMult     = params.compactBoxMult > 0.0f ? params.compactBoxMult : 1.0f,
+	    .preFlags           = params.uncappedEllipseT ? kTrainPreFlagUncappedT : 0u};
 	std::memcpy(preRoot.view, camera.view, sizeof(preRoot.view));
 	std::memcpy(preRoot.projection, camera.projection, sizeof(preRoot.projection));
 	std::memcpy(preRoot.cameraPos, camera.cameraPos, sizeof(preRoot.cameraPos));

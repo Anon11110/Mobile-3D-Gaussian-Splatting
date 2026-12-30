@@ -244,7 +244,8 @@ void RadixSorter::Destroy(Device &device)
 			*pipeline = {};
 		}
 	}
-	m_baseBytes = 0;
+	m_sortedPairIdx = 0;
+	m_baseBytes     = 0;
 }
 
 Result<void> RadixSorter::AddSlot(Device &device)
@@ -298,7 +299,9 @@ void RadixSorter::RecordPairs(Device &device, CommandList &list, uint32_t passes
 
 void RadixSorter::RecordInternal(Device &device, CommandList &list, uint32_t passes, bool keepPairs)
 {
-	assert(passes == 2 || passes == 4);
+	assert(passes >= 1 && passes <= 4);
+	passes          = std::clamp(passes, 1u, 4u);
+	m_sortedPairIdx = keepPairs ? (passes & 1u) : 0u;
 
 	RadixSortRoot root{
 	    .args        = device.address(m_args),

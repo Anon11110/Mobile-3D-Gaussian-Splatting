@@ -12,11 +12,19 @@ import SplatProjection;
 // ---- Tile & dispatch geometry ----
 static const uint TRAIN_TILE_WIDTH     = 16u;
 static const uint TRAIN_TILE_HEIGHT    = 8u;
-static const uint TRAIN_TILE_THREADS   = 128u; // 16 x 8 = 128 (fits Android Vulkan 128-thread floor)
+static const uint TRAIN_TILE_THREADS   = 128u; // 16 x 8 = 128 (fits Android Vulkan 1.3 128-thread floor)
 static const uint TRAIN_GROUP_SIZE     = 256u; // 1D splat / instance / densify passes
 static const uint TRAIN_LOSS_TILE_W    = 16u;
 static const uint TRAIN_LOSS_TILE_H    = 8u;
 static const uint TRAIN_INSTANCE_LIMIT = 1u << 30;
+
+// Wave T3-A 32x16 super-tile geometry (128 thr/WG = 4 x 32-lane 16x8 sub-tiles with 2x2 pixel coarsening).
+static const uint TRAIN_SUPERTILE_WIDTH  = 32u;
+static const uint TRAIN_SUPERTILE_HEIGHT = 16u;
+static const uint TRAIN_SUBTILE_WIDTH    = 16u;
+static const uint TRAIN_SUBTILE_HEIGHT   = 8u;
+static const uint TRAIN_SUBTILE_SHIFT    = 28u;
+static const uint TRAIN_SPLAT_INDEX_MASK = (1u << TRAIN_SUBTILE_SHIFT) - 1u;
 
 // ---- Math & differentiable raster constants ----
 static const float TRAIN_SQRT_HALF_LOG2_E = 0.849321800288019;   // sqrt(0.5 * log2(e))
@@ -66,6 +74,8 @@ static const uint TRAIN_FLAG_POS_G   = 1u << 1; // Raw SH green channel > 0
 static const uint TRAIN_FLAG_POS_B   = 1u << 2; // Raw SH blue channel > 0
 static const uint TRAIN_FLAG_VISIBLE = 1u << 3; // Splat passed frustum/radius/alpha culling
 
+static const uint TRAIN_PRE_FLAG_UNCAPPED_T = 1u << 0; // Keep uncapped 2*ln(effOp*255) ellipse radius (exact FD tests)
+
 static const uint TRAIN_LOSS_FLAG_SSIM = 1u << 0;
 static const uint TRAIN_LOSS_FLAG_L2   = 1u << 1;
 
@@ -106,7 +116,7 @@ struct TrainParamGrad
 
 // ---- Shader root blocks (16-byte aligned, zero float3 fields) ----
 
-// Matches TrainPreprocessRoot in src/rojo/train/train_types.h (272 bytes).
+// Matches TrainPreprocessRoot in src/rojo/train/train_types.h (288 bytes).
 struct TrainPreprocessRoot
 {
     rojoRHI::Addr posOpacity;
@@ -139,6 +149,10 @@ struct TrainPreprocessRoot
     float  depthScale;
     float  minLogScale;
     float  maxLogScale;
+    float  compactBoxMult;
+    uint   preFlags;
+    uint   pad0;
+    uint   pad1;
 };
 
 // Matches TrainInstanceArgsRoot in src/rojo/train/train_types.h (32 bytes).
@@ -336,6 +350,22 @@ struct TrainAdamTestRoot
     float invSqrtBiasCorr2;
     uint  pad0;
     uint  pad1;
+};
+
+// Matches TrainMortonRoot in src/rojo/train/train_types.h (64 bytes).
+// Zero-VRAM GPU 30-bit Morton spatial reorder reusing RadixSorter pairs + grad2D (48 B/splat) as chunk scratch.
+struct TrainMortonRoot
+{
+    rojoRHI::Addr posOpacity;
+    rojoRHI::Addr pairs;
+    rojoRHI::Addr countBuf;
+    rojoRHI::Addr boundsBuf;
+    rojoRHI::Addr dataBuf;
+    rojoRHI::Addr scratchBuf;
+    uint splatCount;
+    uint strideU32;
+    uint chunkOffsetU32;
+    uint chunkWordsU32;
 };
 
 // ---- Portable conversion helpers (zero Float16 SPIR-V capability) ----

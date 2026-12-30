@@ -354,6 +354,11 @@ Result<TrainEvalMetrics> Trainer::Evaluate(Device &device, uint32_t mipLevel)
 	return eval;
 }
 
+Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &, uint32_t)
+{
+	return std::unexpected(Error{ErrorCategory::Unsupported, "Trainer::ProfileOneStep not yet implemented (Wave T3-C)"});
+}
+
 Result<std::vector<uint32_t>> Trainer::RenderViewRgba8(Device &device, const TrainCamera &camera,
                                                        uint32_t activeShDegree)
 {

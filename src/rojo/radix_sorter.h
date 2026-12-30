@@ -70,15 +70,16 @@ class RadixSorter
 	{
 		return m_sortedValues[m_slot];
 	}
-	// Output of RecordPairs: the (key, value) pairs in key order (lands in Pairs() after an even number of passes).
+	// Output of RecordPairs: the (key, value) pairs in key order (m_pairs[passes & 1]: Pairs() after an even
+	// number of passes, or the second buffer after an odd number such as 3-pass 24-bit sort).
 	rojoRHI::Buffer SortedPairs() const
 	{
-		return m_pairs[0];
+		return m_pairs[m_sortedPairIdx];
 	}
-	// Scratch pairs buffer unused after an even-pass RecordPairs (available to alias compact post-sort outputs).
+	// Scratch pairs buffer unused after the last RecordPairs (available to alias compact post-sort outputs).
 	rojoRHI::Buffer ScratchPairs() const
 	{
-		return m_pairs[1];
+		return m_pairs[m_sortedPairIdx ^ 1u];
 	}
 	// Total GPU buffer bytes currently allocated by this sorter across active slots.
 	uint64_t GpuMemoryBytes() const
@@ -87,7 +88,7 @@ class RadixSorter
 	}
 
 	// Records the sort on a graphics or compute list, outside a render pass. It sorts by the low 8 * passes bits
-	// of the keys, and by the whole key with 4 passes. `passes` is 2 or 4.
+	// of the keys, and by the whole key with 4 passes. `passes` is 1 to 4.
 	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, uint32_t passes = 4);
 
 	// As Record, keeping both keys and values in SortedPairs() on the final pass instead of scattering values only.
@@ -104,9 +105,10 @@ class RadixSorter
 	std::array<rojoRHI::Buffer, 2> m_pairs;
 	std::array<rojoRHI::Buffer, 2> m_count;               // Per slot
 	std::array<rojoRHI::Buffer, 2> m_sortedValues;        // Per slot
-	uint32_t                       m_slot       = 0;
-	uint64_t                       m_baseBytes  = 0;
-	uint64_t                       m_slot1Bytes = 0;
+	uint32_t                       m_slot          = 0;
+	uint32_t                       m_sortedPairIdx = 0;
+	uint64_t                       m_baseBytes     = 0;
+	uint64_t                       m_slot1Bytes    = 0;
 	rojoRHI::Buffer                m_args;
 	rojoRHI::Buffer                m_histograms;
 	rojoRHI::Buffer                m_blockSums;

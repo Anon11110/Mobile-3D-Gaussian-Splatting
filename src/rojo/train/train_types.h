@@ -24,6 +24,14 @@ inline constexpr uint32_t kTrainLossTileH     = 8;
 inline constexpr uint32_t kTrainInstanceLimit = 1u << 30;
 inline constexpr uint32_t kScheduleBins       = 256;
 
+// Wave T3-A 32x16 super-tile geometry (128 thr/WG = 4 x 32-lane 16x8 sub-tiles with 2x2 coarsening).
+inline constexpr uint32_t kTrainSuperTileWidth  = 32;
+inline constexpr uint32_t kTrainSuperTileHeight = 16;
+inline constexpr uint32_t kTrainSubTileWidth    = 16;
+inline constexpr uint32_t kTrainSubTileHeight   = 8;
+inline constexpr uint32_t kTrainSubTileShift    = 28;
+inline constexpr uint32_t kTrainSplatIndexMask  = (1u << kTrainSubTileShift) - 1u;
+
 // ---- Math & differentiable raster constants ----
 inline constexpr float kTrainSqrtHalfLog2E = 0.849321800288019f;
 inline constexpr float kTrainTwoLn2        = 1.3862943611198906f;
@@ -65,6 +73,8 @@ inline constexpr uint32_t kTrainFlagPosR    = 1u << 0;
 inline constexpr uint32_t kTrainFlagPosG    = 1u << 1;
 inline constexpr uint32_t kTrainFlagPosB    = 1u << 2;
 inline constexpr uint32_t kTrainFlagVisible = 1u << 3;
+
+inline constexpr uint32_t kTrainPreFlagUncappedT = 1u << 0;
 
 inline constexpr uint32_t kTrainLossFlagSsim = 1u << 0;
 inline constexpr uint32_t kTrainLossFlagL2   = 1u << 1;
@@ -139,8 +149,12 @@ struct alignas(16) TrainPreprocessRoot
 	float         depthScale;
 	float         minLogScale;
 	float         maxLogScale;
+	float         compactBoxMult;
+	uint32_t      preFlags;
+	uint32_t      pad0 = 0;
+	uint32_t      pad1 = 0;
 };
-static_assert(sizeof(TrainPreprocessRoot) == 272);
+static_assert(sizeof(TrainPreprocessRoot) == 288);
 static_assert(offsetof(TrainPreprocessRoot, splatCount) == 64);
 static_assert(offsetof(TrainPreprocessRoot, view) == 80);
 static_assert(offsetof(TrainPreprocessRoot, projection) == 144);
@@ -150,6 +164,8 @@ static_assert(offsetof(TrainPreprocessRoot, focal) == 232);
 static_assert(offsetof(TrainPreprocessRoot, tileCount) == 240);
 static_assert(offsetof(TrainPreprocessRoot, enableSplatFilter) == 248);
 static_assert(offsetof(TrainPreprocessRoot, minLogScale) == 264);
+static_assert(offsetof(TrainPreprocessRoot, compactBoxMult) == 272);
+static_assert(offsetof(TrainPreprocessRoot, preFlags) == 276);
 static_assert(std::is_trivially_copyable_v<TrainPreprocessRoot> && std::is_standard_layout_v<TrainPreprocessRoot>);
 
 struct alignas(16) TrainInstanceArgsRoot
@@ -397,6 +413,25 @@ static_assert(offsetof(TrainAdamTestRoot, count) == 24);
 static_assert(offsetof(TrainAdamTestRoot, lr) == 32);
 static_assert(std::is_trivially_copyable_v<TrainAdamTestRoot> && std::is_standard_layout_v<TrainAdamTestRoot>);
 
+struct alignas(16) TrainMortonRoot
+{
+	rojoRHI::Addr posOpacity;
+	rojoRHI::Addr pairs;
+	rojoRHI::Addr countBuf;
+	rojoRHI::Addr boundsBuf;
+	rojoRHI::Addr dataBuf;
+	rojoRHI::Addr scratchBuf;
+	uint32_t      splatCount;
+	uint32_t      strideU32;
+	uint32_t      chunkOffsetU32;
+	uint32_t      chunkWordsU32;
+};
+static_assert(sizeof(TrainMortonRoot) == 64);
+static_assert(offsetof(TrainMortonRoot, dataBuf) == 32);
+static_assert(offsetof(TrainMortonRoot, splatCount) == 48);
+static_assert(offsetof(TrainMortonRoot, chunkWordsU32) == 60);
+static_assert(std::is_trivially_copyable_v<TrainMortonRoot> && std::is_standard_layout_v<TrainMortonRoot>);
+
 // ---- Host-side training camera, dataset, hyperparameters & metrics ----
 
 // Camera layout identical to SplatFrame / TrainPreprocessRoot (column-major matrices, -Z forward, +Y up clip).
@@ -492,6 +527,9 @@ struct TrainForwardParams
 	float    minLogScale        = -12.0f;
 	float    maxLogScale        = 4.0f;
 	float    bgColor[3]         = {0.0f, 0.0f, 0.0f};
+	float    compactBoxMult     = 1.0f;         // 1.0 = exact/eval/FD; < 1.0 (e.g. 0.75) tightens train tile binning
+	bool     uncappedEllipseT   = true;         // True for FD/eval; training steps can cap t <= 8.0
+	bool     emitScopes         = false;        // Optional per-pass GPU scopes (ProfileOneStep only)
 };
 
 struct TrainLossParams
@@ -526,10 +564,12 @@ struct TrainStepParams
 	float    scaleRegWeight    = 0.0f;
 	float    minLogScale       = -12.0f;
 	float    maxLogScale       = 4.0f;
+	float    compactBoxMult    = 1.0f;
 	bool     skipAdam          = false;        // True for finite-diff gradient dump tests
 	bool     dumpDebugGrads    = false;        // Writes raw analytical grads to buffers.DebugGrads()
 	bool     accumDensify      = true;
 	bool     enableReg         = false;
+	bool     emitScopes        = false;
 	uint32_t mipLevel          = 0;        // Progressive resolution level (2=1/4x, 1=1/2x, 0=1x)
 };
 
@@ -563,9 +603,12 @@ struct TrainHyperParams
 	float    eps                  = 1e-8f;
 	float    lambdaL1             = 0.8f;
 	float    lambdaSsim           = 0.2f;
-	float    lambdaL2             = 4.0f;         // InstantGS-inspired MSE term accelerates convergence & PSNR
-	float    opacityRegWeight     = 0.0f;         // Default off: early entropy reg kills initial opacity=0.2 splats
-	float    scaleRegWeight       = 1e-7f;        // InstantGS 1e-7 scale reg (active only during densify window)
+	float    lambdaL2             = 4.0f;          // InstantGS-inspired MSE term accelerates convergence & PSNR
+	float    opacityRegWeight     = 0.0f;          // Default off: early entropy reg kills initial opacity=0.2 splats
+	float    lateOpacityRegWeight = 0.002f;        // Windowed late-stage binary-entropy opacity reg (Wave T3-C)
+	float    scaleRegWeight       = 1e-7f;         // InstantGS 1e-7 scale reg (active only during densify window)
+	float    compactBoxMult       = 0.75f;         // Training ellipse-vs-tile binning multiplier (1.0 for eval/FD)
+	uint32_t enableMortonReorder  = 1u;            // Post-densify/prune zero-VRAM GPU 30-bit Morton reorder (Wave T3-C)
 	uint32_t shDegreeMax          = 3;
 	uint32_t shWarmupInterval     = 0;              // 0 = proportional auto-schedule (15% / 35% / 55% of totalSteps)
 	uint32_t progressiveResStep1  = 0;              // 0 = proportional auto-schedule (15% at 1/4x, 35% at 1/2x)
@@ -626,6 +669,21 @@ struct TrainEvalMetrics
 	float    meanL1Loss    = 0.0f;
 	float    meanSsimLoss  = 0.0f;
 	uint32_t viewCount     = 0;
+};
+
+struct TrainPerPassTimings
+{
+	double   preprocessMs   = 0.0;
+	double   sortMs         = 0.0;
+	double   tileRangesMs   = 0.0;
+	double   forwardMs      = 0.0;
+	double   lossMs         = 0.0;
+	double   backwardTileMs = 0.0;
+	double   backwardStepMs = 0.0;
+	double   totalMs        = 0.0;
+	uint32_t activePairs    = 0;
+	uint32_t activeTiles    = 0;
+	bool     usingWallClock = false;
 };
 
 }        // namespace msplat::rojo::train
