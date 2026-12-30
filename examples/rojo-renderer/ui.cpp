@@ -317,11 +317,26 @@ bool Ui::NewFrame(const app::Camera &camera, Extent2D framebuffer, bool canReset
 	return reset;
 }
 
-void Ui::Record(CommandList &list, Texture target, Extent2D extent)
+bool Ui::Prepare(CommandList &list)
 {
 	ImDrawData *drawData = ImGui::GetDrawData();
 	imgui::prepare(list, drawData);
-	if (drawData->TotalVtxCount == 0)
+	return drawData != nullptr && drawData->TotalVtxCount > 0;
+}
+
+void Ui::RenderInPass(CommandList &list)
+{
+	ImDrawData *drawData = ImGui::GetDrawData();
+	if (drawData == nullptr || drawData->TotalVtxCount == 0)
+	{
+		return;
+	}
+	imgui::render(list, drawData);
+}
+
+void Ui::Record(CommandList &list, Texture target, Extent2D extent)
+{
+	if (!Prepare(list))
 	{
 		return;
 	}
@@ -331,7 +346,7 @@ void Ui::Record(CommandList &list, Texture target, Extent2D extent)
 
 	const std::array colors{ColorAttachment{.texture = target, .load = LoadOp::Load}};
 	list.beginRenderPass({.colors = colors, .area = {0, 0, extent.width, extent.height}, .label = "ui"});
-	imgui::render(list, drawData);
+	RenderInPass(list);
 	list.endRenderPass();
 }
 

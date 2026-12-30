@@ -318,9 +318,9 @@ struct alignas(16) TrainBackwardStepRoot
 	float         ndcGradScaleX;
 	float         ndcGradScaleY;
 	uint32_t      globalStep;
-	uint32_t      pad0 = 0;
-	uint32_t      pad1 = 0;
-	uint32_t      pad2 = 0;
+	float         flatScaleRegWeight = 0.0f;
+	float         flatScaleMin       = 0.0f;
+	uint32_t      pad2               = 0;
 };
 static_assert(sizeof(TrainBackwardStepRoot) == 288);
 static_assert(offsetof(TrainBackwardStepRoot, debugGrads) == 88);
@@ -331,6 +331,8 @@ static_assert(offsetof(TrainBackwardStepRoot, focal) == 184);
 static_assert(offsetof(TrainBackwardStepRoot, splatCount) == 192);
 static_assert(offsetof(TrainBackwardStepRoot, invGradScale) == 208);
 static_assert(offsetof(TrainBackwardStepRoot, globalStep) == 272);
+static_assert(offsetof(TrainBackwardStepRoot, flatScaleRegWeight) == 276);
+static_assert(offsetof(TrainBackwardStepRoot, flatScaleMin) == 280);
 static_assert(std::is_trivially_copyable_v<TrainBackwardStepRoot> && std::is_standard_layout_v<TrainBackwardStepRoot>);
 
 struct alignas(16) TrainDensifyRoot
@@ -545,32 +547,34 @@ struct TrainLossParams
 
 struct TrainStepParams
 {
-	uint32_t globalStep        = 1;
-	uint32_t activeShDegree    = 0;
-	uint32_t enableSplatFilter = 1;
-	float    bgColor[3]        = {0.0f, 0.0f, 0.0f};
-	float    gradScale         = kDefaultGradScale;
-	float    tileGradClamp     = kDefaultTileClamp;
-	float    lrPos             = 0.00016f;
-	float    lrOpacity         = 0.05f;
-	float    lrScale           = 0.005f;
-	float    lrQuat            = 0.001f;
-	float    lrShDC            = 0.0025f;
-	float    lrShRest          = 0.000125f;
-	float    beta1             = 0.6f;           // InstantGS fast beta1
-	float    beta2             = 0.9985f;        // InstantGS fast beta2
-	float    eps               = 1e-8f;
-	float    opacityRegWeight  = 0.0f;
-	float    scaleRegWeight    = 0.0f;
-	float    minLogScale       = -12.0f;
-	float    maxLogScale       = 4.0f;
-	float    compactBoxMult    = 1.0f;
-	bool     skipAdam          = false;        // True for finite-diff gradient dump tests
-	bool     dumpDebugGrads    = false;        // Writes raw analytical grads to buffers.DebugGrads()
-	bool     accumDensify      = true;
-	bool     enableReg         = false;
-	bool     emitScopes        = false;
-	uint32_t mipLevel          = 0;        // Progressive resolution level (2=1/4x, 1=1/2x, 0=1x)
+	uint32_t globalStep         = 1;
+	uint32_t activeShDegree     = 0;
+	uint32_t enableSplatFilter  = 1;
+	float    bgColor[3]         = {0.0f, 0.0f, 0.0f};
+	float    gradScale          = kDefaultGradScale;
+	float    tileGradClamp      = kDefaultTileClamp;
+	float    lrPos              = 0.00016f;
+	float    lrOpacity          = 0.05f;
+	float    lrScale            = 0.005f;
+	float    lrQuat             = 0.001f;
+	float    lrShDC             = 0.0025f;
+	float    lrShRest           = 0.000125f;
+	float    beta1              = 0.6f;           // InstantGS fast beta1
+	float    beta2              = 0.9985f;        // InstantGS fast beta2
+	float    eps                = 1e-8f;
+	float    opacityRegWeight   = 0.0f;
+	float    scaleRegWeight     = 0.0f;
+	float    flatScaleRegWeight = 0.0f;
+	float    flatScaleMin       = 0.0f;
+	float    minLogScale        = -12.0f;
+	float    maxLogScale        = 4.0f;
+	float    compactBoxMult     = 1.0f;
+	bool     skipAdam           = false;        // True for finite-diff gradient dump tests
+	bool     dumpDebugGrads     = false;        // Writes raw analytical grads to buffers.DebugGrads()
+	bool     accumDensify       = true;
+	bool     enableReg          = false;
+	bool     emitScopes         = false;
+	uint32_t mipLevel           = 0;        // Progressive resolution level (2=1/4x, 1=1/2x, 0=1x)
 };
 
 struct TrainDensifyParams
@@ -589,42 +593,44 @@ struct TrainDensifyParams
 
 struct TrainHyperParams
 {
-	float    lrPosInit            = 0.00016f;         // Multiplied by sceneExtent
-	float    lrPosFinal           = 0.000005f;        // Multiplied by sceneExtent (InstantGS fast schedule)
-	float    lrOpacity            = 0.05f;
-	float    lrScale              = 0.025f;        // Exponentially decays to lrScaleFinal
-	float    lrScaleFinal         = 0.006f;
-	float    lrQuat               = 0.004f;        // Exponentially decays to lrQuatFinal
-	float    lrQuatFinal          = 0.001f;
-	float    lrShDC               = 0.0025f;
-	float    lrShRest             = 0.0005f;
-	float    beta1                = 0.6f;
-	float    beta2                = 0.9985f;
-	float    eps                  = 1e-8f;
-	float    lambdaL1             = 0.8f;
-	float    lambdaSsim           = 0.2f;
-	float    lambdaL2             = 4.0f;          // InstantGS-inspired MSE term accelerates convergence & PSNR
-	float    opacityRegWeight     = 0.0f;          // Default off: early entropy reg kills initial opacity=0.2 splats
-	float    lateOpacityRegWeight = 0.002f;        // Windowed late-stage binary-entropy opacity reg (Wave T3-C)
-	float    scaleRegWeight       = 1e-7f;         // InstantGS 1e-7 scale reg (active only during densify window)
-	float    compactBoxMult       = 0.75f;         // Training ellipse-vs-tile binning multiplier (1.0 for eval/FD)
-	uint32_t enableMortonReorder  = 1u;            // Post-densify/prune zero-VRAM GPU 30-bit Morton reorder (Wave T3-C)
-	uint32_t shDegreeMax          = 3;
-	uint32_t shWarmupInterval     = 0;              // 0 = proportional auto-schedule (15% / 35% / 55% of totalSteps)
-	uint32_t progressiveResStep1  = 0;              // 0 = proportional auto-schedule (15% at 1/4x, 35% at 1/2x)
-	uint32_t progressiveResStep2  = 0;              // 0 = proportional auto-schedule (65% at full 1x)
-	uint32_t densifyStartStep     = 0;              // 0 = proportional auto-schedule (6% of totalSteps, min 40)
-	uint32_t densifyStopStep      = 0;              // 0 = proportional auto-schedule (75% of totalSteps)
-	uint32_t densifyInterval      = 0;              // 0 = proportional auto-schedule (max(20, totalSteps/20))
-	uint32_t opacityDecayStep     = 0;              // 0 = gentle auto-schedule (30% & 60% of totalSteps)
-	float    densifyGradThresh    = 0.0010f;        // Calibrated for InstantGS absGrad + fused L1/SSIM/L2 loss
-	float    splitScaleFraction   = 0.01f;
-	float    pruneFraction        = 0.15f;        // Applied at 2 quantile-prune milestones (50% & 75% of totalSteps)
-	float    opacityDecay         = 0.9f;
-	bool     enableDensify        = true;
-	bool     enableProgressiveRes = true;
-	bool     enableSsim           = true;
-	bool     enableSplatFilter    = true;
+	float    lrPosInit              = 0.00016f;         // Multiplied by sceneExtent
+	float    lrPosFinal             = 0.000005f;        // Multiplied by sceneExtent (InstantGS fast schedule)
+	float    lrOpacity              = 0.05f;
+	float    lrScale                = 0.025f;        // Exponentially decays to lrScaleFinal
+	float    lrScaleFinal           = 0.006f;
+	float    lrQuat                 = 0.004f;        // Exponentially decays to lrQuatFinal
+	float    lrQuatFinal            = 0.001f;
+	float    lrShDC                 = 0.0025f;
+	float    lrShRest               = 0.0005f;
+	float    beta1                  = 0.6f;
+	float    beta2                  = 0.9985f;
+	float    eps                    = 1e-8f;
+	float    lambdaL1               = 0.8f;
+	float    lambdaSsim             = 0.2f;
+	float    lambdaL2               = 4.0f;          // InstantGS-inspired MSE term accelerates convergence & PSNR
+	float    opacityRegWeight       = 0.0f;          // Default off: early entropy reg kills initial opacity=0.2 splats
+	float    lateOpacityRegWeight   = 0.002f;        // Windowed late-stage binary-entropy opacity reg (Wave T3-C)
+	float    scaleRegWeight         = 1e-7f;         // InstantGS 1e-7 scale reg (active only during densify window)
+	float    flatScaleRegWeight     = 0.0f;          // Flat-surfel L1 shortest-axis scale regularization (--flat-reg)
+	float    flatScaleStartFraction = 0.5f;          // Enable flat-surfel reg in final (1 - frac) of steps
+	float    compactBoxMult         = 0.75f;         // Training ellipse-vs-tile binning multiplier (1.0 for eval/FD)
+	uint32_t enableMortonReorder    = 1u;            // Post-densify/prune zero-VRAM GPU 30-bit Morton reorder (Wave T3-C)
+	uint32_t shDegreeMax            = 3;
+	uint32_t shWarmupInterval       = 0;              // 0 = proportional auto-schedule (15% / 35% / 55% of totalSteps)
+	uint32_t progressiveResStep1    = 0;              // 0 = proportional auto-schedule (15% at 1/4x, 35% at 1/2x)
+	uint32_t progressiveResStep2    = 0;              // 0 = proportional auto-schedule (65% at full 1x)
+	uint32_t densifyStartStep       = 0;              // 0 = proportional auto-schedule (6% of totalSteps, min 40)
+	uint32_t densifyStopStep        = 0;              // 0 = proportional auto-schedule (75% of totalSteps)
+	uint32_t densifyInterval        = 0;              // 0 = proportional auto-schedule (max(20, totalSteps/20))
+	uint32_t opacityDecayStep       = 0;              // 0 = gentle auto-schedule (30% & 60% of totalSteps)
+	float    densifyGradThresh      = 0.0010f;        // Calibrated for InstantGS absGrad + fused L1/SSIM/L2 loss
+	float    splitScaleFraction     = 0.01f;
+	float    pruneFraction          = 0.15f;        // Applied at 2 quantile-prune milestones (50% & 75% of totalSteps)
+	float    opacityDecay           = 0.9f;
+	bool     enableDensify          = true;
+	bool     enableProgressiveRes   = true;
+	bool     enableSsim             = true;
+	bool     enableSplatFilter      = true;
 };
 
 struct TrainConfig

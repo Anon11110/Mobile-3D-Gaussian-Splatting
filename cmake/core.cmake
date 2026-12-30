@@ -42,6 +42,7 @@ set(CORE_HEADERS
     ${CMAKE_SOURCE_DIR}/include/msplat/core/containers/vector.h
 
     # Profiling headers
+    ${CMAKE_SOURCE_DIR}/include/msplat/core/profiling/gpu_telemetry.h
     ${CMAKE_SOURCE_DIR}/include/msplat/core/profiling/memory_profiler.h
 )
 
@@ -66,6 +67,7 @@ set(CORE_SOURCES
     ${CMAKE_SOURCE_DIR}/src/core/containers/filesystem.cpp
 
     # Profiling sources
+    ${CMAKE_SOURCE_DIR}/src/core/profiling/gpu_telemetry.cpp
     ${CMAKE_SOURCE_DIR}/src/core/profiling/memory_profiler.cpp
 
     # Third-party sources
@@ -74,6 +76,9 @@ set(CORE_SOURCES
     # Add a dummy source file to create the library
     ${CMAKE_SOURCE_DIR}/src/core/core.cpp
 )
+if(APPLE)
+    list(APPEND CORE_SOURCES ${CMAKE_SOURCE_DIR}/src/core/profiling/gpu_telemetry_apple.mm)
+endif()
 
 # Create core static library
 add_library(core STATIC ${CORE_SOURCES} ${CORE_HEADERS})
@@ -187,6 +192,11 @@ target_link_libraries(core PUBLIC)
 # Link psapi for memory profiling on Windows
 if(WIN32)
     target_link_libraries(core PUBLIC psapi)
+endif()
+
+# Non-root GPU utilization & thermal telemetry on macOS (IOKit IOAccelerator + NSProcessInfo)
+if(APPLE)
+    target_link_libraries(core PUBLIC "-framework IOKit" "-framework Foundation")
 endif()
 
 # The NDK's own libraries

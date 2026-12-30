@@ -584,8 +584,10 @@ void ComputeRaster::Preprocess(Device &device, CommandList &list, const SplatInp
 	list.dispatch((std::max(inputs.count, 1u) - 1) / kGroupSize + 1, 1, 1);
 }
 
-void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame)
+void ComputeRaster::Rasterize(Device &device, CommandList &list, const SplatInputs &inputs, const SplatFrame &frame,
+                              const ComputeRasterDepthInput *depth)
 {
+	(void) depth;
 	assert(m_capacity != 0 && m_extent.width != 0 && m_extent.height != 0);
 
 	const uint32_t tilesX    = TilesX(m_extent.width);

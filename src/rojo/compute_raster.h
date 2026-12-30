@@ -39,6 +39,34 @@ struct TileInstances
 	uint32_t        capacity = 0;        // Instances from this one on are dropped
 };
 
+// Bit flags for SplatFrame::foveationFlags.
+inline constexpr uint32_t kFoveationFlagVisOverlay = 1u << 0;
+
+// Hardware-measured per-frame counters returned asynchronously (4-frame readback ring) by ComputeRaster.
+struct ComputeRasterStats
+{
+	uint32_t activePairs      = 0;
+	uint32_t visibleSplats    = 0;
+	uint32_t shEvalSplats     = 0;
+	uint32_t occludedSplats   = 0;
+	uint32_t activeTiles      = 0;
+	uint32_t totalTiles       = 0;
+	uint32_t foveatedTiles[3] = {};        // [0] = 1x1 inner fovea, [1] = 2x1 mid ring, [2] = 2x2 periphery
+	uint32_t sortPasses       = 4;
+	uint32_t outputBpp        = 8;        // 4 (RGBA8Unorm) or 8 (RGBA16Float)
+	bool     valid            = false;
+};
+
+// Optional opaque-mesh depth buffer & 32x16 Hi-Z tileMaxLinearDepth fed into ComputeRaster::Rasterize.
+struct ComputeRasterDepthInput
+{
+	rojoRHI::Texture   depthTexture{};
+	rojoRHI::ViewIndex depthView{};
+	rojoRHI::Buffer    tileMaxDepth{};
+	float              depthUnproject[4] = {};        // {P[3][2], P[3][3], P[2][2], P[2][3]}
+	bool               enabled           = false;
+};
+
 // The room for tile instances: at first `tilesPerSplat` for every splat. A frame that needs more loses the
 // instances beyond the room, and a later frame makes twice what that one needed, up to the limit.
 struct ComputeRasterSettings
@@ -46,6 +74,9 @@ struct ComputeRasterSettings
 	uint32_t tilesPerSplat    = 6;
 	uint32_t maxTileInstances = UINT32_MAX;        // A limit below the device's own
 	bool     forceFp32        = false;             // Force the portable FP32 tile rasterizer even when float16 is available
+	bool     hdrOutput        = false;             // Use RGBA16Float (8 B/px) instead of SDR RGBA8Unorm (4 B/px)
+	bool     enableCounters   = true;              // Collect lightweight async ComputeRasterStats
+	bool     enable24BitSort  = true;              // Use 3-pass 24-bit sort key when tileCount <= 4096 (<= 1080p)
 };
 
 // Draws splats with compute shaders: one packed (superTile, quantizedDepth, subTileMask | splatIndex) instance
@@ -68,7 +99,9 @@ class ComputeRaster
 	// it cannot wrap. The same number as INSTANCE_LIMIT in shaders/slang/ComputeRaster.slang.
 	static constexpr uint32_t kMaxTileInstances = 1u << 30;
 	// Scale of the monotonic depth mapping q = z / (z + kDepthScale).
-	static constexpr float kDepthScale = 10.0f;
+	static constexpr float    kDepthScale     = 10.0f;
+	static constexpr uint32_t kStatsUintCount = 8;
+	static constexpr uint32_t kStatsBytes     = kStatsUintCount * sizeof(uint32_t);
 
 	// Creates the pipelines. `targetFormat` is that of Composite's target; `maxSplats` is at most MaxSplats(device).
 	static rojoRHI::Result<ComputeRaster> Create(rojoRHI::Device &device, rojoRHI::Format targetFormat, uint32_t maxSplats,
@@ -83,15 +116,15 @@ class ComputeRaster
 	// takes, up to kMaxTileInstances.
 	static uint32_t MaxTileInstances(const rojoRHI::Limits &limits);
 
-	// Bit allocation of the 32-bit packed sort key: high `TileBits` hold the tile index, low `DepthBits` hold
-	// the quantized depth.
+	// Bit allocation of the packed sort key: high `TileBits` hold the tile index, low `DepthBits` hold
+	// the quantized depth (`keyBits` = 24 for 3-pass sort up to 4096 super-tiles, or 32 for 4-pass sort).
 	static constexpr uint32_t TileBits(uint32_t tileCount)
 	{
 		return tileCount <= 1 ? 1u : static_cast<uint32_t>(std::bit_width(tileCount - 1u));
 	}
-	static constexpr uint32_t DepthBits(uint32_t tileCount)
+	static constexpr uint32_t DepthBits(uint32_t tileCount, uint32_t keyBits = 32u)
 	{
-		return 32u - TileBits(tileCount);
+		return keyBits - TileBits(tileCount);
 	}
 
 	// Makes the buffers on the first call, the textures for `extent`, neither side 0, and more room for tile
@@ -111,7 +144,9 @@ class ComputeRaster
 	// Records the whole frame up to the output texture, outside a render pass, after Resize. frame.viewport is
 	// the extent given to Resize; inputs are as for SplatPrecompute::Record. It orders itself after earlier
 	// frames on the queue, and leaves the texture readable by Composite.
-	void Rasterize(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame);
+	// Optional `depth` enables Hi-Z tile culling in Preprocess and per-pixel depth termination in ComputeRasterTile.
+	void Rasterize(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame,
+	               const ComputeRasterDepthInput *depth = nullptr);
 
 	// Puts what Rasterize drew over the contents of the colour attachment, keeping its alpha. Call once after
 	// Rasterize, inside a render pass with that one attachment, of the size given to Resize, and with the
@@ -122,6 +157,14 @@ class ComputeRaster
 	bool UsesFp16() const
 	{
 		return m_useFp16;
+	}
+	rojoRHI::Format OutputFormat() const
+	{
+		return m_outputFormat;
+	}
+	ComputeRasterStats LatestStats() const
+	{
+		return m_latestStats;
 	}
 
 	// The room for tile instances; 0 before the first Resize.
@@ -192,7 +235,9 @@ class ComputeRaster
 
 	uint32_t              m_maxSplats = 0;
 	ComputeRasterSettings m_settings;
-	bool                  m_useFp16 = false;
+	bool                  m_useFp16      = false;
+	bool                  m_use24BitSort = false;
+	rojoRHI::Format       m_outputFormat = rojoRHI::Format::RGBA16Float;
 
 	std::array<rojoRHI::Pipeline, 4> m_preprocess;        // One per SH degree
 	rojoRHI::Pipeline                m_writeInstanceArgs;
@@ -210,7 +255,11 @@ class ComputeRaster
 	rojoRHI::Buffer                         m_scheduleHist;        // uint[256] log-linear tile-count histogram / offsets
 	rojoRHI::Buffer                         m_tileArgs;            // uint4(groupsX, groupsY, 1, activeTileCount)
 	std::array<rojoRHI::Buffer, kReadbacks> m_readbacks;
-	uint32_t                                m_readback = 0;        // The one the next Rasterize writes
+	rojoRHI::Buffer                         m_statsBuffer;        // uint32_t[kStatsUintCount] per-frame GPU counters
+	std::array<rojoRHI::Buffer, kReadbacks> m_statsReadbacks;
+	uint32_t                                m_readback       = 0;        // The one the next Rasterize writes
+	uint32_t                                m_readbackFrames = 0;
+	ComputeRasterStats                      m_latestStats{};
 
 	// Sized by the room for instances
 	RadixSorter m_sorter;

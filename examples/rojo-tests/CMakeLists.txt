@@ -9,6 +9,9 @@ add_executable(rojo-tests
     test_frame_loop.cpp
     test_imgui.cpp
     test_models.cpp
+    test_ppw_compute.cpp
+    test_ppw_governor.cpp
+    test_ppw_tbdr.cpp
     test_radix_sorter.cpp
     test_rojo_renderer.cpp
     test_rojo_ui.cpp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu_sort.h"
+#include "mobile_ppw.h"
 #include "splat_renderer.h"
 #include <array>
 #include <msplat/core/profiling/memory_profiler.h>
@@ -39,6 +40,9 @@ std::string FormatProcessMemory(const profiling::ProcessMemoryStats &stats);
 
 // One summary line with exact allocated GPU buffer and texture memory across the scene and renderer passes.
 std::string FormatGpuMemory(uint64_t sceneBytes, const GpuMemoryStats &renderer);
+
+// Mobile PPW summary block: measured GPU counters, LPDDR5X DRAM MB/frame & mJ/frame, Apple telemetry, and modelled mobile FPS/W.
+std::string FormatMobilePpw(const MobilePpwMetrics &metrics);
 
 // A running average of the lines, which starts over when their labels change.
 class TimingAverage
@@ -82,10 +86,20 @@ class FrameTimings
 	// no device frame open.
 	std::string Finish(rojoRHI::Device &device);
 
+	// Latest retired graphics total GPU frame time (ms), 0 before a frame retires.
+	double LastGpuMs() const
+	{
+		return m_lastGpuMs;
+	}
+
+	// Median graphics total GPU frame time (ms) across kept frames (after warmup), 0 if none kept.
+	double MedianTotalGpuMs() const;
+
   private:
 	bool                               m_keep         = false;
 	double                             m_seconds      = 0.0;        // Since the last frame with scopes
 	double                             m_frameSeconds = 0.0;        // Since the last Recorded
+	double                             m_lastGpuMs    = 0.0;
 	QueueEnds                          m_latestEnds{};
 	TimingAverage                      m_average;
 	TimingAverage                      m_cpuAverage;

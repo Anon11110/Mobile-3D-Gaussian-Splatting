@@ -27,6 +27,11 @@ endif()
 # Core library options
 option(MSPLAT_USE_STD_CONTAINERS "Use system STL containers instead of custom implementations" OFF)
 
+# Enable Objective-C++ before core (which compiles gpu_telemetry_apple.mm on macOS) and all subdirectories
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
+
 # Include core library configuration
 include(cmake/core.cmake)
 
@@ -34,9 +39,6 @@ include(cmake/core.cmake)
 include(cmake/engine.cmake)
 
 # Add subdirectories
-if(APPLE)
-    enable_language(OBJCXX)  # Must precede every add_subdirectory
-endif()
 if(NOT ANDROID)
     include(cmake/glfw.cmake)  # GLFW does not support Android
 endif()

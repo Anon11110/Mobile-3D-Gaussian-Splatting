@@ -5,6 +5,10 @@ add_library(msplat-rojo STATIC
     compute_raster.cpp
     cpu_sort.h
     cpu_sort.cpp
+    depth_occluder.h
+    depth_occluder.cpp
+    mobile_ppw.h
+    mobile_ppw.cpp
     radix_sorter.h
     radix_sorter.cpp
     splat_precompute.h
@@ -26,10 +30,13 @@ msplat_add_rojo_shaders(msplat-rojo
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterComposite.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp16.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/ComputeRasterTileFp32.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/DepthHiZ.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/OpaqueMesh.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/TileSchedule.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSort.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/RadixSortWaves.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/SplatPrecompute.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/SplatRaster.slang
     ${CMAKE_SOURCE_DIR}/shaders/slang/TransmittanceRaster.slang
+    ${CMAKE_SOURCE_DIR}/shaders/slang/TransmittanceRasterTbdr.slang
 )

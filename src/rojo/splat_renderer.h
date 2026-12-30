@@ -2,6 +2,7 @@
 
 #include "compute_raster.h"
 #include "cpu_sort.h"
+#include "mobile_ppw.h"
 #include "radix_sorter.h"
 #include "splat_precompute.h"
 #include "splat_raster.h"
@@ -47,8 +48,22 @@ struct SplatSettings
 	// Precompute and sort on the compute queue, while the graphics queue draws what the frame before found. For
 	// Hardware and TransmittanceCulling with the GPU sort; it has no effect otherwise.
 	bool asyncCompute = false;
-	// Adaptive SH degree LOD threshold in pixels for Hardware and TransmittanceCulling (0 disables, full SH).
+	// Adaptive SH degree LOD threshold in pixels for all techniques (0 disables, full SH).
 	float shLodPixels = 0.0f;
+	// Mobile PPW inference controls (ComputeRaster & TransmittanceCulling)
+	float           ellipseTightness   = 1.0f;
+	float           transmittanceStop  = 1.0f / 255.0f;
+	float           alphaCullThreshold = 1.0f / 255.0f;
+	bool            foveationEnabled   = false;
+	float           foveaInnerRadius   = 0.55f;
+	float           foveaOuterRadius   = 0.85f;
+	float           foveaCenter[2]     = {0.5f, 0.5f};
+	bool            foveationVis       = false;
+	bool            hdrComputeOutput   = false;        // False = SDR RGBA8Unorm (4 B/px), True = HDR RGBA16Float (8 B/px)
+	bool            demoOccluder       = false;        // Enable procedural AR opaque-mesh depth occluder
+	bool            tbdrSinglePass     = true;         // Use single-pass AttachmentRead+Transient TransmittanceRaster when supported
+	MobilePpwPreset ppwPreset          = MobilePpwPreset::Ultra;
+	float           targetFrameMs      = 8.33f;        // Closed-loop Auto-Budget target frame time (ms)
 
 	bool UsesComputeQueue() const
 	{
@@ -151,6 +166,20 @@ class SplatRenderer
 	{
 		return m_compute;
 	}
+	ComputeRasterStats LatestComputeStats() const
+	{
+		return m_compute.LatestStats();
+	}
+	// Optional opaque-mesh depth + Hi-Z input for ComputeRaster::Rasterize (must stay alive through Rasterize).
+	void SetDepthInput(const ComputeRasterDepthInput *depth)
+	{
+		m_depthInput = depth;
+	}
+	// True when TransmittanceCulling can run its entire chunked pass + composite in 1 TBDR RenderPass directly
+	// into the swapchain target (using Capabilities::colorAttachmentRead + Transient attachments).
+	bool CanDrawTbdrSinglePass() const;
+	// Records the single-pass TBDR TransmittanceCulling pass directly into `target` (outside a render pass).
+	void DrawTbdrSinglePass(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Texture target, rojoRHI::Extent2D extent);
 
 	// Exact GPU buffer and texture bytes currently allocated by this renderer across all passes.
 	GpuMemoryStats GpuMemoryUsage() const;
@@ -189,18 +218,20 @@ class SplatRenderer
 	// Precompute and sort, on the caller's list or on a compute list
 	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, const SplatInputs &inputs, const SplatFrame &frame, bool computeQueue);
 
-	SplatPrecompute            m_precompute;
-	RadixSorter                m_sorter;
-	CpuSort                    m_cpu;        // Not made before the CPU sort is first chosen
-	SplatRaster                m_raster;
-	TransmittanceRaster        m_transmittance;
-	rojo::ComputeRaster        m_compute;
-	uint32_t                   m_maxSplats   = 0;
-	RadixSorter::SortMethod    m_sortMethod  = RadixSorter::SortMethod::Prescan;            // Of m_sorter
-	RadixSorter::ShaderVariant m_sortVariant = RadixSorter::ShaderVariant::Portable;        // Of m_sorter
-	SplatSettings              m_settings;                                                  // Of the last Prepare
-	SplatInputs                m_inputs{};                                                  // Of the last Prepare for ComputeRaster
-	SplatFrame                 m_frame{};
+	SplatPrecompute                m_precompute;
+	RadixSorter                    m_sorter;
+	CpuSort                        m_cpu;        // Not made before the CPU sort is first chosen
+	SplatRaster                    m_raster;
+	TransmittanceRaster            m_transmittance;
+	rojo::ComputeRaster            m_compute;
+	uint32_t                       m_maxSplats   = 0;
+	RadixSorter::SortMethod        m_sortMethod  = RadixSorter::SortMethod::Prescan;            // Of m_sorter
+	RadixSorter::ShaderVariant     m_sortVariant = RadixSorter::ShaderVariant::Portable;        // Of m_sorter
+	SplatSettings                  m_settings;                                                  // Of the last Prepare
+	SplatInputs                    m_inputs{};                                                  // Of the last Prepare for ComputeRaster
+	SplatFrame                     m_frame{};
+	const ComputeRasterDepthInput *m_depthInput       = nullptr;
+	bool                           m_hdrComputeOutput = false;
 
 	// For asyncCompute. The fences exist once there is a second slot.
 	rojoRHI::Fence            m_computeDone;         // Signalled by the compute queue

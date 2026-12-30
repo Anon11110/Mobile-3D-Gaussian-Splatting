@@ -196,6 +196,14 @@ void FrameTimings::Collect(Device &device, double seconds)
 	{
 		return;
 	}
+	for (const TimeLine &line : lines)
+	{
+		if (line.label == "total")
+		{
+			m_lastGpuMs = line.ms;
+			break;
+		}
+	}
 	m_shown = m_average.Add(lines, std::exchange(m_seconds, 0.0));
 	if (m_keep)
 	{
@@ -241,6 +249,35 @@ std::string FrameTimings::Finish(Device &device)
 		report += MedianReport(m_cpuFrames, "CPU sort times");
 	}
 	return report;
+}
+
+double FrameTimings::MedianTotalGpuMs() const
+{
+	if (m_frames.empty())
+	{
+		return m_lastGpuMs;
+	}
+	const size_t        skipped = m_frames.size() > kWarmUpFrames ? kWarmUpFrames : 0;
+	std::vector<double> totals;
+	totals.reserve(m_frames.size() - skipped);
+	for (size_t i = skipped; i < m_frames.size(); ++i)
+	{
+		for (const TimeLine &line : m_frames[i])
+		{
+			if (line.label == "total")
+			{
+				totals.push_back(line.ms);
+				break;
+			}
+		}
+	}
+	return totals.empty() ? m_lastGpuMs : Median(totals);
+}
+
+// Wave P0 stub — Track P3 implements full Mobile PPW & DRAM/mJ/FPS/W/telemetry report formatting.
+std::string FormatMobilePpw(const MobilePpwMetrics &)
+{
+	return {};
 }
 
 }        // namespace msplat::rojo::renderer

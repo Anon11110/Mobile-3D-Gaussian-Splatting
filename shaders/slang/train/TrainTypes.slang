@@ -279,8 +279,8 @@ struct TrainBackwardStepRoot
     float  ndcGradScaleX;
     float  ndcGradScaleY;
     uint   globalStep;
-    uint   pad0;
-    uint   pad1;
+    float  flatScaleRegWeight;
+    float  flatScaleMin;
     uint   pad2;
 };
 

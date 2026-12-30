@@ -37,8 +37,14 @@ struct SplatFrame
 	float    screenRotation[4];
 	float    basisViewport[2];
 	float    inverseFocalAdj;
-	uint32_t sortAscending;             // 0 = far-to-near, 1 = near-to-far
-	float    shLodPixels = 0.0f;        // Adaptive SH degree LOD threshold in pixels; 0 disables (full SH degree)
+	uint32_t sortAscending;                            // 0 = far-to-near, 1 = near-to-far
+	float    shLodPixels       = 0.0f;                 // Adaptive SH degree LOD threshold in pixels; 0 disables (full SH degree)
+	float    ellipseTightness  = 1.0f;                 // Mahalanobis threshold multiplier in [0.25, 1.0] (1.0 = reference)
+	float    transmittanceStop = 1.0f / 255.0f;        // Early transmittance termination threshold in [1/255, 0.1]
+	float    foveaCenter[2]    = {0.5f, 0.5f};         // Normalized gaze center in [0, 1]^2
+	float    foveaInnerRadius  = 0.0f;                 // Aspect-normalized 1x1 fovea radius (0 disables foveation)
+	float    foveaOuterRadius  = 0.0f;                 // Aspect-normalized 2x1 mid-ring outer radius (beyond = 2x2)
+	uint32_t foveationFlags    = 0u;                   // Bit 0: foveation zone visualization overlay
 };
 
 // Culls and projects splats. Visible splats are written densely, in no particular order.

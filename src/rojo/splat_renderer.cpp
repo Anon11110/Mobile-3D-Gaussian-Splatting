@@ -379,6 +379,15 @@ void SplatRenderer::Draw(Device &device, CommandList &list)
 	m_raster.Draw(device, list, SortedValues(), m_precompute.RasterSplats(), m_precompute.DrawArgs());
 }
 
+bool SplatRenderer::CanDrawTbdrSinglePass() const
+{
+	return false;
+}
+
+void SplatRenderer::DrawTbdrSinglePass(Device &, CommandList &, Texture, Extent2D)
+{
+}
+
 GpuMemoryStats SplatRenderer::GpuMemoryUsage() const
 {
 	return {

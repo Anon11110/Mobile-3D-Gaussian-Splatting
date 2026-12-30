@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mobile_ppw.h"
 #include "splat_renderer.h"
 #include "timings.h"
 #include <cstdint>
@@ -55,6 +56,12 @@ class Ui
 		m_timings = std::move(timings);
 	}
 
+	// Latest measured Mobile PPW & DRAM/energy/thermal snapshot shown in the Mobile PPW panel section.
+	void SetPpwMetrics(const MobilePpwMetrics &metrics)
+	{
+		m_ppwMetrics = metrics;
+	}
+
 	// The time since the last frame, for the next NewFrame of a touch Ui; a GLFW window's Ui gets it from GLFW's backend, and a
 	// capture, which has none, keeps Dear ImGui's default.
 	// A time that is not above 0 counts as 1/60 s.
@@ -81,6 +88,12 @@ class Ui
 	bool NewFrame(const app::Camera &camera, rojoRHI::Extent2D framebuffer, bool canResetCamera, SplatSettings &settings,
 	              SceneModels *models = nullptr);
 
+	// Uploads Dear ImGui buffers outside a render pass. Returns true when there are vertices to draw in RenderInPass.
+	bool Prepare(rojoRHI::CommandList &list);
+
+	// Draws the prepared ImGui draw lists inside an already-open render pass targeting the color attachment.
+	void RenderInPass(rojoRHI::CommandList &list);
+
 	// Draws what NewFrame built over `target`, in a render pass of its own. Call once after NewFrame, inside the
 	// device frame and outside a render pass. The target is in Layout::ColorAttachment, last written by colour
 	// attachment writes, and is left that way.
@@ -89,6 +102,7 @@ class Ui
   private:
 	UiInfo                m_info;
 	std::vector<TimeLine> m_timings;
+	MobilePpwMetrics      m_ppwMetrics{};
 	bool                  m_measured = false;        // Frame times are real: a GLFW window, or a touch screen
 	bool                  m_glfw     = false;        // ImGui takes its input from a GLFW window
 	bool                  m_touch    = false;
