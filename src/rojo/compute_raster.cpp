@@ -706,4 +706,9 @@ void ComputeRaster::Composite(Device &, CommandList &list)
 	list.draw(3);
 }
 
+std::span<const std::byte> ComputeRaster::TileScheduleLibrary()
+{
+	return embedded::kTileScheduleLibrary;
+}
+
 }        // namespace msplat::rojo

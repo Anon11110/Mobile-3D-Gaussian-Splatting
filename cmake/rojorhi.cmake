@@ -34,11 +34,13 @@ find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 include("${ROJORHI_DIR}/CMake/EmbedShader.cmake")
 
 # Packages Slang entry files and embeds them in "RojoShaders.h" for `target`.
+# Optional keywords: INCLUDE_DIRS <dir>... SOURCES <file>... (positional files without keywords remain supported).
 # <name>.slang becomes rojoRHI::embedded::k<name>Library, so file names are UpperCamelCase.
 # package_shaders.py takes the target of rojorhi_shader_target, and names a library <name>.<backend>lib, vulkan's
 # <name>.vklib and a sets build's <name>.sets.vklib.
 function(msplat_add_rojo_shaders target)
-    set(sources ${ARGN})
+    cmake_parse_arguments(ARG "" "" "INCLUDE_DIRS;SOURCES" ${ARGN})
+    set(sources ${ARG_SOURCES} ${ARG_UNPARSED_ARGUMENTS})
     rojorhi_shader_target(shader_target)
     if(shader_target STREQUAL "vulkan-sets")
         set(extension sets.vklib)
@@ -54,7 +56,11 @@ function(msplat_add_rojo_shaders target)
         get_filename_component(name "${source}" NAME_WE)
         list(APPEND libraries --library "${name}=${out_dir}/${name}.${extension}")
     endforeach()
-    file(GLOB includes CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/slang/*.slang")
+    set(include_flags -I "${CMAKE_SOURCE_DIR}/shaders/slang")
+    foreach(dir IN LISTS ARG_INCLUDE_DIRS)
+        list(APPEND include_flags -I "${dir}")
+    endforeach()
+    file(GLOB_RECURSE includes CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/shaders/slang/*.slang")
     file(GLOB tools CONFIGURE_DEPENDS "${ROJORHI_DIR}/Tools/*.py")
 
     add_custom_command(
@@ -63,7 +69,7 @@ function(msplat_add_rojo_shaders target)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
         COMMAND "${Python3_EXECUTABLE}" "${ROJORHI_DIR}/Tools/package_shaders.py"
                 --slangc "${MSPLAT_SLANGC}" --module-dir "${ROJORHI_DIR}/Shaders/RojoRHI"
-                -I "${CMAKE_SOURCE_DIR}/shaders/slang"
+                ${include_flags}
                 --target ${shader_target} --out "${out_dir}" ${sources}
         COMMAND "${Python3_EXECUTABLE}" "${ROJORHI_DIR}/Tools/embed_library.py"
                 --out "${out_dir}/RojoShaders.h" --format ${ROJORHI_BACKEND} ${libraries}
@@ -77,3 +83,4 @@ function(msplat_add_rojo_shaders target)
 endfunction()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/src/rojo" "${CMAKE_BINARY_DIR}/msplat-rojo")
+add_subdirectory("${CMAKE_SOURCE_DIR}/src/rojo/train" "${CMAKE_BINARY_DIR}/msplat-train")

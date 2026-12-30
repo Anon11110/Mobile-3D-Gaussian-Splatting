@@ -19,6 +19,9 @@ add_executable(rojo-tests
     test_splat_scene.cpp
     test_timings.cpp
     test_touch.cpp
+    test_train_dataset.cpp
+    test_train_gradients.cpp
+    test_train_optim.cpp
     test_transmittance_raster.cpp
     # The parts of rojo-renderer that need no window
     ${CMAKE_SOURCE_DIR}/examples/rojo-renderer/capture.cpp
@@ -36,7 +39,7 @@ add_executable(rojo-tests
 )
 
 target_include_directories(rojo-tests PRIVATE ${CMAKE_SOURCE_DIR}/examples/rojo-renderer)
-target_link_libraries(rojo-tests PRIVATE msplat-rojo RojoRHI::RojoRHIImGui app)
+target_link_libraries(rojo-tests PRIVATE msplat-train RojoRHI::RojoRHIImGui app)
 msplat_add_rojo_shaders(rojo-tests ${CMAKE_SOURCE_DIR}/shaders/slang/TestSquares.slang)
 
 if(ROJORHI_BACKEND STREQUAL "null")

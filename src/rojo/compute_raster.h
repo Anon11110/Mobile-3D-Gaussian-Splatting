@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <rojoRHI/RHI.h>
+#include <span>
 
 namespace msplat::rojo
 {
@@ -165,6 +166,18 @@ class ComputeRaster
 	{
 		return m_tileArgs;
 	}
+	// Output texture (RGBA16Float, premultiplied RGB + accumulated opacity 1 - T in alpha) written by Rasterize.
+	rojoRHI::Texture OutputTexture() const
+	{
+		return m_output;
+	}
+	rojoRHI::ViewIndex OutputSampledView() const
+	{
+		return m_sampledView;
+	}
+	// Embedded TileSchedule shader library (tileHistogram, tileScanReverse, tileScatter), shared with other passes
+	// (such as msplat-train) without duplicating shaders or risking symbol collisions.
+	static std::span<const std::byte> TileScheduleLibrary();
 
   private:
 	// Frames whose counts are on their way back. Before beginFrame, Resize is sure only of the frames that the

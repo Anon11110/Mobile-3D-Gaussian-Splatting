@@ -38,6 +38,7 @@ SKIPPED_FILES = {
 FORMAT_DIRS = [
     "examples/rojo-renderer/",
     "examples/rojo-tests/",
+    "examples/rojo-train/",
     "examples/unit-tests/",
     "examples/perf-tests/",
     "include/msplat/app",

@@ -6,6 +6,7 @@ if(NOT ANDROID)
     add_subdirectory(perf-tests)
 endif()
 
-# Add the RojoRHI tests and renderer
+# Add the RojoRHI tests, renderer, and trainer
 add_subdirectory(rojo-tests)
 add_subdirectory(rojo-renderer)
+add_subdirectory(rojo-train)
