@@ -264,7 +264,7 @@ void BuildOccluderGeometry(std::vector<OpaqueMeshVertex> &verts, std::vector<uin
 	AppendSphere(verts, indices, {0.0f, 0.06f, 0.0f}, 0.24f, 36, 22, 1.0f);
 }
 
-math::mat4 ModelMatrix(float timeSeconds)
+math::mat4 ModelMatrix(float timeSeconds, float upSign)
 {
 	const float yaw = 0.32f + 0.18f * std::sin(timeSeconds * 0.45f);
 	const float c   = std::cos(yaw);
@@ -274,17 +274,21 @@ math::mat4 ModelMatrix(float timeSeconds)
 	math::mat4 m(1.0f);
 	m[0][0] = c;
 	m[0][2] = -s;
+	m[1][1] = upSign;
 	m[2][0] = s;
 	m[2][2] = c;
-	m[3][1] = bob;
+	m[3][1] = upSign * bob;
 	return m;
 }
 
 OpaqueMeshRootAligned MakeOpaqueRoot(Device &device, Buffer vertexBuffer, const math::mat4 &view,
                                      const math::mat4 &projection, float timeSeconds)
 {
-	const math::mat4 model = ModelMatrix(timeSeconds);
-	const math::mat4 mvp   = projection * view * model;
+	// Orient local +Y upward on screen across both standard +Y-up views and Y-flipped/-Y-up COLMAP views.
+	// Row 1 of column-major view is camUp; its Y component times projection[1][1] gives clip-Y of world +Y.
+	const float      upSign = (projection[1][1] * view[1][1] < 0.0f) ? -1.0f : 1.0f;
+	const math::mat4 model  = ModelMatrix(timeSeconds, upSign);
+	const math::mat4 mvp    = projection * view * model;
 
 	// Camera world position for a rigid orthonormal view matrix: -R^T * t.
 	const math::vec3 t(view[3][0], view[3][1], view[3][2]);
