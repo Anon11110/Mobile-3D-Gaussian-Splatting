@@ -655,6 +655,8 @@ ROJO_TEST(RojoRendererCaptureReportsAFailedResize)
 	options.size             = {96, 64};
 	options.capture          = directory.path / "capture.ppm";
 	options.splats.technique = msplat::rojo::SplatTechnique::TransmittanceCulling;
+	// Exhausting descriptor views targets the multi-pass fallback's sampled accumulation view (TBDR transients create no view).
+	options.splats.tbdrSinglePass = false;
 
 	msplat::engine::SplatSoA splats;
 	splats.Resize(1, 0);

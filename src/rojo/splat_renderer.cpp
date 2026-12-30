@@ -37,6 +37,35 @@ constexpr GlobalBarrier kPrecomputeToSort{
 constexpr GlobalBarrier kSortToDraw{
     .srcStage = Stage::ComputeShader, .srcAccess = Access::ShaderWrite, .dstStage = Stage::VertexShader | Stage::IndirectArgs, .dstAccess = Access::ShaderRead | Access::IndirectArgs};
 
+void ApplyPpwSettings(SplatFrame &frame, const SplatSettings &settings)
+{
+	if (settings.shLodPixels > 0.0f)
+	{
+		frame.shLodPixels = settings.shLodPixels;
+	}
+	// Preserve caller-specified custom alphaCullThreshold (e.g. unit tests) unless frame still holds the default 1/255.
+	constexpr float kDefaultAlphaCull = 1.0f / 255.0f;
+	if (std::abs(frame.alphaCullThreshold - kDefaultAlphaCull) <= 1e-6f)
+	{
+		frame.alphaCullThreshold = settings.alphaCullThreshold;
+	}
+	frame.ellipseTightness  = settings.ellipseTightness;
+	frame.transmittanceStop = settings.transmittanceStop;
+	if (settings.foveationEnabled)
+	{
+		frame.foveaCenter[0]   = settings.foveaCenter[0];
+		frame.foveaCenter[1]   = settings.foveaCenter[1];
+		frame.foveaInnerRadius = settings.foveaInnerRadius;
+		frame.foveaOuterRadius = settings.foveaOuterRadius;
+	}
+	else
+	{
+		frame.foveaInnerRadius = 0.0f;
+		frame.foveaOuterRadius = 0.0f;
+	}
+	frame.foveationFlags = settings.foveationVis ? kFoveationFlagVisOverlay : 0u;
+}
+
 }        // namespace
 
 SplatFrame MakeSplatFrame(const math::mat4 &view, const math::mat4 &projection, const math::vec3 &cameraPos, Extent2D extent)
@@ -106,7 +135,8 @@ Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, 
 		return std::unexpected(transmittance.error());
 	}
 
-	Result<rojo::ComputeRaster> compute = rojo::ComputeRaster::Create(device, colorFormat, maxSplats);
+	const ComputeRasterSettings computeSettings{.hdrOutput = false};
+	Result<rojo::ComputeRaster> compute = rojo::ComputeRaster::Create(device, colorFormat, maxSplats, computeSettings);
 	if (!compute)
 	{
 		transmittance->Destroy(device);
@@ -117,12 +147,13 @@ Result<SplatRenderer> SplatRenderer::Create(Device &device, uint32_t maxSplats, 
 	}
 
 	SplatRenderer renderer;
-	renderer.m_compute       = *compute;
-	renderer.m_transmittance = *transmittance;
-	renderer.m_precompute    = *precompute;
-	renderer.m_sorter        = *sorter;
-	renderer.m_raster        = *raster;
-	renderer.m_maxSplats     = maxSplats;
+	renderer.m_compute          = *compute;
+	renderer.m_transmittance    = *transmittance;
+	renderer.m_precompute       = *precompute;
+	renderer.m_sorter           = *sorter;
+	renderer.m_raster           = *raster;
+	renderer.m_maxSplats        = maxSplats;
+	renderer.m_hdrComputeOutput = computeSettings.hdrOutput;
 	return renderer;
 }
 
@@ -169,9 +200,29 @@ Result<void> SplatRenderer::AddSecondSlot(Device &device)
 
 Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatSettings &settings, const SplatPositions *positions)
 {
-	// The compute rasterizer sorts by itself
+	// The compute rasterizer sorts by itself; recreate cleanly only if SDR/HDR output format toggles.
 	if (settings.technique == SplatTechnique::ComputeRaster)
 	{
+		if (settings.hdrComputeOutput != m_hdrComputeOutput)
+		{
+			const ComputeRasterSettings computeSettings{.hdrOutput = settings.hdrComputeOutput};
+			const Format                targetFormat = device.capabilities().sdrSwapchainFormat;
+			Result<rojo::ComputeRaster> replacement  = rojo::ComputeRaster::Create(device, targetFormat, m_maxSplats, computeSettings);
+			if (!replacement)
+			{
+				return std::unexpected(replacement.error());
+			}
+			Result<void> resized = replacement->Resize(device, extent);
+			if (!resized)
+			{
+				replacement->Destroy(device);
+				return resized;
+			}
+			m_compute.Destroy(device);
+			m_compute          = *replacement;
+			m_hdrComputeOutput = settings.hdrComputeOutput;
+			return {};
+		}
 		return m_compute.Resize(device, extent);
 	}
 
@@ -235,7 +286,8 @@ Result<void> SplatRenderer::Resize(Device &device, Extent2D extent, const SplatS
 
 	if (settings.technique == SplatTechnique::TransmittanceCulling)
 	{
-		return m_transmittance.Resize(device, extent);
+		const bool tbdrOnly = settings.tbdrSinglePass && !settings.demoOccluder;
+		return m_transmittance.Resize(device, extent, tbdrOnly);
 	}
 	return {};
 }
@@ -263,10 +315,7 @@ void SplatRenderer::Prepare(Device &device, CommandList &list, const SplatInputs
 	{
 		m_inputs = inputs;
 		m_frame  = frame;
-		if (m_settings.shLodPixels > 0.0f)
-		{
-			m_frame.shLodPixels = m_settings.shLodPixels;
-		}
+		ApplyPpwSettings(m_frame, m_settings);
 		m_cpu.Invalidate();
 		m_last.reset();
 		return;
@@ -317,10 +366,7 @@ void SplatRenderer::Record(Device &device, CommandList &list, const SplatInputs 
 	// Also what orders a copy of a new CPU order after the earlier frames' reads of the old one
 	list.barrier(std::array{computeQueue ? kComputeFrameStart : kFrameStart});
 	SplatFrame precomputeFrame = frame;
-	if (m_settings.shLodPixels > 0.0f)
-	{
-		precomputeFrame.shLodPixels = m_settings.shLodPixels;
-	}
+	ApplyPpwSettings(precomputeFrame, m_settings);
 	list.beginScope("precompute");
 	m_precompute.Record(device, list, inputs, precomputeFrame, m_sorter.Pairs(), m_sorter.Count(), cpu);
 	list.endScope();
@@ -354,7 +400,7 @@ void SplatRenderer::Rasterize(Device &device, CommandList &list)
 {
 	if (m_settings.technique == SplatTechnique::ComputeRaster)
 	{
-		m_compute.Rasterize(device, list, m_inputs, m_frame);
+		m_compute.Rasterize(device, list, m_inputs, m_frame, m_depthInput);
 	}
 	else if (m_settings.technique == SplatTechnique::TransmittanceCulling)
 	{
@@ -381,11 +427,15 @@ void SplatRenderer::Draw(Device &device, CommandList &list)
 
 bool SplatRenderer::CanDrawTbdrSinglePass() const
 {
-	return false;
+	return m_transmittance.CanDrawTbdrSinglePass();
 }
 
-void SplatRenderer::DrawTbdrSinglePass(Device &, CommandList &, Texture, Extent2D)
+void SplatRenderer::DrawTbdrSinglePass(Device &device, CommandList &list, Texture target, Extent2D extent)
 {
+	list.beginScope("transmittance tbdr");
+	m_transmittance.DrawTbdrSinglePass(device, list, target, extent, SortedValues(), m_precompute.RasterSplats(),
+	                                   m_sorter.Count(), m_settings.transmittance.saturationThreshold);
+	list.endScope();
 }
 
 GpuMemoryStats SplatRenderer::GpuMemoryUsage() const

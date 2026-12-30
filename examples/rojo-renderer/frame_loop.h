@@ -1,5 +1,8 @@
 #pragma once
 
+#include "depth_occluder.h"
+#include "frame.h"
+#include "mobile_ppw.h"
 #include "models.h"
 #include "options.h"
 #include "timings.h"
@@ -23,6 +26,9 @@ class FrameLoop
 {
   public:
 	FrameLoop(rojoRHI::Device &device, SceneModels &models, const Options &options, Ui &ui, app::Camera &camera);
+	~FrameLoop();
+	FrameLoop(const FrameLoop &)            = delete;
+	FrameLoop &operator=(const FrameLoop &) = delete;
 
 	// Makes the next frame's time step start at `now`, in seconds on any clock the caller keeps, so that a
 	// stretch in which nothing was drawn does not count.
@@ -70,10 +76,16 @@ class FrameLoop
 	app::Camera          &m_camera;
 	SplatSettings         m_settings;        // As the panel has them
 	FrameTimings          m_timings;
+	MobilePpwGovernor     m_governor;
+	MobilePpwMetrics      m_ppwMetrics{};
+	DepthOccluder         m_occluder;
+	DepthComposite        m_depthComposite;
+	bool                  m_occluderCreated = false;
 	rojoRHI::Result<void> m_resized;
-	uint32_t              m_presented = 0;
-	double                m_last      = 0.0;        // The time of the last Begin or Restart
-	double                m_seconds   = 0.0;        // Since the one before
+	uint32_t              m_presented      = 0;
+	double                m_last           = 0.0;        // The time of the last Begin or Restart
+	double                m_seconds        = 0.0;        // Since the one before
+	float                 m_elapsedSeconds = 0.0f;
 };
 
 }        // namespace msplat::rojo::renderer

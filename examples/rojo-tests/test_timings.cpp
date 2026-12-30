@@ -89,7 +89,7 @@ std::vector<std::string> Labels(const std::vector<TimeLine> &lines)
 	return labels;
 }
 
-std::vector<std::string> ExpectedLabels(const SplatSettings &settings)
+std::vector<std::string> ExpectedLabels(const SplatSettings &settings, bool tbdrSinglePass = false)
 {
 	if (settings.technique == SplatTechnique::ComputeRaster)
 	{
@@ -99,6 +99,12 @@ std::vector<std::string> ExpectedLabels(const SplatSettings &settings)
 	if (settings.sort == SortDevice::Gpu)
 	{
 		labels.push_back("sort");
+	}
+	if (settings.technique == SplatTechnique::TransmittanceCulling && settings.tbdrSinglePass && tbdrSinglePass)
+	{
+		labels.push_back("transmittance tbdr");
+		labels.push_back("total");
+		return labels;
 	}
 	if (settings.technique == SplatTechnique::TransmittanceCulling)
 	{
@@ -321,7 +327,7 @@ ROJO_TEST(TimingsNameThePassesOfEveryTechnique)
 	{
 		ScopeRun run;
 		ok                                = ok && RenderOne(test, renderer, scene, settings, run);
-		std::vector<std::string> expected = timed ? ExpectedLabels(settings) : std::vector<std::string>{};
+		std::vector<std::string> expected = timed ? ExpectedLabels(settings, test.device.capabilities().colorAttachmentRead) : std::vector<std::string>{};
 		if (ok && Labels(run.lines) != expected)
 		{
 			std::cerr << "technique " << int(settings.technique) << ", sort " << int(settings.sort) << ": got";
@@ -454,7 +460,7 @@ ROJO_TEST(TimingsOfACaptureArePrinted)
 		}
 		ROJO_ASSERT(Has(text, "GPU times, median ms of 4 frames after 0 left out"));
 		ROJO_ASSERT(Has(text, "\nGPU memory: total "));
-		for (const char *label : {"precompute ", "sort ", "ranges ", "schedule ", "tile raster ", "splats ", "ui ", "total "})
+		for (const char *label : {"precompute ", "sort ", "ranges ", "schedule ", "tile raster ", "splats+ui ", "total "})
 		{
 			ROJO_ASSERT(Has(text, std::string("\n") + label));
 		}

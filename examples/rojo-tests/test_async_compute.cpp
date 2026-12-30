@@ -406,7 +406,14 @@ ROJO_TEST(AsyncComputeTimesPrecomputeAndSortOnTheComputeQueue)
 	std::vector<std::string> expected;
 	if (TimesScopes(device))
 	{
-		expected = {"precompute (compute)", "sort (compute)", "splats", "transmittance culling"};
+		if (device.capabilities().colorAttachmentRead)
+		{
+			expected = {"precompute (compute)", "sort (compute)", "transmittance tbdr"};
+		}
+		else
+		{
+			expected = {"precompute (compute)", "sort (compute)", "splats", "transmittance culling"};
+		}
 	}
 	if (names != expected)
 	{

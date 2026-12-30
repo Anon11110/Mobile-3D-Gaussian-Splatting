@@ -25,7 +25,7 @@ struct alignas(16) ChunkArgsRoot
 static_assert(sizeof(ChunkArgsRoot) == 32);
 static_assert(offsetof(ChunkArgsRoot, chunkCount) == 16);
 
-// Matches ChunkSplatRoot in shaders/slang/TransmittanceRaster.slang.
+// Matches ChunkSplatRoot in shaders/slang/TransmittanceRaster.slang and TbdrChunkSplatRoot in TransmittanceRasterTbdr.slang.
 struct alignas(16) ChunkSplatRoot
 {
 	Addr     sortedIndices;
@@ -46,6 +46,14 @@ struct alignas(16) AccumulationRoot
 	uint32_t pad[2];
 };
 static_assert(sizeof(AccumulationRoot) == 16);
+
+// Matches TbdrSaturationRoot in shaders/slang/TransmittanceRasterTbdr.slang.
+struct alignas(16) TbdrSaturationRoot
+{
+	float    saturationThreshold;
+	uint32_t pad[3];
+};
+static_assert(sizeof(TbdrSaturationRoot) == 16);
 
 // One quad as a triangle strip.
 constexpr std::array<uint32_t, 4> kQuadIndices{0, 1, 2, 3};
@@ -102,7 +110,8 @@ Result<TransmittanceRaster> TransmittanceRaster::Create(Device &device, Format t
 
 Result<void> TransmittanceRaster::CreateResources(Device &device, Format targetFormat)
 {
-	m_format = targetFormat;
+	m_format        = targetFormat;
+	m_tbdrSupported = device.capabilities().colorAttachmentRead;
 
 	Result<ShaderLibrary> library = device.loadShaderLibrary(embedded::kTransmittanceRasterLibrary, "transmittance raster");
 	if (!library)
@@ -120,19 +129,20 @@ Result<void> TransmittanceRaster::CreateResources(Device &device, Format targetF
 
 	// Under what is there: colour adds through the transmittance in the destination's alpha, and the alpha
 	// keeps what the splat lets through.
-	const std::array under{ColorTarget{.format = targetFormat,
-	                                   .blend  = {.enable   = true,
-	                                              .srcColor = BlendFactor::DstAlpha,
-	                                              .dstColor = BlendFactor::One,
-	                                              .srcAlpha = BlendFactor::Zero,
-	                                              .dstAlpha = BlendFactor::OneMinusSrcAlpha}}};
-	// Over the target: the accumulated colour plus the target's, through the transmittance
-	const std::array over{ColorTarget{.format = targetFormat,
-	                                  .blend  = {.enable   = true,
-	                                             .srcColor = BlendFactor::One,
-	                                             .dstColor = BlendFactor::SrcAlpha,
-	                                             .srcAlpha = BlendFactor::Zero,
-	                                             .dstAlpha = BlendFactor::One}}};
+	const BlendState underBlend{.enable   = true,
+	                            .srcColor = BlendFactor::DstAlpha,
+	                            .dstColor = BlendFactor::One,
+	                            .srcAlpha = BlendFactor::Zero,
+	                            .dstAlpha = BlendFactor::OneMinusSrcAlpha};
+	// Over the target: the accumulated colour plus the target's, through the transmittance.
+	const BlendState overBlend{.enable   = true,
+	                           .srcColor = BlendFactor::One,
+	                           .dstColor = BlendFactor::SrcAlpha,
+	                           .srcAlpha = BlendFactor::Zero,
+	                           .dstAlpha = BlendFactor::One};
+
+	const std::array under{ColorTarget{.format = targetFormat, .blend = underBlend}};
+	const std::array over{ColorTarget{.format = targetFormat, .blend = overBlend}};
 
 	Result<void> result = keep(m_writeDrawArgs, device.createPipeline(ComputePipelineDesc{.compute = {*library, "writeChunkArgs"}, .label = "chunk draw arguments"}));
 	if (result)
@@ -166,6 +176,59 @@ Result<void> TransmittanceRaster::CreateResources(Device &device, Format targetF
 	if (!result)
 	{
 		return result;
+	}
+
+	// Only load/create TBDR single-pass pipelines when the device reports colorAttachmentRead (VU-rojo-pipeline-0035).
+	if (m_tbdrSupported)
+	{
+		Result<ShaderLibrary> tbdrLibrary = device.loadShaderLibrary(embedded::kTransmittanceRasterTbdrLibrary, "transmittance raster tbdr");
+		if (!tbdrLibrary)
+		{
+			return std::unexpected(tbdrLibrary.error());
+		}
+
+		// Attachment 0 = output/swapchain, Attachment 1 = transient accumulation (readInPass).
+		const std::array tbdrSplatColors{
+		    ColorTarget{.format = targetFormat, .writeMask = ColorWriteMask::None},
+		    ColorTarget{.format = targetFormat, .blend = underBlend}};
+		const std::array tbdrMarkColors{
+		    ColorTarget{.format = targetFormat, .writeMask = ColorWriteMask::None},
+		    ColorTarget{.format = targetFormat, .writeMask = ColorWriteMask::None}};
+		const std::array tbdrCompositeColors{
+		    ColorTarget{.format = targetFormat, .blend = overBlend},
+		    ColorTarget{.format = targetFormat, .writeMask = ColorWriteMask::None}};
+
+		result = keep(m_tbdrSplats, device.createPipeline(GraphicsPipelineDesc{.vertex       = {*tbdrLibrary, "tbdrChunkVertex"},
+		                                                                       .fragment     = {*tbdrLibrary, "tbdrChunkFragment"},
+		                                                                       .raster       = {.cull = CullMode::None},
+		                                                                       .depthStencil = {.stencilTest = true, .stencilWriteMask = 0, .front = kSkipSaturated, .back = kSkipSaturated},
+		                                                                       .colors       = tbdrSplatColors,
+		                                                                       .depthFormat  = kDepthStencilFormat,
+		                                                                       .label        = "tbdr splat chunk"}));
+		if (result)
+		{
+			result = keep(m_tbdrMarkSaturated, device.createPipeline(GraphicsPipelineDesc{.vertex       = {*tbdrLibrary, "tbdrFullscreenVertex"},
+			                                                                              .fragment     = {*tbdrLibrary, "tbdrMarkSaturatedFragment"},
+			                                                                              .raster       = {.cull = CullMode::None},
+			                                                                              .depthStencil = {.stencilTest = true, .front = kMarkSaturated, .back = kMarkSaturated},
+			                                                                              .colors       = tbdrMarkColors,
+			                                                                              .depthFormat  = kDepthStencilFormat,
+			                                                                              .label        = "tbdr mark saturated"}));
+		}
+		if (result)
+		{
+			result = keep(m_tbdrComposite, device.createPipeline(GraphicsPipelineDesc{.vertex      = {*tbdrLibrary, "tbdrFullscreenVertex"},
+			                                                                          .fragment    = {*tbdrLibrary, "tbdrCompositeFragment"},
+			                                                                          .raster      = {.cull = CullMode::None},
+			                                                                          .colors      = tbdrCompositeColors,
+			                                                                          .depthFormat = kDepthStencilFormat,
+			                                                                          .label       = "tbdr composite"}));
+		}
+		device.destroy(*tbdrLibrary);
+		if (!result)
+		{
+			return result;
+		}
 	}
 
 	Result<Buffer> quadIndices = device.createBuffer({.size = sizeof(kQuadIndices), .usage = BufferUsage::Index, .label = "chunk quad indices"},
@@ -224,7 +287,8 @@ void TransmittanceRaster::Destroy(Device &device)
 			handle = {};
 		}
 	};
-	for (Pipeline *pipeline : {&m_writeDrawArgs, &m_splats, &m_markSaturated, &m_composite})
+	for (Pipeline *pipeline : {&m_writeDrawArgs, &m_splats, &m_markSaturated, &m_composite,
+	                           &m_tbdrSplats, &m_tbdrMarkSaturated, &m_tbdrComposite})
 	{
 		destroy(*pipeline);
 	}
@@ -237,58 +301,132 @@ void TransmittanceRaster::Destroy(Device &device)
 
 void TransmittanceRaster::DestroyTextures(Device &device)
 {
-	// A size means that the view exists. It goes before its texture.
-	if (m_extent.width != 0)
+	if (m_hasAccumulationView)
 	{
 		device.destroy(m_accumulationView);
+		m_hasAccumulationView = false;
 	}
-	for (Texture texture : {m_accumulation, m_depthStencil})
+	m_accumulationView = {};
+	for (Texture texture : {m_accumulation, m_depthStencil, m_tbdrAccumulation, m_tbdrDepthStencil})
 	{
 		if (texture.bits != 0)
 		{
 			device.destroy(texture);
 		}
 	}
-	m_accumulation = {};
-	m_depthStencil = {};
-	m_extent       = {};
-	m_textureBytes = 0;
+	m_accumulation     = {};
+	m_depthStencil     = {};
+	m_tbdrAccumulation = {};
+	m_tbdrDepthStencil = {};
+	m_extent           = {};
+	m_textureBytes     = 0;
 }
 
-Result<void> TransmittanceRaster::Resize(Device &device, Extent2D extent)
+void TransmittanceRaster::UpdateTextureBytes(Device &device)
 {
-	if (extent.width == m_extent.width && extent.height == m_extent.height)
+	const uint64_t pairBytes = uint64_t(m_extent.width) * m_extent.height * (FormatBytesPerPixel(m_format) + FormatBytesPerPixel(kDepthStencilFormat));
+	uint64_t       total     = 0;
+	if (m_accumulation.bits != 0 || m_depthStencil.bits != 0)
+	{
+		total += pairBytes;
+	}
+	if ((m_tbdrAccumulation.bits != 0 || m_tbdrDepthStencil.bits != 0) && !device.capabilities().memorylessAttachments)
+	{
+		total += pairBytes;
+	}
+	m_textureBytes = total;
+}
+
+Result<void> TransmittanceRaster::EnsureMultiPassTextures(Device &device, Extent2D extent)
+{
+	if (m_accumulation.bits != 0 && m_depthStencil.bits != 0)
 	{
 		return {};
 	}
-	DestroyTextures(device);
-
 	Result<Texture> accumulation = device.createTexture({.format = m_format, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::RenderTarget | TextureUsage::Sampled, .label = "accumulation"});
 	if (!accumulation)
 	{
 		return std::unexpected(accumulation.error());
 	}
-	m_accumulation = *accumulation;
-
 	Result<Texture> depthStencil = device.createTexture({.format = kDepthStencilFormat, .extent = {extent.width, extent.height, 1}, .usage = TextureUsage::DepthStencil, .label = "saturation stencil"});
 	if (!depthStencil)
 	{
-		DestroyTextures(device);
+		device.destroy(*accumulation);
 		return std::unexpected(depthStencil.error());
 	}
-	m_depthStencil = *depthStencil;
-
-	Result<ViewIndex> view = device.createView(m_accumulation, {});
+	Result<ViewIndex> view = device.createView(*accumulation, {});
 	if (!view)
 	{
-		DestroyTextures(device);
+		device.destroy(*depthStencil);
+		device.destroy(*accumulation);
 		return std::unexpected(view.error());
 	}
-	m_accumulationView = *view;
-	// Set last: a size means that all three exist
-	m_extent       = extent;
-	m_textureBytes = uint64_t(extent.width) * extent.height * (FormatBytesPerPixel(m_format) + FormatBytesPerPixel(kDepthStencilFormat));
+	m_accumulation        = *accumulation;
+	m_depthStencil        = *depthStencil;
+	m_accumulationView    = *view;
+	m_hasAccumulationView = true;
 	return {};
+}
+
+Result<void> TransmittanceRaster::Resize(Device &device, Extent2D extent, bool tbdrOnly)
+{
+	const bool wantMultiPass = !tbdrOnly || !m_tbdrSupported;
+	if (extent.width == m_extent.width && extent.height == m_extent.height &&
+	    (!wantMultiPass || m_accumulation.bits != 0) &&
+	    (!m_tbdrSupported || m_tbdrAccumulation.bits != 0))
+	{
+		return {};
+	}
+
+	if (extent.width != m_extent.width || extent.height != m_extent.height)
+	{
+		DestroyTextures(device);
+	}
+
+	if (m_tbdrSupported && m_tbdrAccumulation.bits == 0)
+	{
+		Result<Texture> tbdrAccum = device.createTexture({.format = m_format,
+		                                                  .extent = {extent.width, extent.height, 1},
+		                                                  .usage  = TextureUsage::RenderTarget | TextureUsage::AttachmentRead | TextureUsage::Transient,
+		                                                  .label  = "tbdr accumulation"});
+		if (!tbdrAccum)
+		{
+			DestroyTextures(device);
+			return std::unexpected(tbdrAccum.error());
+		}
+		m_tbdrAccumulation = *tbdrAccum;
+
+		Result<Texture> tbdrDepth = device.createTexture({.format = kDepthStencilFormat,
+		                                                  .extent = {extent.width, extent.height, 1},
+		                                                  .usage  = TextureUsage::DepthStencil | TextureUsage::Transient,
+		                                                  .label  = "tbdr saturation stencil"});
+		if (!tbdrDepth)
+		{
+			DestroyTextures(device);
+			return std::unexpected(tbdrDepth.error());
+		}
+		m_tbdrDepthStencil = *tbdrDepth;
+	}
+
+	if (wantMultiPass)
+	{
+		Result<void> multi = EnsureMultiPassTextures(device, extent);
+		if (!multi)
+		{
+			DestroyTextures(device);
+			return multi;
+		}
+	}
+
+	// Set last: a size means that all requested textures exist.
+	m_extent = extent;
+	UpdateTextureBytes(device);
+	return {};
+}
+
+bool TransmittanceRaster::CanDrawTbdrSinglePass() const
+{
+	return m_tbdrSupported && m_tbdrSplats.bits != 0 && m_tbdrAccumulation.bits != 0 && m_tbdrDepthStencil.bits != 0;
 }
 
 void TransmittanceRaster::WriteDrawArgs(Device &device, CommandList &list, Buffer count, uint32_t chunkCount)
@@ -308,6 +446,16 @@ void TransmittanceRaster::WriteDrawArgs(Device &device, CommandList &list, Buffe
 void TransmittanceRaster::Rasterize(Device &device, CommandList &list, Buffer sortedIndices, Buffer rasterSplats, Buffer count, float saturationThreshold)
 {
 	assert(m_extent.width != 0 && m_extent.height != 0);
+	if (m_accumulation.bits == 0 || m_depthStencil.bits == 0)
+	{
+		const Result<void> created = EnsureMultiPassTextures(device, m_extent);
+		assert(created.has_value());
+		if (!created)
+		{
+			return;
+		}
+		UpdateTextureBytes(device);
+	}
 
 	const Rect2D   area{0, 0, m_extent.width, m_extent.height};
 	const Viewport viewport{.width = static_cast<float>(m_extent.width), .height = static_cast<float>(m_extent.height)};
@@ -391,6 +539,83 @@ void TransmittanceRaster::Composite(Device &, CommandList &list)
 	const std::array accumulationRead{ResourceAccess{.texture = m_accumulation, .stage = Stage::FragmentShader, .access = Access::ShaderRead}};
 	list.declareAccess(accumulationRead);
 	list.draw(3);
+}
+
+void TransmittanceRaster::DrawTbdrSinglePass(Device &device, CommandList &list, Texture target, Extent2D extent,
+                                             Buffer sortedIndices, Buffer rasterSplats, Buffer count,
+                                             float saturationThreshold, const std::array<float, 4> &clear)
+{
+	assert(CanDrawTbdrSinglePass());
+	assert(extent.width == m_extent.width && extent.height == m_extent.height);
+
+	const Rect2D   area{0, 0, extent.width, extent.height};
+	const Viewport viewport{.width = static_cast<float>(extent.width), .height = static_cast<float>(extent.height)};
+
+	const std::array start{
+	    TextureBarrier{.texture = target, .srcStage = Stage::ColorAttachment, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::ColorAttachment},
+	    TextureBarrier{.texture = m_tbdrAccumulation, .srcStage = Stage::ColorAttachment | Stage::FragmentShader, .dstStage = Stage::ColorAttachment, .dstAccess = Access::ColorAttachmentRead | Access::ColorAttachmentWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::AttachmentRead},
+	    TextureBarrier{.texture = m_tbdrDepthStencil, .srcStage = Stage::DepthStencil, .dstStage = Stage::DepthStencil, .dstAccess = Access::DepthStencilRead | Access::DepthStencilWrite, .oldLayout = Layout::Undefined, .newLayout = Layout::DepthStencilWrite}};
+	list.barrier({}, {}, start);
+
+	const std::array colors{
+	    ColorAttachment{.texture = target, .load = LoadOp::Clear, .store = StoreOp::Store, .clear = {clear[0], clear[1], clear[2], clear[3]}},
+	    ColorAttachment{.texture = m_tbdrAccumulation, .load = LoadOp::Clear, .store = StoreOp::DontCare, .clear = {0.0f, 0.0f, 0.0f, 1.0f}, .readInPass = true}};
+	list.beginRenderPass({.colors = colors,
+	                      .depth  = {.texture = m_tbdrDepthStencil, .load = LoadOp::DontCare, .store = StoreOp::DontCare, .stencilLoad = LoadOp::Clear, .stencilStore = StoreOp::DontCare, .clearStencil = 0},
+	                      .area   = area,
+	                      .label  = "transmittance tbdr"});
+	list.setViewport(viewport);
+	list.setScissor(area);
+
+	const std::array splatReads{
+	    ResourceAccess{.buffer = sortedIndices, .stage = Stage::VertexShader, .access = Access::ShaderRead},
+	    ResourceAccess{.buffer = rasterSplats, .stage = Stage::VertexShader, .access = Access::ShaderRead},
+	    ResourceAccess{.buffer = count, .stage = Stage::VertexShader, .access = Access::ShaderRead},
+	    ResourceAccess{.buffer = DrawArgs(), .stage = Stage::VertexShader, .access = Access::ShaderRead}};
+	ChunkSplatRoot root{.sortedIndices = device.address(sortedIndices), .splats = device.address(rasterSplats), .count = device.address(count), .drawArgs = device.address(DrawArgs())};
+
+	for (uint32_t chunk = 0; chunk < m_chunkCount[m_slot]; ++chunk)
+	{
+		const bool last = chunk + 1 == m_chunkCount[m_slot];
+		list.setPipeline(m_tbdrSplats);
+		list.setPrimitiveTopology(PrimitiveTopology::TriangleStrip);
+		list.setStencilReference(kSaturated);
+		root.chunk = chunk;
+		list.pushRoot(root);
+		list.declareAccess(splatReads);
+		list.drawIndexedIndirect(m_quadIndices, IndexType::UInt32, device.address(DrawArgs(), chunk * sizeof(DrawIndexedIndirectArgs)), 1);
+
+		if (last)
+		{
+			break;
+		}
+
+		// Sync tile-local writes on attachment 1 -> markSaturated fragment read, then read -> next chunk write.
+		list.colorReadBarrier();
+		list.setPipeline(m_tbdrMarkSaturated);
+		list.setPrimitiveTopology(PrimitiveTopology::TriangleList);
+		list.setStencilReference(kSaturated);
+		list.pushRoot(TbdrSaturationRoot{.saturationThreshold = saturationThreshold});
+		list.draw(3);
+		list.colorReadBarrier();
+	}
+
+	// Sync final chunk writes on attachment 1 -> composite fragment read directly into attachment 0.
+	list.colorReadBarrier();
+	list.setPipeline(m_tbdrComposite);
+	list.setPrimitiveTopology(PrimitiveTopology::TriangleList);
+	list.draw(3);
+	list.endRenderPass();
+}
+
+std::span<const std::byte> TransmittanceFullscreenLibrary()
+{
+	return embedded::kTransmittanceRasterLibrary;
+}
+
+std::span<const std::byte> ComputeCompositeShaderLibrary()
+{
+	return embedded::kComputeRasterCompositeLibrary;
 }
 
 }        // namespace msplat::rojo

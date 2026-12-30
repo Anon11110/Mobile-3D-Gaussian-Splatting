@@ -777,10 +777,12 @@ ROJO_TEST(TransmittanceReportsAFailedResizeBetweenFrames)
 	ROJO_ASSERT(test.valid);
 	Device                        &device = test.device;
 	const msplat::engine::SplatSoA splats = ToSoA(Cloud(6, 0.5f));
-	const Frame                    frame{{0.0f, 0.0f, 3.0f}, {96, 64}, Culling(2, 0.05f)};
-	SplatScene                     scene    = SplatScene::Create(device, splats).value();
-	SplatRenderer                  renderer = SplatRenderer::Create(device, scene.Count(), kColorFormat).value();
-	const Image                    before   = RunFrames(device, renderer, scene, std::span(&frame, 1)).front();
+	Frame                          frame{{0.0f, 0.0f, 3.0f}, {96, 64}, Culling(2, 0.05f)};
+	// Exhausting descriptor views targets the multi-pass fallback's sampled accumulation view (TBDR transients create no view).
+	frame.settings.tbdrSinglePass = false;
+	SplatScene    scene           = SplatScene::Create(device, splats).value();
+	SplatRenderer renderer        = SplatRenderer::Create(device, scene.Count(), kColorFormat).value();
+	const Image   before          = RunFrames(device, renderer, scene, std::span(&frame, 1)).front();
 
 	const std::vector<IndexRange> taken   = TakeViews(device);
 	const Result<void>            resized = renderer.Resize(device, {64, 64}, frame.settings);
