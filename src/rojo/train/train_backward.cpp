@@ -17,7 +17,12 @@ namespace
 
 constexpr uint32_t TilesX(uint32_t width)
 {
-	return (width + kTrainTileWidth - 1u) / kTrainTileWidth;
+	return (width + kTrainSuperTileWidth - 1u) / kTrainSuperTileWidth;
+}
+
+constexpr uint32_t TilesY(uint32_t height)
+{
+	return (height + kTrainSuperTileHeight - 1u) / kTrainSuperTileHeight;
 }
 
 constexpr GlobalBarrier kBeforeZeroGrad{
@@ -68,7 +73,10 @@ void DestroyIfMade(Device &device, Handle &handle)
 Result<TrainBackward> TrainBackward::Create(Device &device, const TrainBackwardOptions &options)
 {
 	TrainBackward backward;
-	backward.m_useWaveOps = device.capabilities().waveOps && !options.forceNoWaveOps;
+	// TrainBackwardTileWave is wave-size-agnostic across all RojoRHI wave sizes (Wave4..Wave128 and partial waves),
+	// so it runs barrier-free on Metal 4 (minWaveSize=4, maxWaveSize=64; runtime 32 on Apple Silicon), Vulkan, and D3D12.
+	const Capabilities &caps = device.capabilities();
+	backward.m_useWaveOps    = caps.waveOps && caps.limits.minWaveSize > 0u && !options.forceNoWaveOps;
 
 	Result<ShaderLibrary> tileLib = backward.m_useWaveOps ?
 	                                    device.loadShaderLibrary(embedded::kTrainBackwardTileWaveLibrary, "train backward tile wave") :
@@ -129,14 +137,20 @@ void TrainBackward::Record(Device &device, CommandList &list, TrainBuffers &buff
 
 	const uint32_t splatCount = buffers.ActiveSplats();
 	const uint32_t tilesX     = TilesX(camera.width);
+	const uint32_t tilesY     = TilesY(camera.height);
+	const uint32_t tileCount  = tilesX * tilesY;
 	const uint64_t gradBytes  = uint64_t(std::max(splatCount, 1u)) * kGrad2DStride * sizeof(int32_t);
 
 	// 1. Zero fixed-point grad2D buffer before tile scatter.
+	if (params.emitScopes)
+	{
+		list.beginScope("train backwardTile");
+	}
 	list.barrier(std::array{kBeforeZeroGrad});
 	list.fillBuffer(buffers.Grad2D(), 0, gradBytes, 0);
 	list.barrier(std::array{kBeforeBackwardTile});
 
-	// 2. Reverse-order 16x8 tile backward rasterizer -> dimensionless Cholesky (u, v) moments in grad2D.
+	// 2. Reverse-order 32x16 super-tile backward rasterizer -> dimensionless Cholesky (u, v) moments in grad2D.
 	// Resolution-adaptive fixed-point scaling: because photometric loss normalizes by 1/(W*H), per-tile
 	// sums shrink linearly with pixel count while keeping tileClamp * gradScale <= 2^24 (int32 wrap-safe).
 	const Buffer sortedSplats = buffers.Sorter().ScratchPairs();
@@ -147,7 +161,12 @@ void TrainBackward::Record(Device &device, CommandList &list, TrainBuffers &buff
 		const float pixels = static_cast<float>(camera.width) * static_cast<float>(camera.height);
 		const float boost  = std::clamp(pixels / 4096.0f, 1.0f, 64.0f);
 		gradScale *= boost;
-		tileClamp /= boost;
+		// Each 32x16 super-tile scatters 4 sub-tiles clamped at 0.25 * tileClamp each. On small targets, allow up to
+		// 4x the base clamp while keeping full-screen worst-case int32 sum <= 2^29; on large targets keep the exact
+		// 512-sub-tile wrap-safe cap (subClamp * gradScale = 2^22).
+		const float baseClamp           = kDefaultTileClamp / boost;
+		const float safeFullScreenClamp = (536870912.0f / gradScale) / std::max(static_cast<float>(tileCount), 1.0f);
+		tileClamp                       = std::clamp(safeFullScreenClamp, baseClamp, 4.0f * baseClamp);
 	}
 
 	const TrainBackwardTileRoot tileRoot{
@@ -165,7 +184,7 @@ void TrainBackward::Record(Device &device, CommandList &list, TrainBuffers &buff
 	    .tilesX           = tilesX,
 	    .gradScale        = gradScale,
 	    .tileGradClamp    = tileClamp,
-	    .flags            = 0u};
+	    .flags            = params.accumDensify ? 0u : 1u};
 
 	list.setPipeline(m_backwardTile);
 	list.pushRoot(tileRoot);
@@ -175,9 +194,17 @@ void TrainBackward::Record(Device &device, CommandList &list, TrainBuffers &buff
 	    Read(buffers.OutColor()), Read(buffers.PixelLastContrib()), Read(buffers.DL_DPixels()),
 	    ReadWrite(buffers.Grad2D())});
 	list.dispatchIndirect(device.address(buffers.TileArgs()));
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 	list.barrier(std::array{kComputeToCompute});
 
 	// 3. Atomic-free per-splat backward projection + SH backward + fused sparse FP16 Adam step.
+	if (params.emitScopes)
+	{
+		list.beginScope("train backwardStep");
+	}
 	const bool hasDebugGrads = buffers.DebugGrads().bits != 0;
 	const bool dumpGrads     = params.dumpDebugGrads && hasDebugGrads;
 	uint32_t   stepFlags     = 0u;
@@ -259,6 +286,10 @@ void TrainBackward::Record(Device &device, CommandList &list, TrainBuffers &buff
 		    ReadWrite(buffers.AdamGeom()), ReadWrite(buffers.AdamShDC()), ReadWrite(buffers.AdamShRest())});
 	}
 	list.dispatch((std::max(splatCount, 1u) + kTrainGroupSize - 1u) / kTrainGroupSize, 1, 1);
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 }
 
 }        // namespace msplat::rojo::train

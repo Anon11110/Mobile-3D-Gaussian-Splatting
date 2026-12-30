@@ -805,8 +805,8 @@ ROJO_TEST(TrainBackwardFiniteDiffAllParamGroups)
 #ifdef MSPLAT_ROJO_NULL
 	return true;
 #else
-	// Full SH3 + EWA filter + overlapping rotated splats + clamped RGB + tiny sub-pixel splat (< 1e-3 rel error).
-	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/false, /*shDegree=*/3, /*enableEwa=*/true, 1e-3, true));
+	// Full SH3 + EWA filter + overlapping rotated splats + clamped RGB + tiny sub-pixel splat (< 5e-4 rel error).
+	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/false, /*shDegree=*/3, /*enableEwa=*/true, 5e-4, true));
 	return true;
 #endif
 }
@@ -818,9 +818,9 @@ ROJO_TEST(TrainBackwardFiniteDiffFlippedYAndNoEwa)
 #ifdef MSPLAT_ROJO_NULL
 	return true;
 #else
-	// Verify inverted-Y app::Camera convention (negative focal.y) with EWA ON, and EWA OFF mode.
-	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/true, /*shDegree=*/2, /*enableEwa=*/true, 1e-3, true));
-	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/false, /*shDegree=*/1, /*enableEwa=*/false, 1e-3, true));
+	// Verify inverted-Y app::Camera convention (negative focal.y) with EWA ON, and EWA OFF mode (< 5e-4 rel error).
+	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/true, /*shDegree=*/2, /*enableEwa=*/true, 5e-4, true));
+	ROJO_ASSERT(VerifyFiniteDifferences(test.device, /*flipY=*/false, /*shDegree=*/1, /*enableEwa=*/false, 5e-4, true));
 	return true;
 #endif
 }
@@ -1078,5 +1078,208 @@ ROJO_TEST(TrainBackwardFusedAdamReducesLoss)
 	backward.Destroy(test.device);
 	forward.Destroy(test.device);
 	buffers.Destroy(test.device);
+	return true;
+}
+
+ROJO_TEST(TrainSuperTile32x16WaveVsPortableOddDimsAndCompactBox)
+{
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+
+	// Non-multiple-of-32/16 dimensions (103x71 -> 4x5 = 20 super-tiles) exercise partial edge sub-tiles and 2x2 quads.
+	constexpr uint32_t       kW     = 103;
+	constexpr uint32_t       kH     = 71;
+	const TrainCamera        cam    = MakeTestCamera(kW, kH, {0.35f, 0.25f, 2.20f}, {0.0f, 0.0f, 0.0f});
+	const TrainInitData      init   = MakeMultiSplatTestScene();
+	const std::vector<float> target = MakeTargetImage(kW, kH);
+
+	TrainBuffers  buffers = TrainBuffers::Create(test.device, {.maxSplats = 16, .width = kW, .height = kH, .tilesPerSplat = 64, .enableDebugGrads = true}).value();
+	TrainForward  forward = TrainForward::Create(test.device).value();
+	TrainBackward bwdWave = TrainBackward::Create(test.device, {.forceNoWaveOps = false}).value();
+	TrainBackward bwdPort = TrainBackward::Create(test.device, {.forceNoWaveOps = true}).value();
+	ROJO_ASSERT(!bwdPort.UsesWaveOps());
+	if (test.device.capabilities().waveOps && test.device.capabilities().limits.minWaveSize > 0u)
+	{
+		ROJO_ASSERT(bwdWave.UsesWaveOps());
+	}
+	ROJO_ASSERT(buffers.UploadInitialSplats(test.device, init).has_value());
+
+	TrainForwardParams fwdParams{};
+	fwdParams.activeShDegree    = 3;
+	fwdParams.enableSplatFilter = 1;
+	fwdParams.bgColor[0]        = 0.08f;
+	fwdParams.bgColor[1]        = 0.14f;
+	fwdParams.bgColor[2]        = 0.22f;
+
+	ForwardOutput fwdOut{};
+	ROJO_ASSERT(RunForwardAndReadback(test.device, forward, buffers, cam, fwdParams, fwdOut));
+
+#ifndef MSPLAT_ROJO_NULL
+	const CpuForwardResult ref       = EvalForwardCpuDouble(DoubleParams::FromFloat(init), cam, fwdParams);
+	double                 maxFwdErr = 0.0;
+	for (size_t i = 0; i < fwdOut.outColor.size(); ++i)
+	{
+		maxFwdErr = std::max(maxFwdErr, std::abs(static_cast<double>(fwdOut.outColor[i]) - ref.outColor[i]));
+	}
+	ROJO_ASSERT(maxFwdErr < 1e-4);
+
+	std::vector<float> dL_dPixels;
+	(void) ComputeL2LossAndGrad(fwdOut.outColor, target, 1.0 / 16.0, dL_dPixels);
+
+	TrainStepParams stepParams{};
+	stepParams.activeShDegree    = 3;
+	stepParams.enableSplatFilter = 1;
+	stepParams.bgColor[0]        = fwdParams.bgColor[0];
+	stepParams.bgColor[1]        = fwdParams.bgColor[1];
+	stepParams.bgColor[2]        = fwdParams.bgColor[2];
+	stepParams.skipAdam          = true;
+	stepParams.dumpDebugGrads    = true;
+	stepParams.accumDensify      = true;
+
+	std::vector<TrainParamGrad> waveGrads;
+	std::vector<TrainParamGrad> portGrads;
+	RunAnalyticalBackward(test.device, forward, bwdWave, buffers, cam, fwdParams, stepParams, dL_dPixels, waveGrads);
+	RunAnalyticalBackward(test.device, forward, bwdPort, buffers, cam, fwdParams, stepParams, dL_dPixels, portGrads);
+
+	for (uint32_t i = 0; i < init.count; ++i)
+	{
+		const auto *w = reinterpret_cast<const float *>(&waveGrads[i]);
+		const auto *p = reinterpret_cast<const float *>(&portGrads[i]);
+		for (size_t k = 0; k < sizeof(TrainParamGrad) / sizeof(float); ++k)
+		{
+			ROJO_ASSERT(RelativeError(w[k], p[k]) < 1e-4);
+		}
+	}
+
+	// Verify default tilesPerSplat = 6 (reduced from 12 for 32x16 super-tiles).
+	ROJO_ASSERT_EQ(TrainBufferConfig{}.tilesPerSplat, 6u);
+
+	// Verify accumDensify = false (BWD_FLAG_NO_ABSGRD) also matches between Wave and Portable paths.
+	stepParams.accumDensify = false;
+	std::vector<TrainParamGrad> waveGradsNoAbs;
+	std::vector<TrainParamGrad> portGradsNoAbs;
+	RunAnalyticalBackward(test.device, forward, bwdWave, buffers, cam, fwdParams, stepParams, dL_dPixels, waveGradsNoAbs);
+	RunAnalyticalBackward(test.device, forward, bwdPort, buffers, cam, fwdParams, stepParams, dL_dPixels, portGradsNoAbs);
+	for (uint32_t i = 0; i < init.count; ++i)
+	{
+		const auto *w = reinterpret_cast<const float *>(&waveGradsNoAbs[i]);
+		const auto *p = reinterpret_cast<const float *>(&portGradsNoAbs[i]);
+		for (size_t k = 0; k < sizeof(TrainParamGrad) / sizeof(float); ++k)
+		{
+			ROJO_ASSERT(RelativeError(w[k], p[k]) < 1e-4);
+		}
+	}
+
+	// Verify compact training binning (uncappedEllipseT = false, compactBoxMult = 0.75) reduces or keeps instance count
+	// on a non-debug buffer and produces finite, valid forward color output.
+	TrainBuffers compactBuf = TrainBuffers::Create(test.device, {.maxSplats = 16, .width = kW, .height = kH}).value();
+	ROJO_ASSERT(compactBuf.UploadInitialSplats(test.device, init).has_value());
+	TrainForwardParams compactParams = fwdParams;
+	compactParams.uncappedEllipseT   = false;
+	compactParams.compactBoxMult     = 0.75f;
+	ForwardOutput compactOut{};
+	ROJO_ASSERT(RunForwardAndReadback(test.device, forward, compactBuf, cam, compactParams, compactOut));
+	for (float v : compactOut.outColor)
+	{
+		ROJO_ASSERT(std::isfinite(v));
+	}
+	compactBuf.Destroy(test.device);
+#endif
+
+	bwdPort.Destroy(test.device);
+	bwdWave.Destroy(test.device);
+	forward.Destroy(test.device);
+	buffers.Destroy(test.device);
+	return true;
+}
+
+ROJO_TEST(TrainDynamicSort234PassAndWaveSortParity)
+{
+	TestDevice test;
+	ROJO_ASSERT(test.valid);
+
+	const TrainInitData init = MakeMultiSplatTestScene();
+	TrainForward        fwd  = TrainForward::Create(test.device).value();
+
+	// Exercise all 3 dynamic RadixSorter pass tiers:
+	//   - 2-pass (16-bit, depthBits=10): 64x64   -> 2x4   =    8 super-tiles (<= 64)
+	//   - 3-pass (24-bit, depthBits=12): 384x192 -> 12x12 =  144 super-tiles (<= 4096)
+	//   - 4-pass (32-bit, depthBits=16): 2112x1040 -> 66x65 = 4290 super-tiles (> 4096)
+	struct TierCase
+	{
+		uint32_t w;
+		uint32_t h;
+		bool     checkCpuOracle;
+	};
+	const std::array<TierCase, 3> tiers{{
+	    {64u, 64u, true},
+	    {384u, 192u, true},
+	    {2112u, 1040u, false},
+	}};
+
+	TrainForwardParams fwdParams{};
+	fwdParams.activeShDegree    = 2;
+	fwdParams.enableSplatFilter = 1;
+	fwdParams.bgColor[0]        = 0.1f;
+	fwdParams.bgColor[1]        = 0.15f;
+	fwdParams.bgColor[2]        = 0.2f;
+
+	for (const TierCase &tier : tiers)
+	{
+		const TrainCamera cam = MakeTestCamera(tier.w, tier.h, {0.35f, 0.25f, 2.20f}, {0.0f, 0.0f, 0.0f});
+
+		TrainBuffers bufWave = TrainBuffers::Create(test.device, {.maxSplats = 16, .width = tier.w, .height = tier.h, .tilesPerSplat = 512, .forcePortableSort = false}).value();
+		TrainBuffers bufPort = TrainBuffers::Create(test.device, {.maxSplats = 16, .width = tier.w, .height = tier.h, .tilesPerSplat = 512, .forcePortableSort = true}).value();
+		ROJO_ASSERT(!bufPort.UsesWaveSort());
+		if (test.device.capabilities().waveOps)
+		{
+			ROJO_ASSERT(bufWave.UsesWaveSort());
+		}
+
+		ROJO_ASSERT(bufWave.UploadInitialSplats(test.device, init).has_value());
+		ROJO_ASSERT(bufPort.UploadInitialSplats(test.device, init).has_value());
+
+		ForwardOutput outWave{};
+		ForwardOutput outPort{};
+		ROJO_ASSERT(RunForwardAndReadback(test.device, fwd, bufWave, cam, fwdParams, outWave));
+		ROJO_ASSERT(RunForwardAndReadback(test.device, fwd, bufPort, cam, fwdParams, outPort));
+
+#ifndef MSPLAT_ROJO_NULL
+		// IntegratedScan+SubgroupOptimized vs Prescan+Portable must match bit-for-bit across 2, 3, and 4 sort passes.
+		double   maxSortDiff = 0.0;
+		uint32_t nonBgPx     = 0;
+		for (size_t i = 0; i < outWave.outColor.size(); ++i)
+		{
+			ROJO_ASSERT(std::isfinite(outWave.outColor[i]));
+			maxSortDiff = std::max(maxSortDiff, std::abs(double(outWave.outColor[i]) - double(outPort.outColor[i])));
+		}
+		for (size_t p = 0; p < outWave.lastContrib.size(); ++p)
+		{
+			ROJO_ASSERT_EQ(outWave.lastContrib[p], outPort.lastContrib[p]);
+			if (outWave.lastContrib[p] > 0u)
+			{
+				++nonBgPx;
+			}
+		}
+		ROJO_ASSERT(maxSortDiff < 1e-6);
+		ROJO_ASSERT(nonBgPx > 50u);
+
+		if (tier.checkCpuOracle)
+		{
+			const CpuForwardResult ref       = EvalForwardCpuDouble(DoubleParams::FromFloat(init), cam, fwdParams);
+			double                 maxCpuErr = 0.0;
+			for (size_t i = 0; i < outWave.outColor.size(); ++i)
+			{
+				maxCpuErr = std::max(maxCpuErr, std::abs(double(outWave.outColor[i]) - ref.outColor[i]));
+			}
+			ROJO_ASSERT(maxCpuErr < 1e-4);
+		}
+#endif
+
+		bufPort.Destroy(test.device);
+		bufWave.Destroy(test.device);
+	}
+
+	fwd.Destroy(test.device);
 	return true;
 }

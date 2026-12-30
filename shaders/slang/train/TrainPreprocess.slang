@@ -1,12 +1,12 @@
-// Differentiable 3DGS preprocessing, exact 16x8 ellipse-vs-tile binning, and range building for msplat-train.
-// Owned by Track 1 (train-kernels-author).
+// Differentiable 3DGS preprocessing, exact 32x16 super-tile + 4-bit 16x8 sub-tile ellipse binning,
+// dynamic 2/3/4-pass radix key packing, and tile range building for msplat-train (full FP32, zero Float16).
 
 import RojoRHI;
 import SplatProjection;
 import TrainTypes;
 
 static const uint RESERVE_SIZE      = 4096u;
-static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / TRAIN_GROUP_SIZE; // 16 tiles
+static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / TRAIN_GROUP_SIZE; // 16 super-tiles
 static const uint NOT_RESERVED      = 0xFFFFFFFFu;
 
 struct TrainTileBounds
@@ -16,6 +16,7 @@ struct TrainTileBounds
     uint   count;
     uint   aabbTiles;
     uint   smallMask;
+    uint2  smallSubMasks;
     bool   walkY;
     float2 screenPos;
     float3 rawFactor;
@@ -27,6 +28,28 @@ struct TrainTileBounds
     float  ruEll;
     float  vAtRu;
 };
+
+// Matches DepthBits(tileCount) in src/rojo/train/train_forward.cpp for 2/3/4-pass RadixSorter:
+//   tileCount <= 64    -> 10 depth bits (16-bit key, 2 passes)
+//   tileCount <= 4096  -> 12 depth bits (24-bit key, 3 passes)
+//   tileCount <= 65536 -> 16 depth bits (32-bit key, 4 passes)
+uint trainDepthBits(uint tileCount)
+{
+    if (tileCount <= 64u)
+    {
+        return 10u;
+    }
+    if (tileCount <= 4096u)
+    {
+        return 12u;
+    }
+    if (tileCount <= 65536u)
+    {
+        return 16u;
+    }
+    uint tileBits = firstbithigh(tileCount - 1u) + 1u;
+    return 32u - tileBits;
+}
 
 float evalQuadraticH(float l11, float x, float wy, float vSq)
 {
@@ -41,27 +64,76 @@ float evalQuadraticV(float3 factor, float ux, float y)
     return fma(u, u, v * v);
 }
 
-// Exact 4-edge + center-inside intersection test between ellipse d^T Q d <= t and 16x8 tile `tile`.
-bool ellipseHitsTile(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t)
+// Bitmask of the four 16x8 sub-tiles of super-tile `tile` that lie at least partly inside `viewport`.
+// Bit layout: 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1). Sub-tile (0,0) is always on-target for valid super-tiles.
+uint validSubTileMask(int2 tile, float2 viewport)
 {
-    float x0 = float(tile.x * int(TRAIN_TILE_WIDTH)) - screenPos.x;
-    float x1 = x0 + float(TRAIN_TILE_WIDTH);
-    float y0 = float(tile.y * int(TRAIN_TILE_HEIGHT)) - screenPos.y;
-    float y1 = y0 + float(TRAIN_TILE_HEIGHT);
+    bool hasR = float(tile.x * int(TRAIN_SUPERTILE_WIDTH) + int(TRAIN_SUBTILE_WIDTH)) < viewport.x;
+    bool hasB = float(tile.y * int(TRAIN_SUPERTILE_HEIGHT) + int(TRAIN_SUBTILE_HEIGHT)) < viewport.y;
+    return 1u | (hasR ? 2u : 0u) | (hasB ? 4u : 0u) | ((hasR && hasB) ? 8u : 0u);
+}
 
-    if (x0 <= 0.0 && 0.0 <= x1 && y0 <= 0.0 && 0.0 <= y1)
-    {
-        return true;
-    }
+// Exact FlashGS 4-edge + center-inside intersection test across all four 16x8 sub-tiles of 32x16 super-tile `tile`,
+// reusing the shared interior horizontal (yM) and vertical (xM) split edges.
+uint ellipseSubTileMask(int2 tile, float2 screenPos, float3 factor, float bOverC, float bOverA, float t, float2 viewport)
+{
+    float x0 = float(tile.x * int(TRAIN_SUPERTILE_WIDTH)) - screenPos.x;
+    float xM = x0 + float(TRAIN_SUBTILE_WIDTH);
+    float x1 = x0 + float(TRAIN_SUPERTILE_WIDTH);
+    float y0 = float(tile.y * int(TRAIN_SUPERTILE_HEIGHT)) - screenPos.y;
+    float yM = y0 + float(TRAIN_SUBTILE_HEIGHT);
+    float y1 = y0 + float(TRAIN_SUPERTILE_HEIGHT);
 
-    // Horizontal edges y = y0 and y = y1
-    float h0 = evalQuadraticH(factor.x, clamp(bOverC * y0, x0, x1), factor.y * y0, (factor.z * y0) * (factor.z * y0));
-    float h1 = evalQuadraticH(factor.x, clamp(bOverC * y1, x0, x1), factor.y * y1, (factor.z * y1) * (factor.z * y1));
-    // Vertical edges x = x0 and x = x1
-    float v0 = evalQuadraticV(factor, factor.x * x0, clamp(bOverA * x0, y0, y1));
-    float v1 = evalQuadraticV(factor, factor.x * x1, clamp(bOverA * x1, y0, y1));
+    // Three horizontal lines y = y0, yM, y1 split into left [x0, xM] and right [xM, x1] segments.
+    float cx0  = bOverC * y0;
+    float wy0  = factor.y * y0;
+    float v0   = factor.z * y0;
+    float v0Sq = v0 * v0;
+    float h0L  = evalQuadraticH(factor.x, clamp(cx0, x0, xM), wy0, v0Sq);
+    float h0R  = evalQuadraticH(factor.x, clamp(cx0, xM, x1), wy0, v0Sq);
 
-    return min(min(h0, h1), min(v0, v1)) <= t;
+    float cxM  = bOverC * yM;
+    float wyM  = factor.y * yM;
+    float vM   = factor.z * yM;
+    float vMSq = vM * vM;
+    float hML  = evalQuadraticH(factor.x, clamp(cxM, x0, xM), wyM, vMSq);
+    float hMR  = evalQuadraticH(factor.x, clamp(cxM, xM, x1), wyM, vMSq);
+
+    float cx1  = bOverC * y1;
+    float wy1  = factor.y * y1;
+    float v1   = factor.z * y1;
+    float v1Sq = v1 * v1;
+    float h1L  = evalQuadraticH(factor.x, clamp(cx1, x0, xM), wy1, v1Sq);
+    float h1R  = evalQuadraticH(factor.x, clamp(cx1, xM, x1), wy1, v1Sq);
+
+    // Three vertical lines x = x0, xM, x1 split into top [y0, yM] and bottom [yM, y1] segments.
+    float cy0 = bOverA * x0;
+    float ux0 = factor.x * x0;
+    float v0T = evalQuadraticV(factor, ux0, clamp(cy0, y0, yM));
+    float v0B = evalQuadraticV(factor, ux0, clamp(cy0, yM, y1));
+
+    float cyM = bOverA * xM;
+    float uxM = factor.x * xM;
+    float vMT = evalQuadraticV(factor, uxM, clamp(cyM, y0, yM));
+    float vMB = evalQuadraticV(factor, uxM, clamp(cyM, yM, y1));
+
+    float cy1 = bOverA * x1;
+    float ux1 = factor.x * x1;
+    float v1T = evalQuadraticV(factor, ux1, clamp(cy1, y0, yM));
+    float v1B = evalQuadraticV(factor, ux1, clamp(cy1, yM, y1));
+
+    bool inXL = (x0 <= 0.0 && 0.0 <= xM);
+    bool inXR = (xM <= 0.0 && 0.0 <= x1);
+    bool inYT = (y0 <= 0.0 && 0.0 <= yM);
+    bool inYB = (yM <= 0.0 && 0.0 <= y1);
+
+    bool hit0 = (inXL && inYT) || (min(min(h0L, hML), min(v0T, vMT)) <= t);
+    bool hit1 = (inXR && inYT) || (min(min(h0R, hMR), min(vMT, v1T)) <= t);
+    bool hit2 = (inXL && inYB) || (min(min(hML, h1L), min(v0B, vMB)) <= t);
+    bool hit3 = (inXR && inYB) || (min(min(hMR, h1R), min(vMB, v1B)) <= t);
+
+    uint mask = (hit0 ? 1u : 0u) | (hit1 ? 2u : 0u) | (hit2 ? 4u : 0u) | (hit3 ? 8u : 0u);
+    return mask & validSubTileMask(tile, viewport);
 }
 
 bool evalEllipseLine(TrainTileBounds bounds, float rv, out float uLo, out float uHi)
@@ -87,7 +159,8 @@ bool nextSlabRange(TrainTileBounds bounds, int tileV, int uFirst, int uLast,
                    out int tuFirst, out int tuLast)
 {
     float2 screenUV = bounds.walkY ? bounds.screenPos : bounds.screenPos.yx;
-    float2 tileStepUV = bounds.walkY ? float2(TRAIN_TILE_WIDTH, TRAIN_TILE_HEIGHT) : float2(TRAIN_TILE_HEIGHT, TRAIN_TILE_WIDTH);
+    float2 tileStepUV = bounds.walkY ? float2(TRAIN_SUPERTILE_WIDTH, TRAIN_SUPERTILE_HEIGHT)
+                                     : float2(TRAIN_SUPERTILE_HEIGHT, TRAIN_SUPERTILE_WIDTH);
     float rv0 = float(tileV) * tileStepUV.y - screenUV.y;
     float rv1 = rv0 + tileStepUV.y;
 
@@ -153,27 +226,30 @@ TrainTileBounds computeTrainTileBounds(TrainPreprocessRoot root, float2 screenPo
         return bounds;
     }
 
-    int2 tileFirst = int2(floor((screenPos - float2(rx, ry)) / float2(TRAIN_TILE_WIDTH, TRAIN_TILE_HEIGHT)));
-    int2 tileLast  = int2(floor((screenPos + float2(rx, ry)) / float2(TRAIN_TILE_WIDTH, TRAIN_TILE_HEIGHT)));
-
-    // Fast path: entire ellipse AABB fits inside one 16x8 tile
-    if (all(tileFirst == tileLast))
+    // Fast path (~60-75% of splats): entire tight ellipse AABB lies within one 16x8 sub-tile.
+    int2 subFirst = int2(floor((screenPos - float2(rx, ry)) / float2(TRAIN_SUBTILE_WIDTH, TRAIN_SUBTILE_HEIGHT)));
+    int2 subLast  = int2(floor((screenPos + float2(rx, ry)) / float2(TRAIN_SUBTILE_WIDTH, TRAIN_SUBTILE_HEIGHT)));
+    if (all(subFirst == subLast))
     {
-        if (tileFirst.x < 0 || tileFirst.y < 0 ||
-            tileFirst.x >= int(root.tileCount.x) || tileFirst.y >= int(root.tileCount.y))
+        if (subFirst.x < 0 || subFirst.y < 0 ||
+            float(subFirst.x * int(TRAIN_SUBTILE_WIDTH)) >= root.viewport.x ||
+            float(subFirst.y * int(TRAIN_SUBTILE_HEIGHT)) >= root.viewport.y)
         {
             return bounds;
         }
-        bounds.first = tileFirst;
-        bounds.last = tileFirst;
+        int2 superTile = subFirst >> 1;
+        uint subMask = 1u << (((uint(subFirst.y) & 1u) << 1) | (uint(subFirst.x) & 1u));
+        bounds.first = superTile;
+        bounds.last = superTile;
         bounds.aabbTiles = 1u;
         bounds.smallMask = 1u;
+        bounds.smallSubMasks = uint2(subMask, 0u);
         bounds.count = 1u;
         return bounds;
     }
 
-    bounds.first = max(tileFirst, int2(0, 0));
-    bounds.last  = min(tileLast, int2(root.tileCount) - 1);
+    bounds.first = max(subFirst >> 1, int2(0, 0));
+    bounds.last  = min(subLast >> 1, int2(root.tileCount) - 1);
     if (bounds.first.x > bounds.last.x || bounds.first.y > bounds.last.y)
     {
         return bounds;
@@ -191,24 +267,36 @@ TrainTileBounds computeTrainTileBounds(TrainPreprocessRoot root, float2 screenPo
     if (bounds.aabbTiles <= SMALL_SPLAT_TILES)
     {
         uint mask = 0u;
+        uint2 subMasks = uint2(0u, 0u);
         uint bit = 0u;
         for (int ty = bounds.first.y; ty <= bounds.last.y; ++ty)
         {
             for (int tx = bounds.first.x; tx <= bounds.last.x; ++tx)
             {
-                if (ellipseHitsTile(int2(tx, ty), screenPos, rawFactor, bounds.bOverC, bounds.bOverA, t))
+                uint subMask = ellipseSubTileMask(int2(tx, ty), screenPos, rawFactor,
+                                                  bounds.bOverC, bounds.bOverA, t, root.viewport);
+                if (subMask != 0u)
                 {
                     mask |= (1u << bit);
+                    if (bit < 8u)
+                    {
+                        subMasks.x |= (subMask << (bit * 4u));
+                    }
+                    else
+                    {
+                        subMasks.y |= (subMask << ((bit - 8u) * 4u));
+                    }
                 }
                 ++bit;
             }
         }
         bounds.smallMask = mask;
+        bounds.smallSubMasks = subMasks;
         bounds.count = countbits(mask);
         return bounds;
     }
 
-    // Large splats: walk slabs along shorter tile axis
+    // Large splats: walk slabs along shorter super-tile axis.
     bounds.walkY = boxH <= boxW;
     int vFirst, vLast, uFirst, uLast;
     float vStep, vOrigin;
@@ -222,7 +310,7 @@ TrainTileBounds computeTrainTileBounds(TrainPreprocessRoot root, float2 screenPo
         vLast  = bounds.last.y;
         uFirst = bounds.first.x;
         uLast  = bounds.last.x;
-        vStep  = float(TRAIN_TILE_HEIGHT);
+        vStep  = float(TRAIN_SUPERTILE_HEIGHT);
         vOrigin = screenPos.y;
     }
     else
@@ -235,7 +323,7 @@ TrainTileBounds computeTrainTileBounds(TrainPreprocessRoot root, float2 screenPo
         vLast  = bounds.last.x;
         uFirst = bounds.first.y;
         uLast  = bounds.last.y;
-        vStep  = float(TRAIN_TILE_WIDTH);
+        vStep  = float(TRAIN_SUPERTILE_WIDTH);
         vOrigin = screenPos.x;
     }
 
@@ -254,17 +342,8 @@ TrainTileBounds computeTrainTileBounds(TrainPreprocessRoot root, float2 screenPo
     return bounds;
 }
 
-float3 loadTrainShRestCoeff(rojoRHI::Addr shRest, uint splatBase, uint coeff)
-{
-    uint idx = splatBase + coeff * 3u;
-    return float3(
-        rojoRHI::load<float>(shRest, idx + 0u),
-        rojoRHI::load<float>(shRest, idx + 1u),
-        rojoRHI::load<float>(shRest, idx + 2u)
-    );
-}
-
-// Evaluates SH degree 0..activeShDegree matching SplatProjection.slang exactly (dir = normalize(cameraPos - pos)).
+// Vectorized 16-byte float4 SH evaluation (3 / 6 / 12 float4 loads for SH degrees 1 / 2 / 3)
+// matching SplatProjection.slang exactly (dir = normalize(cameraPos - pos)).
 // Returns unclamped RGB so caller records exact per-channel ReLU clamp bits before max(rgb, 0).
 float3 evaluateTrainSH(TrainPreprocessRoot root, uint splatIndex, float3 shDC, float3 dir)
 {
@@ -274,37 +353,64 @@ float3 evaluateTrainSH(TrainPreprocessRoot root, uint splatIndex, float3 shDC, f
         return result;
     }
 
-    uint base = splatIndex * TRAIN_SH_REST_STRIDE;
+    // TRAIN_SH_REST_STRIDE = 48 floats = 12 x float4 (192 B, 16-byte aligned).
+    uint base4 = splatIndex * 12u;
     float x = dir.x, y = dir.y, z = dir.z;
 
-    // Degree 1 (coeffs 0..2)
-    result += SH_C1 * (
-        -y * loadTrainShRestCoeff(root.shRest, base, 0u)
-        + z * loadTrainShRestCoeff(root.shRest, base, 1u)
-        - x * loadTrainShRestCoeff(root.shRest, base, 2u)
-    );
+    // Degree 1 (coeffs 0..2 packed across v0..v2; v2.yzw also holds coeff 3 for degree 2).
+    float4 v0 = rojoRHI::load<float4>(root.shRest, base4 + 0u);
+    float4 v1 = rojoRHI::load<float4>(root.shRest, base4 + 1u);
+    float4 v2 = rojoRHI::load<float4>(root.shRest, base4 + 2u);
+    float3 c0 = v0.xyz;
+    float3 c1 = float3(v0.w, v1.xy);
+    float3 c2 = float3(v1.zw, v2.x);
+
+    result += SH_C1 * (-y * c0 + z * c1 - x * c2);
 
     if (root.activeShDegree >= 2u)
     {
+        float4 v3 = rojoRHI::load<float4>(root.shRest, base4 + 3u);
+        float4 v4 = rojoRHI::load<float4>(root.shRest, base4 + 4u);
+        float4 v5 = rojoRHI::load<float4>(root.shRest, base4 + 5u);
+        float3 c3 = v2.yzw;
+        float3 c4 = v3.xyz;
+        float3 c5 = float3(v3.w, v4.xy);
+        float3 c6 = float3(v4.zw, v5.x);
+        float3 c7 = v5.yzw;
+
         float xx = x * x, yy = y * y, zz = z * z;
         float xy = x * y, yz = y * z, xz = x * z;
         result +=
-            (SH_C2_0 * xy) * loadTrainShRestCoeff(root.shRest, base, 3u) +
-            (SH_C2_1 * yz) * loadTrainShRestCoeff(root.shRest, base, 4u) +
-            (SH_C2_2 * (2.0 * zz - xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 5u) +
-            (SH_C2_3 * xz) * loadTrainShRestCoeff(root.shRest, base, 6u) +
-            (SH_C2_4 * (xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 7u);
+            (SH_C2_0 * xy) * c3 +
+            (SH_C2_1 * yz) * c4 +
+            (SH_C2_2 * (2.0 * zz - xx - yy)) * c5 +
+            (SH_C2_3 * xz) * c6 +
+            (SH_C2_4 * (xx - yy)) * c7;
 
         if (root.activeShDegree >= 3u)
         {
+            float4 v6  = rojoRHI::load<float4>(root.shRest, base4 + 6u);
+            float4 v7  = rojoRHI::load<float4>(root.shRest, base4 + 7u);
+            float4 v8  = rojoRHI::load<float4>(root.shRest, base4 + 8u);
+            float4 v9  = rojoRHI::load<float4>(root.shRest, base4 + 9u);
+            float4 v10 = rojoRHI::load<float4>(root.shRest, base4 + 10u);
+            float4 v11 = rojoRHI::load<float4>(root.shRest, base4 + 11u);
+            float3 c8  = v6.xyz;
+            float3 c9  = float3(v6.w, v7.xy);
+            float3 c10 = float3(v7.zw, v8.x);
+            float3 c11 = v8.yzw;
+            float3 c12 = v9.xyz;
+            float3 c13 = float3(v9.w, v10.xy);
+            float3 c14 = float3(v10.zw, v11.x);
+
             result +=
-                (SH_C3_0 * y * (3.0 * xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 8u) +
-                (SH_C3_1 * xy * z) * loadTrainShRestCoeff(root.shRest, base, 9u) +
-                (SH_C3_2 * y * (4.0 * zz - xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 10u) +
-                (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) * loadTrainShRestCoeff(root.shRest, base, 11u) +
-                (SH_C3_4 * x * (4.0 * zz - xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 12u) +
-                (SH_C3_5 * z * (xx - yy)) * loadTrainShRestCoeff(root.shRest, base, 13u) +
-                (SH_C3_6 * x * (xx - 3.0 * yy)) * loadTrainShRestCoeff(root.shRest, base, 14u);
+                (SH_C3_0 * y * (3.0 * xx - yy)) * c8 +
+                (SH_C3_1 * xy * z) * c9 +
+                (SH_C3_2 * y * (4.0 * zz - xx - yy)) * c10 +
+                (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) * c11 +
+                (SH_C3_4 * x * (4.0 * zz - xx - yy)) * c12 +
+                (SH_C3_5 * z * (xx - yy)) * c13 +
+                (SH_C3_6 * x * (xx - 3.0 * yy)) * c14;
         }
     }
 
@@ -437,9 +543,12 @@ bool projectTrainSplat(TrainPreprocessRoot root, uint splatIndex,
         return false;
     }
 
-    // Exact opacity-adaptive Mahalanobis threshold matching TRAIN_MIN_ALPHA = 1/255 (up to 2*ln(255) ~ 11.08),
-    // so tile culling never clips pixels where alpha = effOpacity * exp(-0.5 * d^T Q d) >= 1/255.
-    float t = 2.0 * log(max(effOpacity * 255.0, 1.0));
+    // Opacity-adaptive Mahalanobis threshold: uncapped 2*ln(effOp*255) for exact FD/eval,
+    // or capped at 8.0 * compactBoxMult during training to slash tail super-tile pairs.
+    float tExact = 2.0 * log(max(effOpacity * 255.0, 1.0));
+    float t = ((root.preFlags & TRAIN_PRE_FLAG_UNCAPPED_T) != 0u)
+                  ? tExact
+                  : (min(8.0, tExact) * max(root.compactBoxMult, 0.1));
     if (!(t > 0.0))
     {
         return false;
@@ -515,7 +624,10 @@ void emitTrainInstances(TrainPreprocessRoot root, uint splatIndex, float depth,
         return;
     }
 
-    uint depthKey = quantizeDepth(depth, root.depthBits, root.depthScale);
+    uint tileCount = root.tileCount.x * root.tileCount.y;
+    uint depthBits = trainDepthBits(tileCount);
+    uint depthKey = quantizeDepth(depth, depthBits, root.depthScale);
+    uint maskedSplatIdx = splatIndex & TRAIN_SPLAT_INDEX_MASK;
 
     if (bounds.aabbTiles <= SMALL_SPLAT_TILES)
     {
@@ -532,9 +644,12 @@ void emitTrainInstances(TrainPreprocessRoot root, uint splatIndex, float depth,
             mask &= mask - 1u;
             uint tx = uint(bounds.first.x) + (bit % boxW);
             uint ty = uint(bounds.first.y) + (bit / boxW);
+            uint subMask = (bit < 8u ? (bounds.smallSubMasks.x >> (bit * 4u))
+                                     : (bounds.smallSubMasks.y >> ((bit - 8u) * 4u))) & 0xFu;
             uint tileId = ty * root.tileCount.x + tx;
-            uint packedKey = (tileId << root.depthBits) | depthKey;
-            rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
+            uint packedKey = (tileId << depthBits) | depthKey;
+            uint packedVal = (subMask << TRAIN_SUBTILE_SHIFT) | maskedSplatIdx;
+            rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, packedVal));
             ++instance;
         }
         return;
@@ -554,7 +669,7 @@ void emitTrainInstances(TrainPreprocessRoot root, uint splatIndex, float depth,
     int uFirst = bounds.walkY ? bounds.first.x : bounds.first.y;
     int uLast  = bounds.walkY ? bounds.last.x : bounds.last.y;
 
-    float vStep   = bounds.walkY ? float(TRAIN_TILE_HEIGHT) : float(TRAIN_TILE_WIDTH);
+    float vStep   = bounds.walkY ? float(TRAIN_SUPERTILE_HEIGHT) : float(TRAIN_SUPERTILE_WIDTH);
     float vOrigin = bounds.walkY ? bounds.screenPos.y : bounds.screenPos.x;
     float uPrevLo, uPrevHi;
     bool validPrev = evalEllipseLine(bounds, float(vFirst) * vStep - vOrigin, uPrevLo, uPrevHi);
@@ -587,9 +702,19 @@ void emitTrainInstances(TrainPreprocessRoot root, uint splatIndex, float depth,
             {
                 uint tx = uint(bounds.walkY ? tileU : tileV);
                 uint ty = uint(bounds.walkY ? tileV : tileU);
+                int2 superTile = int2(int(tx), int(ty));
+                uint subMask = ellipseSubTileMask(superTile, bounds.screenPos, bounds.rawFactor,
+                                                  bounds.bOverC, bounds.bOverA, bounds.t, root.viewport);
+                if (subMask == 0u)
+                {
+                    // Grazing FP edge vs nextSlabRange: mark valid on-screen sub-tiles conservatively
+                    // so emitted instances match bounds.count with zero uninitialized holes.
+                    subMask = validSubTileMask(superTile, root.viewport);
+                }
                 uint tileId = ty * root.tileCount.x + tx;
-                uint packedKey = (tileId << root.depthBits) | depthKey;
-                rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, splatIndex));
+                uint packedKey = (tileId << depthBits) | depthKey;
+                uint packedVal = (subMask << TRAIN_SUBTILE_SHIFT) | maskedSplatIdx;
+                rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, packedVal));
             }
             ++instance;
             --remainingInChunk;
@@ -678,10 +803,11 @@ void trainIdentifyRanges(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    uint depthBits = trainDepthBits(root.tileCount);
     uint2 pair = rojoRHI::load<uint2>(root.sortedPairs, index);
     rojoRHI::store<uint>(root.sortedSplats, index, pair.y);
 
-    uint tile = pair.x >> root.depthBits;
+    uint tile = pair.x >> depthBits;
     if (tile >= root.tileCount)
     {
         return;
@@ -692,7 +818,7 @@ void trainIdentifyRanges(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     else
     {
-        uint previous = rojoRHI::load<uint2>(root.sortedPairs, index - 1u).x >> root.depthBits;
+        uint previous = rojoRHI::load<uint2>(root.sortedPairs, index - 1u).x >> depthBits;
         if (tile != previous)
         {
             rojoRHI::store<int>(root.ranges, tile * 2u, int(index));

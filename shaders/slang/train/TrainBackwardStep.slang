@@ -1,33 +1,11 @@
 // Atomic-free per-splat backward projection + SH backward + fused FP16 (m, sqrt(v)) Adam update.
-// Reads the 12 fixed-point int32 fields from grad2D (skipping invisible splats with hitCount == 0),
-// converts dimensionless Cholesky (u, v) moments into exact screen/covariance gradients via 2*ln(2) and
-// 2*(ln 2)^2 * L^T M L, applies the exact 5-line EWA +0.3 compensation Jacobian, backprops through
-// factored 2x3 K = J_pix * W * R * diag(scale) and SH degrees 0..3 (including view-dir dL/dpos),
-// accumulates densifyStats, optionally dumps raw gradients to debugGrads, and executes fused Adam.
-// Owned by Track 1 (train-kernels-author); imports TrainAdam.slang (Track 2).
+// Vectorized 16-byte loads/stores: grad2D (3 x uint4), adamGeom (3 x uint4), shRest (3/6/12 x float4).
+// Imports TrainAdam.slang (zero Float16 SPIR-V capability).
 
 import RojoRHI;
 import SplatProjection;
 import TrainTypes;
 import TrainAdam;
-
-float3 loadShCoeffStep(rojoRHI::Addr shRest, uint splatBase, uint coeff)
-{
-    uint idx = splatBase + coeff * 3u;
-    return float3(
-        rojoRHI::load<float>(shRest, idx + 0u),
-        rojoRHI::load<float>(shRest, idx + 1u),
-        rojoRHI::load<float>(shRest, idx + 2u)
-    );
-}
-
-void storeShCoeffStep(rojoRHI::Addr shRest, uint splatBase, uint coeff, float3 val)
-{
-    uint idx = splatBase + coeff * 3u;
-    rojoRHI::store<float>(shRest, idx + 0u, val.x);
-    rojoRHI::store<float>(shRest, idx + 1u, val.y);
-    rojoRHI::store<float>(shRest, idx + 2u, val.z);
-}
 
 // Evaluates scalar SH basis B_k(dir) and spatial gradient dB_k/d(dir) for k in [0..14],
 // matching evaluateTrainSH / SplatProjection.slang exactly.
@@ -81,9 +59,11 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     bool dumpGrads = (root.flags & TRAIN_BWD_FLAG_DUMP_GRADS) != 0u;
-    uint gBase = splatIndex * GRAD2D_STRIDE;
-    uint hits = rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_TILE_HITS);
-    if (hits == 0u)
+
+    // 1. Vectorized 3 x uint4 loads of grad2D (48 B, 16-byte aligned); check hits in g2.w first to skip dead splats.
+    uint gBase4 = splatIndex * 3u;
+    uint4 g2 = rojoRHI::load<uint4>(root.grad2D, gBase4 + 2u);
+    if (g2.w == 0u)
     {
         if (dumpGrads)
         {
@@ -104,21 +84,23 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    // 1. Dequantize the 11 fixed-point dimensionless Cholesky (u, v) moments.
+    uint4 g0 = rojoRHI::load<uint4>(root.grad2D, gBase4 + 0u);
+    uint4 g1 = rojoRHI::load<uint4>(root.grad2D, gBase4 + 1u);
+
     float invScale = root.invGradScale;
-    float3 g_rgb = float3(
-        float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_RGB_R))) * invScale,
-        float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_RGB_G))) * invScale,
-        float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_RGB_B))) * invScale
-    );
-    float g_o  = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_OPACITY))) * invScale;
-    float m_u  = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_MU)))      * invScale;
-    float m_v  = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_MV)))      * invScale;
-    float a_u  = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_AU)))      * invScale;
-    float a_y  = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_AY)))      * invScale;
-    float m_uu = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_MUU)))     * invScale;
-    float m_uv = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_MUV)))     * invScale;
-    float m_vv = float(asint(rojoRHI::load<uint>(root.grad2D, gBase + GRAD2D_MVV)))     * invScale;
+    float4 f0 = float4(asint(g0)) * invScale;
+    float4 f1 = float4(asint(g1)) * invScale;
+    float3 f2 = float3(asint(g2.xyz)) * invScale;
+
+    float3 g_rgb = f0.xyz;
+    float  g_o   = f0.w;
+    float  m_u   = f1.x;
+    float  m_v   = f1.y;
+    float  a_u   = f1.z;
+    float  a_y   = f1.w;
+    float  m_uu  = f2.x;
+    float  m_uv  = f2.y;
+    float  m_vv  = f2.z;
 
     // 2. Exact algebraic map from (m_u, m_v, a_u, a_y, m_uu, m_uv, m_vv) -> screenPos, absGrad, Sigma_filt.
     float g_sx   = TRAIN_TWO_LN2 * (g.s * m_u);
@@ -201,9 +183,9 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
     // 5b. dL/dR[r][c] = scale[c] * (dL_dk0[c] * jw0[r] + dL_dk1[c] * jw1[r]) -> dL/dquat (x, y, z, w).
     float3 s0 = scale * dL_dk0;
     float3 s1 = scale * dL_dk1;
-    float3 dR0 = jw0.x * s0 + jw1.x * s1; // row 0 of dL/dR
-    float3 dR1 = jw0.y * s0 + jw1.y * s1; // row 1 of dL/dR
-    float3 dR2 = jw0.z * s0 + jw1.z * s1; // row 2 of dL/dR
+    float3 dR0 = jw0.x * s0 + jw1.x * s1;
+    float3 dR1 = jw0.y * s0 + jw1.y * s1;
+    float3 dR2 = jw0.z * s0 + jw1.z * s1;
 
     float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
     float s01 = dR0.y + dR1.x;
@@ -238,7 +220,7 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float3 dL_dpos = dL_dvx * W0 + dL_dvy * W1 + dL_dvz * W2;
 
-    // 6. SH backward (applying forward ReLU clamp mask bits 0..2) + view-dir gradient into dL/dpos.
+    // 6. Vectorized SH backward (3/6/12 x float4 loads, cached in shVal[] to avoid reloading during Adam).
     float3 dRGB = float3(
         ((g.flags & TRAIN_FLAG_POS_R) != 0u) ? g_rgb.x : 0.0,
         ((g.flags & TRAIN_FLAG_POS_G) != 0u) ? g_rgb.y : 0.0,
@@ -247,33 +229,77 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 dL_dshDC = TRAIN_SH_C0 * dRGB;
 
     uint shCoeffs = activeShRestCoeffCount(root.activeShDegree);
-    uint shBase = splatIndex * TRAIN_SH_REST_STRIDE;
+    uint shBase4 = splatIndex * 12u;
 
-    float3 diff = root.cameraPos.xyz - pos;
-    float invDirLen = rsqrt(max(dot(diff, diff), 1e-24));
-    float3 viewDir = diff * invDirLen;
-
-    float3 dL_ddir = float3(0.0, 0.0, 0.0);
+    float3 shVal[TRAIN_SH_REST_COEFFS];
     float3 dShRestLocal[TRAIN_SH_REST_COEFFS];
     [unroll]
     for (uint k = 0u; k < TRAIN_SH_REST_COEFFS; ++k)
     {
+        shVal[k] = float3(0.0, 0.0, 0.0);
         dShRestLocal[k] = float3(0.0, 0.0, 0.0);
     }
 
-    for (uint k = 0u; k < shCoeffs; ++k)
+    float3 shV2Tail = float3(0.0, 0.0, 0.0);
+    float3 shV11Tail = float3(0.0, 0.0, 0.0);
+    if (root.activeShDegree >= 1u)
     {
-        float basis;
-        float3 dBasis;
-        shBasisAndGrad(k, viewDir, basis, dBasis);
-        dShRestLocal[k] = basis * dRGB;
-        float3 coeffVal = loadShCoeffStep(root.shRest, shBase, k);
-        dL_ddir += dBasis * dot(coeffVal, dRGB);
+        float4 v0 = rojoRHI::load<float4>(root.shRest, shBase4 + 0u);
+        float4 v1 = rojoRHI::load<float4>(root.shRest, shBase4 + 1u);
+        float4 v2 = rojoRHI::load<float4>(root.shRest, shBase4 + 2u);
+        shVal[0] = v0.xyz;
+        shVal[1] = float3(v0.w, v1.xy);
+        shVal[2] = float3(v1.zw, v2.x);
+        shV2Tail = v2.yzw;
+
+        if (root.activeShDegree >= 2u)
+        {
+            float4 v3 = rojoRHI::load<float4>(root.shRest, shBase4 + 3u);
+            float4 v4 = rojoRHI::load<float4>(root.shRest, shBase4 + 4u);
+            float4 v5 = rojoRHI::load<float4>(root.shRest, shBase4 + 5u);
+            shVal[3] = v2.yzw;
+            shVal[4] = v3.xyz;
+            shVal[5] = float3(v3.w, v4.xy);
+            shVal[6] = float3(v4.zw, v5.x);
+            shVal[7] = v5.yzw;
+
+            if (root.activeShDegree >= 3u)
+            {
+                float4 v6  = rojoRHI::load<float4>(root.shRest, shBase4 + 6u);
+                float4 v7  = rojoRHI::load<float4>(root.shRest, shBase4 + 7u);
+                float4 v8  = rojoRHI::load<float4>(root.shRest, shBase4 + 8u);
+                float4 v9  = rojoRHI::load<float4>(root.shRest, shBase4 + 9u);
+                float4 v10 = rojoRHI::load<float4>(root.shRest, shBase4 + 10u);
+                float4 v11 = rojoRHI::load<float4>(root.shRest, shBase4 + 11u);
+                shVal[8]  = v6.xyz;
+                shVal[9]  = float3(v6.w, v7.xy);
+                shVal[10] = float3(v7.zw, v8.x);
+                shVal[11] = v8.yzw;
+                shVal[12] = v9.xyz;
+                shVal[13] = float3(v9.w, v10.xy);
+                shVal[14] = float3(v10.zw, v11.x);
+                shV11Tail = v11.yzw;
+            }
+        }
     }
 
-    // viewDir = normalize(cameraPos - pos) => d(viewDir)/d(pos) = -(I - dir*dir^T) / ||cameraPos - pos||
     if (shCoeffs > 0u)
     {
+        float3 diff = root.cameraPos.xyz - pos;
+        float invDirLen = rsqrt(max(dot(diff, diff), 1e-24));
+        float3 viewDir = diff * invDirLen;
+
+        float3 dL_ddir = float3(0.0, 0.0, 0.0);
+        for (uint k = 0u; k < shCoeffs; ++k)
+        {
+            float basis;
+            float3 dBasis;
+            shBasisAndGrad(k, viewDir, basis, dBasis);
+            dShRestLocal[k] = basis * dRGB;
+            dL_ddir += dBasis * dot(shVal[k], dRGB);
+        }
+
+        // viewDir = normalize(cameraPos - pos) => d(viewDir)/d(pos) = -(I - dir*dir^T) / ||cameraPos - pos||
         dL_dpos -= (dL_ddir - dot(dL_ddir, viewDir) * viewDir) * invDirLen;
     }
 
@@ -307,7 +333,7 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
         rojoRHI::store<TrainParamGrad>(root.debugGrads, splatIndex, outGrad);
     }
 
-    // 9. Fused sparse FP16 (m, sqrt(v)) Adam update + optional opacity/scale regularization.
+    // 9. Fused sparse FP16 (m, sqrt(v)) Adam update with vectorized 3 x uint4 adamGeom & 3/6/12 x float4 shRest.
     if ((root.flags & TRAIN_BWD_FLAG_SKIP_ADAM) == 0u)
     {
         if ((root.flags & TRAIN_BWD_FLAG_ENABLE_REG) != 0u)
@@ -316,42 +342,30 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
             dL_dlogScale     += scaleRegGrad(logScRaw.xyz, root.scaleRegWeight);
         }
 
-        uint geomBase = splatIndex * TRAIN_ADAM_GEOM_WORDS;
-        uint splatStep = rojoRHI::load<uint>(root.adamGeom, geomBase + 11u) + 1u;
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 11u, splatStep);
+        uint geomBase4 = splatIndex * 3u;
+        uint4 ag0 = rojoRHI::load<uint4>(root.adamGeom, geomBase4 + 0u);
+        uint4 ag1 = rojoRHI::load<uint4>(root.adamGeom, geomBase4 + 1u);
+        uint4 ag2 = rojoRHI::load<uint4>(root.adamGeom, geomBase4 + 2u);
 
+        uint splatStep = ag2.w + 1u;
         float invBc1     = 1.0 / max(1.0 - pow(root.beta1, float(splatStep)), 1e-7);
         float invSqrtBc2 = rsqrt(max(1.0 - pow(root.beta2, float(splatStep)), 1e-7));
 
-        uint m0 = rojoRHI::load<uint>(root.adamGeom, geomBase + 0u);
-        uint m1 = rojoRHI::load<uint>(root.adamGeom, geomBase + 1u);
-        uint m2 = rojoRHI::load<uint>(root.adamGeom, geomBase + 2u);
-        uint m3 = rojoRHI::load<uint>(root.adamGeom, geomBase + 3u);
+        uint m0 = ag0.x, m1 = ag0.y, m2 = ag0.z, m3 = ag0.w;
         posOp.x = adamStepScalar(posOp.x, dL_dpos.x,        m0, root.lrPos,     root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         posOp.y = adamStepScalar(posOp.y, dL_dpos.y,        m1, root.lrPos,     root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         posOp.z = adamStepScalar(posOp.z, dL_dpos.z,        m2, root.lrPos,     root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         posOp.w = adamStepScalar(posOp.w, dL_dopacityLogit, m3, root.lrOpacity, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         rojoRHI::store<float4>(root.posOpacity, splatIndex, posOp);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 0u, m0);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 1u, m1);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 2u, m2);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 3u, m3);
+        rojoRHI::store<uint4>(root.adamGeom, geomBase4 + 0u, uint4(m0, m1, m2, m3));
 
-        uint m4 = rojoRHI::load<uint>(root.adamGeom, geomBase + 4u);
-        uint m5 = rojoRHI::load<uint>(root.adamGeom, geomBase + 5u);
-        uint m6 = rojoRHI::load<uint>(root.adamGeom, geomBase + 6u);
+        uint m4 = ag1.x, m5 = ag1.y, m6 = ag1.z, m7 = ag1.w;
         logScRaw.x = clamp(adamStepScalar(logScRaw.x, dL_dlogScale.x, m4, root.lrScale, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2), root.minLogScale, root.maxLogScale);
         logScRaw.y = clamp(adamStepScalar(logScRaw.y, dL_dlogScale.y, m5, root.lrScale, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2), root.minLogScale, root.maxLogScale);
         logScRaw.z = clamp(adamStepScalar(logScRaw.z, dL_dlogScale.z, m6, root.lrScale, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2), root.minLogScale, root.maxLogScale);
         rojoRHI::store<float4>(root.logScale, splatIndex, logScRaw);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 4u, m4);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 5u, m5);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 6u, m6);
 
-        uint m7  = rojoRHI::load<uint>(root.adamGeom, geomBase + 7u);
-        uint m8  = rojoRHI::load<uint>(root.adamGeom, geomBase + 8u);
-        uint m9  = rojoRHI::load<uint>(root.adamGeom, geomBase + 9u);
-        uint m10 = rojoRHI::load<uint>(root.adamGeom, geomBase + 10u);
+        uint m8 = ag2.x, m9 = ag2.y, m10 = ag2.z;
         quatRaw.x = adamStepScalar(quatRaw.x, dL_dquatRaw.x, m7,  root.lrQuat, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         quatRaw.y = adamStepScalar(quatRaw.y, dL_dquatRaw.y, m8,  root.lrQuat, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         quatRaw.z = adamStepScalar(quatRaw.z, dL_dquatRaw.z, m9,  root.lrQuat, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
@@ -362,24 +376,48 @@ void trainBackwardStep(uint3 dispatchThreadId : SV_DispatchThreadID)
             quatRaw *= rsqrt(newQNormSq);
         }
         rojoRHI::store<float4>(root.quat, splatIndex, quatRaw);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 7u,  m7);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 8u,  m8);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 9u,  m9);
-        rojoRHI::store<uint>(root.adamGeom, geomBase + 10u, m10);
+        rojoRHI::store<uint4>(root.adamGeom, geomBase4 + 1u, uint4(m4, m5, m6, m7));
+        rojoRHI::store<uint4>(root.adamGeom, geomBase4 + 2u, uint4(m8, m9, m10, splatStep));
 
         uint2 dcMom = rojoRHI::load<uint2>(root.adamShDC, splatIndex);
         shDC.xyz = adamStepRgbSharedV(shDC.xyz, dL_dshDC, dcMom, root.lrShDC, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
         rojoRHI::store<float4>(root.shDC, splatIndex, shDC);
         rojoRHI::store<uint2>(root.adamShDC, splatIndex, dcMom);
 
-        uint shMomBase = splatIndex * TRAIN_ADAM_SH_REST_UINT2S;
-        for (uint k = 0u; k < shCoeffs; ++k)
+        if (shCoeffs > 0u)
         {
-            uint2 shMom = rojoRHI::load<uint2>(root.adamShRest, shMomBase + k);
-            float3 coeff = loadShCoeffStep(root.shRest, shBase, k);
-            coeff = adamStepRgbSharedV(coeff, dShRestLocal[k], shMom, root.lrShRest, root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
-            storeShCoeffStep(root.shRest, shBase, k, coeff);
-            rojoRHI::store<uint2>(root.adamShRest, shMomBase + k, shMom);
+            uint shMomBase = splatIndex * TRAIN_ADAM_SH_REST_UINT2S;
+            for (uint k = 0u; k < shCoeffs; ++k)
+            {
+                uint2 shMom = rojoRHI::load<uint2>(root.adamShRest, shMomBase + k);
+                shVal[k] = adamStepRgbSharedV(shVal[k], dShRestLocal[k], shMom, root.lrShRest,
+                                              root.beta1, root.beta2, root.eps, invBc1, invSqrtBc2);
+                rojoRHI::store<uint2>(root.adamShRest, shMomBase + k, shMom);
+            }
+
+            rojoRHI::store<float4>(root.shRest, shBase4 + 0u, float4(shVal[0], shVal[1].x));
+            rojoRHI::store<float4>(root.shRest, shBase4 + 1u, float4(shVal[1].yz, shVal[2].xy));
+            if (root.activeShDegree == 1u)
+            {
+                rojoRHI::store<float4>(root.shRest, shBase4 + 2u, float4(shVal[2].z, shV2Tail));
+            }
+            else
+            {
+                rojoRHI::store<float4>(root.shRest, shBase4 + 2u, float4(shVal[2].z, shVal[3]));
+                rojoRHI::store<float4>(root.shRest, shBase4 + 3u, float4(shVal[4], shVal[5].x));
+                rojoRHI::store<float4>(root.shRest, shBase4 + 4u, float4(shVal[5].yz, shVal[6].xy));
+                rojoRHI::store<float4>(root.shRest, shBase4 + 5u, float4(shVal[6].z, shVal[7]));
+
+                if (root.activeShDegree >= 3u)
+                {
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 6u,  float4(shVal[8], shVal[9].x));
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 7u,  float4(shVal[9].yz, shVal[10].xy));
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 8u,  float4(shVal[10].z, shVal[11]));
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 9u,  float4(shVal[12], shVal[13].x));
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 10u, float4(shVal[13].yz, shVal[14].xy));
+                    rojoRHI::store<float4>(root.shRest, shBase4 + 11u, float4(shVal[14].z, shV11Tail));
+                }
+            }
         }
     }
 }

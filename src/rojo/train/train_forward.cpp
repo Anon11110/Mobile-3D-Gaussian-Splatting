@@ -18,12 +18,12 @@ namespace
 
 constexpr uint32_t TilesX(uint32_t width)
 {
-	return (width + kTrainTileWidth - 1u) / kTrainTileWidth;
+	return (width + kTrainSuperTileWidth - 1u) / kTrainSuperTileWidth;
 }
 
 constexpr uint32_t TilesY(uint32_t height)
 {
-	return (height + kTrainTileHeight - 1u) / kTrainTileHeight;
+	return (height + kTrainSuperTileHeight - 1u) / kTrainSuperTileHeight;
 }
 
 constexpr uint32_t TileBits(uint32_t tileCount)
@@ -31,8 +31,37 @@ constexpr uint32_t TileBits(uint32_t tileCount)
 	return tileCount <= 1u ? 1u : static_cast<uint32_t>(std::bit_width(tileCount - 1u));
 }
 
+// Mirrors trainDepthBits(tileCount) in shaders/slang/train/TrainPreprocess.slang:
+//   tileCount <= 64    -> 10 depth bits (16-bit key, 2 passes)
+//   tileCount <= 4096  -> 12 depth bits (24-bit key, 3 passes)
+//   tileCount <= 65536 -> 16 depth bits (32-bit key, 4 passes)
+constexpr uint32_t SortPasses(uint32_t tileCount)
+{
+	if (tileCount <= 64u)
+	{
+		return 2u;
+	}
+	if (tileCount <= 4096u)
+	{
+		return 3u;
+	}
+	return 4u;
+}
+
 constexpr uint32_t DepthBits(uint32_t tileCount)
 {
+	if (tileCount <= 64u)
+	{
+		return 10u;
+	}
+	if (tileCount <= 4096u)
+	{
+		return 12u;
+	}
+	if (tileCount <= 65536u)
+	{
+		return 16u;
+	}
 	return 32u - TileBits(tileCount);
 }
 
@@ -173,7 +202,10 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	const uint32_t tilesY     = TilesY(camera.height);
 	const uint32_t tileCount  = tilesX * tilesY;
 	assert(tileCount <= buffers.MaxTiles());
-	const uint32_t depthBits = DepthBits(tileCount);
+	const uint32_t sortPasses   = SortPasses(tileCount);
+	const uint32_t depthBits    = DepthBits(tileCount);
+	const bool     useUncappedT = params.uncappedEllipseT || (buffers.DebugGrads().bits != 0);
+	const float    compactMult  = useUncappedT ? 1.0f : (params.compactBoxMult > 0.0f ? params.compactBoxMult : 1.0f);
 
 	// 1. Reset instance counter, tile ranges (-1), and schedule histogram (0).
 	list.barrier(std::array{kStepStart});
@@ -182,7 +214,11 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	list.fillBuffer(buffers.ScheduleHist(), 0, kScheduleBins * sizeof(uint32_t), 0);
 	list.barrier(std::array{kFillToCompute});
 
-	// 2. Preprocess: project unconstrained FP32 SoA splats -> TrainGaussian2D + 16x8 tile pairs.
+	// 2. Preprocess: project unconstrained FP32 SoA splats -> TrainGaussian2D + 32x16 super-tile pairs with 4-bit subMask.
+	if (params.emitScopes)
+	{
+		list.beginScope("train preprocess");
+	}
 	TrainPreprocessRoot preRoot{
 	    .posOpacity         = device.address(buffers.PosOpacity()),
 	    .logScale           = device.address(buffers.LogScale()),
@@ -205,8 +241,8 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	    .depthScale         = kTrainDepthScale,
 	    .minLogScale        = params.minLogScale,
 	    .maxLogScale        = params.maxLogScale,
-	    .compactBoxMult     = params.compactBoxMult > 0.0f ? params.compactBoxMult : 1.0f,
-	    .preFlags           = params.uncappedEllipseT ? kTrainPreFlagUncappedT : 0u};
+	    .compactBoxMult     = compactMult,
+	    .preFlags           = useUncappedT ? kTrainPreFlagUncappedT : 0u};
 	std::memcpy(preRoot.view, camera.view, sizeof(preRoot.view));
 	std::memcpy(preRoot.projection, camera.projection, sizeof(preRoot.projection));
 	std::memcpy(preRoot.cameraPos, camera.cameraPos, sizeof(preRoot.cameraPos));
@@ -230,13 +266,29 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	    .capacity = buffers.TileInstanceCapacity()});
 	list.declareAccess(std::array{Read(buffers.InstanceCounter()), Write(countBuf), Write(buffers.InstanceArgs())});
 	list.dispatch(1, 1, 1);
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 	list.barrier(std::array{kCountToIndirect});
 
-	// 4. Sort (tileId << depthBits) | quantizedDepth pairs nearest-first within each 16x8 tile.
-	buffers.Sorter().RecordPairs(device, list, 4);
+	// 4. Sort (tileId << depthBits) | quantizedDepth pairs nearest-first within each 32x16 super-tile (2/3/4 passes).
+	if (params.emitScopes)
+	{
+		list.beginScope("train sort");
+	}
+	buffers.Sorter().RecordPairs(device, list, sortPasses);
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 	list.barrier(std::array{kComputeToCompute});
 
-	// 5. Identify per-tile [first, end) ranges and compact splat indices into ScratchPairs().
+	// 5. Identify per-tile [first, end) ranges and compact (subMask << 28 | splatIdx) into ScratchPairs().
+	if (params.emitScopes)
+	{
+		list.beginScope("train tileRanges");
+	}
 	const Buffer sortedPairs  = buffers.Sorter().SortedPairs();
 	const Buffer sortedSplats = buffers.Sorter().ScratchPairs();
 	list.setPipeline(m_identifyRanges);
@@ -276,8 +328,16 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	list.pushRoot(schedRoot);
 	list.declareAccess(std::array{Read(buffers.TileRanges()), ReadWrite(buffers.ScheduleHist()), Write(buffers.TileOrder())});
 	list.dispatch(tileGroups, 1, 1);
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 
 	// 7. Clear outColor to (bgColor, 1.0) and pixelLastContrib to 0 so skipped empty tiles are exact.
+	if (params.emitScopes)
+	{
+		list.beginScope("train forward");
+	}
 	const TrainForwardRoot fwdRoot{
 	    .gaussians        = device.address(buffers.Gaussians()),
 	    .sortedSplats     = device.address(sortedSplats),
@@ -299,7 +359,7 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 
 	list.barrier(std::array{kCountToIndirect});
 
-	// 8. Differentiable 16x8 tile forward rasterization (indirect over active tiles).
+	// 8. Differentiable 32x16 super-tile forward rasterization (indirect over active super-tiles).
 	list.setPipeline(m_forwardTile);
 	list.pushRoot(fwdRoot);
 	list.declareAccess(std::array{
@@ -307,6 +367,10 @@ void TrainForward::Record(Device &device, CommandList &list, TrainBuffers &buffe
 	    Read(buffers.TileOrder()), Read(buffers.TileArgs()),
 	    Write(buffers.OutColor()), Write(buffers.PixelLastContrib())});
 	list.dispatchIndirect(device.address(buffers.TileArgs()));
+	if (params.emitScopes)
+	{
+		list.endScope();
+	}
 }
 
 }        // namespace msplat::rojo::train

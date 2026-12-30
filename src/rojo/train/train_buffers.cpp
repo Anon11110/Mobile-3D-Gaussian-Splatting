@@ -16,12 +16,12 @@ namespace
 
 constexpr uint32_t TilesX(uint32_t width)
 {
-	return (width + kTrainTileWidth - 1u) / kTrainTileWidth;
+	return (width + kTrainSuperTileWidth - 1u) / kTrainSuperTileWidth;
 }
 
 constexpr uint32_t TilesY(uint32_t height)
 {
-	return (height + kTrainTileHeight - 1u) / kTrainTileHeight;
+	return (height + kTrainSuperTileHeight - 1u) / kTrainSuperTileHeight;
 }
 
 Result<void> CreateBuf(Device &device, Buffer &out, uint64_t &bytesAccum, const BufferDesc &desc)
@@ -172,19 +172,27 @@ Result<TrainBuffers> TrainBuffers::Create(Device &device, const TrainBufferConfi
 		return fail(r.error());
 	}
 
-	const uint64_t sorterMax   = RadixSorter::MaxElements(limits);
-	const uint64_t dispatchMax = uint64_t(limits.maxDispatchGroups) * kTrainGroupSize;
-	const uint64_t hardCap     = std::min<uint64_t>({sorterMax, dispatchMax, kTrainInstanceLimit, config.maxTileInstances});
-	const uint64_t wanted      = std::max<uint64_t>(n * std::max(config.tilesPerSplat, 1u), 1u);
-	const auto     cap         = static_cast<uint32_t>(std::min(wanted, std::max<uint64_t>(hardCap, 1u)));
+	const uint32_t tilesPerSplat = config.tilesPerSplat > 0u ? config.tilesPerSplat : 6u;
+	const uint64_t sorterMax     = RadixSorter::MaxElements(limits);
+	const uint64_t dispatchMax   = uint64_t(limits.maxDispatchGroups) * kTrainGroupSize;
+	const uint64_t hardCap       = std::min<uint64_t>({sorterMax, dispatchMax, kTrainInstanceLimit, config.maxTileInstances});
+	const uint64_t initTiles     = uint64_t(TilesX(config.width)) * TilesY(config.height);
+	const uint64_t minHeadroom   = std::min<uint64_t>(initTiles * 8u, 65536u);
+	const uint64_t wanted        = std::max<uint64_t>({n * tilesPerSplat, minHeadroom, 1u});
+	const auto     cap           = static_cast<uint32_t>(std::min(wanted, std::max<uint64_t>(hardCap, 1u)));
 
-	Result<RadixSorter> sorter = RadixSorter::Create(device, cap, RadixSorter::SortMethod::Prescan, RadixSorter::ShaderVariant::Portable, false);
+	const bool useWaveSort = device.capabilities().waveOps && !config.forcePortableSort;
+	const auto sortMethod  = useWaveSort ? RadixSorter::SortMethod::IntegratedScan : RadixSorter::SortMethod::Prescan;
+	const auto sortVariant = useWaveSort ? RadixSorter::ShaderVariant::SubgroupOptimized : RadixSorter::ShaderVariant::Portable;
+
+	Result<RadixSorter> sorter = RadixSorter::Create(device, cap, sortMethod, sortVariant, false);
 	if (!sorter)
 	{
 		return fail(sorter.error());
 	}
 	buffers.m_sorter               = *sorter;
 	buffers.m_tileInstanceCapacity = cap;
+	buffers.m_useWaveSort          = useWaveSort;
 
 	if (Result<void> targetRes = buffers.ResizeTarget(device, config.width, config.height); !targetRes)
 	{
@@ -214,6 +222,7 @@ void TrainBuffers::Destroy(Device &device)
 	m_sorter.Destroy(device);
 	m_sorter               = {};
 	m_tileInstanceCapacity = 0;
+	m_useWaveSort          = false;
 
 	for (Buffer *buf : {&m_posOpacity, &m_logScale, &m_quat, &m_shDC, &m_shRest,
 	                    &m_adamGeom, &m_adamShDC, &m_adamShRest,

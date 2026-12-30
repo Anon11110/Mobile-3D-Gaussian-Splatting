@@ -10,12 +10,13 @@ namespace msplat::rojo::train
 
 struct TrainBufferConfig
 {
-	uint32_t maxSplats        = 400000;
-	uint32_t width            = 640;
-	uint32_t height           = 360;
-	uint32_t tilesPerSplat    = 12;
-	uint32_t maxTileInstances = UINT32_MAX;
-	bool     enableDebugGrads = false;        // Allocates TrainParamGrad[maxSplats] for finite-diff tests
+	uint32_t maxSplats         = 400000;
+	uint32_t width             = 640;
+	uint32_t height            = 360;
+	uint32_t tilesPerSplat     = 6;
+	uint32_t maxTileInstances  = UINT32_MAX;
+	bool     enableDebugGrads  = false;        // Allocates TrainParamGrad[maxSplats] for finite-diff tests
+	bool     forcePortableSort = false;        // Forces Prescan + Portable RadixSorter even when waveOps == true
 };
 
 // Fixed-capacity GPU buffer pool for 3DGS training (SoA master FP32 params, FP16 Adam moments,
@@ -177,6 +178,10 @@ class TrainBuffers
 	{
 		return m_tileInstanceCapacity;
 	}
+	bool UsesWaveSort() const
+	{
+		return m_useWaveSort;
+	}
 	uint64_t GpuMemoryBytes() const
 	{
 		return m_splatBytes + m_targetBytes + m_sorter.GpuMemoryBytes();
@@ -192,6 +197,7 @@ class TrainBuffers
 	uint32_t m_maxPixels            = 0;
 	uint32_t m_maxTiles             = 0;
 	uint32_t m_tileInstanceCapacity = 0;
+	bool     m_useWaveSort          = false;
 	uint64_t m_splatBytes           = 0;
 	uint64_t m_targetBytes          = 0;
 
