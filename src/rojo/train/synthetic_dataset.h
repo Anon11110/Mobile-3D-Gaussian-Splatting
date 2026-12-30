@@ -3,6 +3,7 @@
 #include "train_types.h"
 #include <array>
 #include <cstdint>
+#include <msplat/engine/dataset/colmap_loader.h>
 #include <msplat/engine/splat/splat_soa.h>
 #include <rojoRHI/RHI.h>
 #include <vector>
@@ -23,16 +24,28 @@ struct SyntheticDatasetConfig
 	uint32_t seed           = 42;
 };
 
+// Converts between engine::SplatSoA (rot=(w,x,y,z), channel-major fRest) and TrainInitData
+// (quat=(x,y,z,w), coeff-major 48-float-stride shRest). Both store logit opacity and log-scale.
+TrainInitData    SplatSoAToTrainInitData(const engine::SplatSoA &splats);
+engine::SplatSoA TrainInitDataToSplatSoA(const TrainInitData &init, uint32_t shDegree = 3);
+
 // Track A zero-dependency GPU synthetic multi-view dataset generator:
 // Renders `numViews` orbit views from any loaded SplatSoA directly on GPU via ComputeRaster into contiguous
 // packed RGBA8 buffers (1x, 1/2x, 1/4x mips) and builds a deterministic jittered 3-NN sparse initialization.
+// Also supports uploading real Track B COLMAP datasets with GPU 2x2 box-filter mips via FromColmap().
 // Owned by Track 3 (train-data-cli-author).
 class SyntheticDataset
 {
   public:
 	static rojoRHI::Result<SyntheticDataset> Create(rojoRHI::Device &device, const engine::SplatSoA &sceneSplats,
 	                                                const SyntheticDatasetConfig &config = {});
+	static rojoRHI::Result<SyntheticDataset> FromColmap(rojoRHI::Device &device, const engine::ColmapDataset &colmap,
+	                                                    uint32_t evalEvery = 8, const float bgColor[3] = nullptr);
 	void                                     Destroy(rojoRHI::Device &device);
+
+	// Reads back one packed RGBA8 GT image (`imageIndex`) at `mipLevel` (0 = full res, 1 = 1/2x, 2 = 1/4x).
+	rojoRHI::Result<std::vector<uint32_t>> ReadbackGtView(rojoRHI::Device &device, uint32_t imageIndex,
+	                                                      uint32_t mipLevel = 0) const;
 
 	TrainDatasetView AsDatasetView() const;
 

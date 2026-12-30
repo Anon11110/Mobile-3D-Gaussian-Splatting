@@ -29,6 +29,10 @@ class Trainer
 	// Evaluates all holdout evalViews at `mipLevel` (0 = full res) without modifying parameters.
 	rojoRHI::Result<TrainEvalMetrics> Evaluate(rojoRHI::Device &device, uint32_t mipLevel = 0);
 
+	// Renders one camera at its native resolution via TrainForward and reads back packed RGBA8 pixels.
+	rojoRHI::Result<std::vector<uint32_t>> RenderViewRgba8(rojoRHI::Device &device, const TrainCamera &camera,
+	                                                       uint32_t activeShDegree);
+
 	// Downloads current live FP32 parameters to CPU for PLY export or inspection.
 	rojoRHI::Result<TrainInitData> ExtractSplats(rojoRHI::Device &device) const;
 
@@ -47,10 +51,15 @@ class Trainer
 	}
 
   private:
+	uint32_t NextTrainViewIndex();
+
 	TrainConfig            m_config;
 	TrainDatasetView       m_dataset;
 	std::vector<TrainView> m_trainViewsCopy;
 	std::vector<TrainView> m_evalViewsCopy;
+	std::vector<uint32_t>  m_viewOrder;
+	size_t                 m_viewCursor   = 0;
+	uint32_t               m_readbackSlot = 0;
 	TrainBuffers           m_buffers;
 	TrainForward           m_forward;
 	TrainLoss              m_loss;
