@@ -1057,10 +1057,10 @@ ROJO_TEST(SplatSceneAndRendererReportExactGpuMemoryBytes)
 	const msplat::rojo::GpuMemoryStats afterTrans = renderer.GpuMemoryUsage();
 	ROJO_ASSERT_EQ(initial.rasterBytes + uint64_t(kExtent.width) * kExtent.height * 12u, afterTrans.rasterBytes);
 
-	// ComputeRaster Resize allocates Gaussian2D, TileSchedule, internal RadixSorter, tile ranges/order, RGBA16Float output
+	// ComputeRaster Resize allocates Gaussian2D, TileSchedule, internal RadixSorter, tile ranges/order, RGBA8Unorm output (4 B/px default)
 	ROJO_ASSERT(renderer.Resize(device, kExtent, {.technique = msplat::rojo::SplatTechnique::ComputeRaster}).has_value());
 	const msplat::rojo::GpuMemoryStats afterCompute = renderer.GpuMemoryUsage();
-	ROJO_ASSERT(afterCompute.computeRasterBytes > uint64_t(kExtent.width) * kExtent.height * 8u);
+	ROJO_ASSERT(afterCompute.computeRasterBytes > uint64_t(kExtent.width) * kExtent.height * 4u);
 
 	// CpuSort Resize allocates (3 + 1) * count * 4 B
 	ROJO_ASSERT(renderer.Resize(device, kExtent, {.sort = msplat::rojo::SortDevice::Cpu}, &scene3.Positions()).has_value());

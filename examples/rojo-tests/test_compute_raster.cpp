@@ -759,10 +759,11 @@ std::optional<std::vector<Drawn>> Draw(const Scene &scene, std::span<const View>
 			Submit(device, list, fence, ++value);
 			device.wait({fence, value}, UINT64_MAX);
 
-			const std::vector<uint32_t> args = transfer.Read<uint32_t>(tileArgs, 4);
+			const uint32_t              keyBits = settings.enable24BitSort && tiles <= 4096u ? 24u : 32u;
+			const std::vector<uint32_t> args    = transfer.Read<uint32_t>(tileArgs, 4);
 			Drawn                       drawn{.capacity    = capacity,
 			                                  .counter     = transfer.Read<uint32_t>(counter, 1)[0],
-			                                  .depthBits   = ComputeRaster::DepthBits(tiles),
+			                                  .depthBits   = ComputeRaster::DepthBits(tiles, keyBits),
 			                                  .activeTiles = args[3],
 			                                  .tileGroups  = {args[0], args[1], args[2]},
 			                                  .gaussians   = transfer.Read<Gaussian2D>(gaussian, scene.Count()),

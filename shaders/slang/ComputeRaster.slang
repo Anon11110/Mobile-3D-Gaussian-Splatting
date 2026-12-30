@@ -29,6 +29,13 @@ static const uint SMALL_SPLAT_TILES = RESERVE_SIZE / GROUP_SIZE;
 static const uint NOT_RESERVED = 0xffffffffu;
 static const float MAX_HALF = 65504.0;
 
+static const uint PREPROCESS_FLAG_DEPTH_OCCLUSION = 1u << 0;
+static const uint PREPROCESS_FLAG_COUNTERS        = 1u << 1;
+
+static const uint STATS_VISIBLE_SPLATS  = 0u;
+static const uint STATS_SH_EVAL_SPLATS  = 1u;
+static const uint STATS_OCCLUDED_SPLATS = 2u;
+
 // Matches Gaussian2D in src/rojo/compute_raster.h and ComputeRasterTileFp{16,32}.slang: one splat in pixels,
 // y down, pre-packed to 16-bit halves except the position.
 // That is why the ellipse is a factor: the inverse covariance itself falls below the normal range of a half when
@@ -78,6 +85,8 @@ struct PreprocessRoot
     rojoRHI::Addr gaussians;     // Gaussian2D per splat
     rojoRHI::Addr pairs;         // uint2((tile << depthBits) | quantizedDepth, splatIndex) per instance
     rojoRHI::Addr counter;       // One uint: instances of the frame, which can exceed the capacity
+    rojoRHI::Addr tileMaxDepth;  // float[tileCount]: 32x16 Hi-Z linear max-depth (when PREPROCESS_FLAG_DEPTH_OCCLUSION)
+    rojoRHI::Addr stats;         // uint[8]: lightweight GPU counters (when PREPROCESS_FLAG_COUNTERS)
     uint splatCount;
     uint capacity;               // Room for instances
     uint enableSplatFilter;
@@ -99,7 +108,11 @@ struct PreprocessRoot
     float maxSplatRadius;
     float depthScale;            // Monotonic depth mapping scale: q = z / (z + depthScale)
     float shLodPixels;           // Adaptive SH degree LOD threshold in pixels; 0 disables (full SH degree)
+    float ellipseTightness;      // Mahalanobis threshold multiplier in [0.05, 1.0] (1.0 = reference)
+    uint preFlags;               // bit 0: depth occlusion (Hi-Z cull + pack linearDepth), bit 1: GPU counters
+    uint pad0;
     uint pad1;
+    uint pad2;
 };
 
 // What the functions shared with the precompute pass read.
@@ -283,9 +296,18 @@ bool nextSlabRange(TileBounds bounds, int tileV, int uFirst, int uLast,
     return tuFirst <= tuLast;
 }
 
-TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, float b, float c, float sqrtDet, float3 rawFactor, float t)
+// Conservative Hi-Z tile occlusion test against 32x16 tileMaxLinearDepth (0.1% margin > 2x FP16 rounding).
+bool isTileOccluded(PreprocessRoot root, uint tileId, float linearDepth)
+{
+    float tileMaxZ = rojoRHI::load<float>(root.tileMaxDepth, tileId);
+    return linearDepth > tileMaxZ * 1.001;
+}
+
+TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, float b, float c, float sqrtDet, float3 rawFactor, float t,
+                             float linearDepth, bool useDepth, out bool fullyOccluded)
 {
     TileBounds bounds = {};
+    fullyOccluded = false;
     float sqrtT = sqrt(t);
     float sqrtA = sqrt(a);
     float sqrtC = sqrt(c);
@@ -311,6 +333,15 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
             return bounds;
         }
         int2 superTile = subFirst >> 1;
+        if (useDepth)
+        {
+            uint tileId = uint(superTile.y) * root.tileCount.x + uint(superTile.x);
+            if (isTileOccluded(root, tileId, linearDepth))
+            {
+                fullyOccluded = true;
+                return bounds;
+            }
+        }
         uint subMask = 1u << (((uint(subFirst.y) & 1u) << 1) | (uint(subFirst.x) & 1u));
         bounds.first = superTile;
         bounds.last = superTile;
@@ -342,6 +373,7 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         uint mask = 0u;
         uint2 subMasks = uint2(0u, 0u);
         uint bit = 0u;
+        bool touchedAny = false;
         for (int ty = bounds.first.y; ty <= bounds.last.y; ++ty)
         {
             for (int tx = bounds.first.x; tx <= bounds.last.x; ++tx)
@@ -349,14 +381,19 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
                 uint subMask = ellipseSubTileMask(int2(tx, ty), screenPos, rawFactor, bounds.bOverC, bounds.bOverA, t, root.viewport);
                 if (subMask != 0u)
                 {
-                    mask |= (1u << bit);
-                    if (bit < 8u)
+                    touchedAny = true;
+                    uint tileId = uint(ty) * root.tileCount.x + uint(tx);
+                    if (!useDepth || !isTileOccluded(root, tileId, linearDepth))
                     {
-                        subMasks.x |= (subMask << (bit * 4u));
-                    }
-                    else
-                    {
-                        subMasks.y |= (subMask << ((bit - 8u) * 4u));
+                        mask |= (1u << bit);
+                        if (bit < 8u)
+                        {
+                            subMasks.x |= (subMask << (bit * 4u));
+                        }
+                        else
+                        {
+                            subMasks.y |= (subMask << ((bit - 8u) * 4u));
+                        }
                     }
                 }
                 ++bit;
@@ -365,6 +402,10 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
         bounds.smallMask = mask;
         bounds.smallSubMasks = subMasks;
         bounds.count = countbits(mask);
+        if (useDepth && touchedAny && bounds.count == 0u)
+        {
+            fullyOccluded = true;
+        }
         return bounds;
     }
 
@@ -402,15 +443,37 @@ TileBounds computeTileBounds(PreprocessRoot root, float2 screenPos, float a, flo
     float uPrevLo, uPrevHi;
     bool validPrev = evalEllipseLine(bounds, float(vFirst) * vStep - vOrigin, uPrevLo, uPrevHi);
     uint count = 0u;
+    bool touchedAny = false;
     for (int tileV = vFirst; tileV <= vLast; ++tileV)
     {
         int tuFirst, tuLast;
         if (nextSlabRange(bounds, tileV, uFirst, uLast, validPrev, uPrevLo, uPrevHi, tuFirst, tuLast))
         {
-            count += uint(tuLast - tuFirst + 1);
+            touchedAny = true;
+            if (useDepth)
+            {
+                for (int tileU = tuFirst; tileU <= tuLast; ++tileU)
+                {
+                    uint tx = uint(bounds.walkY ? tileU : tileV);
+                    uint ty = uint(bounds.walkY ? tileV : tileU);
+                    uint tileId = ty * root.tileCount.x + tx;
+                    if (!isTileOccluded(root, tileId, linearDepth))
+                    {
+                        ++count;
+                    }
+                }
+            }
+            else
+            {
+                count += uint(tuLast - tuFirst + 1);
+            }
         }
     }
     bounds.count = count;
+    if (useDepth && touchedAny && count == 0u)
+    {
+        fullyOccluded = true;
+    }
     return bounds;
 }
 
@@ -491,11 +554,14 @@ float3 computeSHWithLod<let shDegree : int>(PrecomputeRoot root, uint splatIndex
 }
 
 // False when the splat is culled or misses the target, leaving `result` and `bounds` untouched.
-bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBounds bounds, out float depth)
+bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out Gaussian2D result, out TileBounds bounds,
+                                      out float depth, out bool didShEval, out bool fullyOccluded)
 {
     result = {};
     bounds = {};
     depth = 0.0;
+    didShEval = false;
+    fullyOccluded = false;
 
     // Load position, raw opacity and mesh index in one 16-byte uint4 load (avoids float-register NaN/FTZ hazards).
     uint4 posRaw = rojoRHI::load<uint4>(root.positions, splatIndex);
@@ -590,15 +656,18 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
         return false;
     }
 
-    // Opacity-adaptive Mahalanobis threshold: skip pixels where alpha = opacity * exp(-0.5 * t) < 1/255, capped at 8.0.
-    float tBase = min(8.0, 2.0 * log(max(opacity * 255.0, 1.0)));
-    float t = tBase * root.splatScale * root.splatScale;
+    // Opacity-adaptive Mahalanobis threshold: skip pixels where alpha = opacity * exp(-0.5 * t) < alphaFloor, capped at 8.0.
+    float alphaFloor = max(root.alphaCullThreshold, 1.0 / 255.0);
+    float tBase = min(8.0, 2.0 * log(max(opacity / alphaFloor, 1.0)));
+    float tightness = clamp(root.ellipseTightness, 0.05, 1.0);
+    float t = tBase * tightness * root.splatScale * root.splatScale;
     if (!(t > 0.0))
     {
         return false;
     }
 
-    bounds = computeTileBounds(root, screenPos, a, b, c, sqrtDet, rawFactor, t);
+    bool useDepth = (root.preFlags & PREPROCESS_FLAG_DEPTH_OCCLUSION) != 0u;
+    bounds = computeTileBounds(root, screenPos, a, b, c, sqrtDet, rawFactor, t, linearDepth, useDepth, fullyOccluded);
     if (bounds.count == 0)
     {
         return false;
@@ -613,7 +682,7 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
         factor *= MAX_HALF / largest;
     }
 
-    // Load DC color and evaluate SH only for splats that overlap at least one tile
+    // Load DC color and evaluate SH only for splats that overlap at least one unoccluded tile
     uint2 colorPacked = rojoRHI::load<uint2>(root.colors, splatIndex);
     float3 baseRgb = float3(unpackHalf2x16ToFloat(colorPacked.x), halfLo(colorPacked.y));
     float log2Opacity = log2(opacity);
@@ -635,19 +704,22 @@ bool projectSplat<let shDegree : int>(PreprocessRoot root, uint splatIndex, out 
             uint effDegree = (rPix < root.shLodPixels) ? 1u : (rPix < 2.0 * root.shLodPixels) ? min(uint(shDegree), 2u) : uint(shDegree);
             float3 viewDir = normalize(root.cameraPos.xyz - center);
             color = computeSHWithLod<shDegree>(settings, splatIndex, viewDir, baseRgb, effDegree);
+            didShEval = true;
         }
     }
     else
     {
         float3 viewDir = normalize(root.cameraPos.xyz - center);
         color = computeSH<shDegree>(settings, splatIndex, viewDir, baseRgb);
+        didShEval = true;
     }
 
     result.screenPos = screenPos;
     result.factorXY = packHalf2x16(factor.xy);
     result.factorZOpacity = packHalf2x16(float2(factor.z, log2Opacity));
     result.colorRG = packHalf2x16(color.rg);
-    result.colorBA = packHalf2x16(float2(color.b, -1.0));
+    float colorBA_y = useDepth ? min(linearDepth, MAX_HALF) : -1.0;
+    result.colorBA = packHalf2x16(float2(color.b, colorBA_y));
     depth = linearDepth;
     return true;
 }
@@ -741,6 +813,7 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
     float uPrevLo, uPrevHi;
     bool validPrev = evalEllipseLine(bounds, float(vFirst) * vStep - vOrigin, uPrevLo, uPrevHi);
 
+    bool useDepth = (root.preFlags & PREPROCESS_FLAG_DEPTH_OCCLUSION) != 0u;
     for (int tileV = vFirst; tileV <= vLast && totalRemaining > 0u; ++tileV)
     {
         int tuFirst, tuLast;
@@ -750,6 +823,13 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
         }
         for (int tileU = tuFirst; tileU <= tuLast && totalRemaining > 0u; ++tileU)
         {
+            uint tx = uint(bounds.walkY ? tileU : tileV);
+            uint ty = uint(bounds.walkY ? tileV : tileU);
+            uint tileId = ty * root.tileCount.x + tx;
+            if (useDepth && isTileOccluded(root, tileId, depth))
+            {
+                continue;
+            }
             if (remainingInChunk == 0u)
             {
                 uint chunk = min(totalRemaining, RESERVE_SIZE);
@@ -767,8 +847,6 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
             }
             if (instance < root.capacity)
             {
-                uint tx = uint(bounds.walkY ? tileU : tileV);
-                uint ty = uint(bounds.walkY ? tileV : tileU);
                 int2 superTile = int2(int(tx), int(ty));
                 uint subMask = ellipseSubTileMask(superTile, bounds.screenPos, bounds.rawFactor, bounds.bOverC, bounds.bOverA, bounds.t, root.viewport);
                 if (subMask == 0u)
@@ -777,7 +855,6 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
                     // conservatively so emitted instances match bounds.count with zero uninitialized holes.
                     subMask = validSubTileMask(superTile, root.viewport);
                 }
-                uint tileId = ty * root.tileCount.x + tx;
                 uint packedKey = (tileId << root.depthBits) | depthKey;
                 uint packedVal = (subMask << SUBTILE_MASK_SHIFT) | splatIndex;
                 rojoRHI::store<uint2>(root.pairs, instance, uint2(packedKey, packedVal));
@@ -789,30 +866,41 @@ void emitInstances(PreprocessRoot root, uint splatIndex, float depth, TileBounds
     }
 }
 
-groupshared uint sSmallCount; // Instances of the group's small splats
-groupshared uint sSmallFirst; // The first of them, or NOT_RESERVED
+groupshared uint sSmallCount;    // Instances of the group's small splats
+groupshared uint sSmallFirst;    // The first of them, or NOT_RESERVED
+groupshared uint sVisibleCount;  // Visible splats in this workgroup
+groupshared uint sShEvalCount;   // Visible splats that evaluated SH >= 1 in this workgroup
+groupshared uint sOccludedCount; // Splats fully culled by Hi-Z depth in this workgroup
 
 // So that fewer atomics meet on the counter, small splats reserve once per thread group: each takes its place among
 // them with a groupshared atomic, and the first thread reserves their sum.
 void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
 {
     PreprocessRoot root = rojoRHI::root<PreprocessRoot>();
+    bool countersEnabled = (root.preFlags & PREPROCESS_FLAG_COUNTERS) != 0u;
 
     // Cleared before any thread adds to it
     if (threadIndex == 0)
     {
         sSmallCount = 0;
+        sVisibleCount = 0;
+        sShEvalCount = 0;
+        sOccludedCount = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
     TileBounds bounds = {};
     float depth = 0.0;
+    bool didShEval = false;
+    bool fullyOccluded = false;
+    bool visible = false;
     if (splatIndex < root.splatCount)
     {
         Gaussian2D gaussian;
-        if (projectSplat<shDegree>(root, splatIndex, gaussian, bounds, depth))
+        if (projectSplat<shDegree>(root, splatIndex, gaussian, bounds, depth, didShEval, fullyOccluded))
         {
             rojoRHI::store<Gaussian2D>(root.gaussians, splatIndex, gaussian);
+            visible = true;
         }
     }
 
@@ -820,6 +908,34 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
     if (bounds.count > 0 && bounds.count <= SMALL_SPLAT_TILES)
     {
         InterlockedAdd(sSmallCount, bounds.count, offset);
+    }
+    if (countersEnabled)
+    {
+#if defined(ROJORHI_TARGET_METAL)
+        // Wave-reduce before TGSM atomicAdd: 8 wave atomics instead of 256-way contended thread atomics!
+        uint visWave = WaveActiveSum(visible ? 1u : 0u);
+        uint shWave = WaveActiveSum((visible && didShEval) ? 1u : 0u);
+        uint occWave = WaveActiveSum((!visible && fullyOccluded) ? 1u : 0u);
+        if (WaveIsFirstLane())
+        {
+            if (visWave > 0u) InterlockedAdd(sVisibleCount, visWave);
+            if (shWave > 0u) InterlockedAdd(sShEvalCount, shWave);
+            if (occWave > 0u) InterlockedAdd(sOccludedCount, occWave);
+        }
+#else
+        if (visible)
+        {
+            InterlockedAdd(sVisibleCount, 1u);
+            if (didShEval)
+            {
+                InterlockedAdd(sShEvalCount, 1u);
+            }
+        }
+        else if (fullyOccluded)
+        {
+            InterlockedAdd(sOccludedCount, 1u);
+        }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -830,6 +946,21 @@ void preprocess<let shDegree : int>(uint splatIndex, uint threadIndex)
         if (sSmallCount > 0)
         {
             sSmallFirst = reserveInstances(root, sSmallCount);
+        }
+        if (countersEnabled)
+        {
+            if (sVisibleCount > 0u)
+            {
+                rojoRHI::atomicAdd(root.stats, STATS_VISIBLE_SPLATS, sVisibleCount);
+            }
+            if (sShEvalCount > 0u)
+            {
+                rojoRHI::atomicAdd(root.stats, STATS_SH_EVAL_SPLATS, sShEvalCount);
+            }
+            if (sOccludedCount > 0u)
+            {
+                rojoRHI::atomicAdd(root.stats, STATS_OCCLUDED_SPLATS, sOccludedCount);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();

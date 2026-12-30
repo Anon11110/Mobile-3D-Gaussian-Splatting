@@ -1,29 +1,34 @@
-// Heavy-first tile scheduler with empty-tile skipping: buckets non-empty 32x16 super-tiles by splat count into
-// 256 log-linear bins, reverse-scans them in one 256-thread workgroup so heaviest super-tiles dispatch first
-// (eliminating long-tail latency), scatters active super-tile indices into `tileOrder`, and writes
-// DispatchIndirectArgs {groupsX, groupsY, 1} (+ activeTiles in word 3).
+// Heavy-first tile scheduler with optional empty-tile tail append: buckets non-empty 32x16 super-tiles by splat
+// count into 255 log-linear bins [1..255], reverse-scans them in one 256-thread workgroup so heaviest super-tiles
+// dispatch first (eliminating long-tail latency), scatters active super-tile indices into `tileOrder[0..activeTiles)`,
+// and writes DispatchIndirectArgs {activeGroupsX, activeGroupsY, 1} (+ activeTiles in word 3).
+// When TILE_SCHEDULE_FLAG_APPEND_EMPTY is set, empty tiles are appended into `tileOrder[activeTiles..tileCount)`
+// using unused bin 0 (whose exclusive reverse-prefix offset is exactly `activeTiles`) so ComputeRasterTile clears
+// empty tiles directly without a separate clearTexture pass or RenderTarget usage.
 // Uses only 32-bit uint atomics and groupshared prefix scan (zero Float16, zero subgroup ops, zero spin-waits).
-// The C++ side is src/rojo/compute_raster.cpp.
+// The C++ side is src/rojo/compute_raster.cpp (also shared by src/rojo/train/train_forward.cpp with flags = 0).
 
 import RojoRHI;
 
 static const uint GROUP_SIZE = 256;
 static const uint NUM_BINS = 256;
+static const uint TILE_SCHEDULE_FLAG_APPEND_EMPTY = 1u << 0;
 
-// Matches TileScheduleRoot in src/rojo/compute_raster.cpp.
+// Matches TileScheduleRoot in src/rojo/compute_raster.cpp and TrainTileScheduleRoot in src/rojo/train/train_types.h.
 struct TileScheduleRoot
 {
     rojoRHI::Addr ranges;    // int2(first, end) per tile; (-1, -1) for empty tiles
     rojoRHI::Addr histogram; // uint[256]: zeroed before tileHistogram; holds reverse prefix offsets after tileScanReverse
-    rojoRHI::Addr tileOrder; // uint[activeTiles]: heavy-first tile indices written by tileScatter
-    rojoRHI::Addr tileArgs;  // uint4(groupsX, groupsY, 1, activeTiles): first 12 B are DispatchIndirectArgs
+    rojoRHI::Addr tileOrder; // uint[tileCount]: heavy-first active tiles [0..activeTiles), optional empty tail [activeTiles..tileCount)
+    rojoRHI::Addr tileArgs;  // uint4(activeGroupsX, activeGroupsY, 1, activeTiles): first 12 B are DispatchIndirectArgs
     uint tileCount;
-    uint pad0;
+    uint flags;              // bit 0: append empty tiles into tileOrder[activeTiles..tileCount)
     uint pad1;
     uint pad2;
 };
 
-// Monotonic log-linear mapping from len >= 1 into [0, 255]: 32 exponents (MSB) x 8 mantissa sub-bins.
+// Monotonic log-linear mapping from len >= 1 into [1, 255]: 32 exponents (MSB) x 8 mantissa sub-bins.
+// Note: len == 1 yields bin 1, so bin 0 is strictly unused by non-empty tiles and its reverse-scan offset equals activeTiles.
 uint tileBin(uint len)
 {
     uint e = firstbithigh(len);
@@ -34,7 +39,7 @@ uint tileBin(uint len)
 
 groupshared uint sBins[NUM_BINS];
 
-// Counts non-empty tiles per log-linear splat-count bin.
+// Counts non-empty tiles per log-linear splat-count bin [1..255].
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
 void tileHistogram(uint3 dispatchThreadId : SV_DispatchThreadID, uint lid : SV_GroupIndex)
@@ -62,8 +67,9 @@ void tileHistogram(uint3 dispatchThreadId : SV_DispatchThreadID, uint lid : SV_G
     }
 }
 
-// Single-workgroup reverse Blelloch exclusive scan over the 256 histogram bins so bin 255 (heaviest) starts at rank 0.
-// Also writes DispatchIndirectArgs { activeTileCount, 1, 1 } for the tile rasterizer.
+// Single-workgroup reverse Blelloch exclusive scan over the 256 histogram bins so bin 255 (heaviest) starts at rank 0
+// and unused bin 0 receives exclusive offset `activeTiles` (used for optional empty-tile tail scattering).
+// Also writes DispatchIndirectArgs { activeGroupsX, activeGroupsY, 1 } (+ activeTiles in word 3).
 [shader("compute")]
 [numthreads(NUM_BINS, 1, 1)]
 void tileScanReverse(uint lid : SV_GroupIndex)
@@ -113,7 +119,8 @@ void tileScanReverse(uint lid : SV_GroupIndex)
     rojoRHI::store<uint>(root.histogram, revBin, sBins[lid]);
 }
 
-// Scatters each non-empty tile index into its heavy-first rank in `tileOrder`, skipping empty tiles completely.
+// Scatters each non-empty tile index into its heavy-first rank in `tileOrder[0..activeTiles)`, and when
+// TILE_SCHEDULE_FLAG_APPEND_EMPTY is set, appends empty tiles into `tileOrder[activeTiles..tileCount)`.
 [shader("compute")]
 [numthreads(GROUP_SIZE, 1, 1)]
 void tileScatter(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -130,6 +137,11 @@ void tileScatter(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         uint bin = tileBin(uint(range.y - range.x));
         uint rank = rojoRHI::atomicAdd(root.histogram, bin, 1u);
+        rojoRHI::store<uint>(root.tileOrder, rank, tileId);
+    }
+    else if ((root.flags & TILE_SCHEDULE_FLAG_APPEND_EMPTY) != 0u)
+    {
+        uint rank = rojoRHI::atomicAdd(root.histogram, 0u, 1u);
         rojoRHI::store<uint>(root.tileOrder, rank, tileId);
     }
 }

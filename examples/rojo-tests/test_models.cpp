@@ -262,11 +262,11 @@ std::pair<int, size_t> Difference(const std::vector<uint8_t> &a, const std::vect
 	return result;
 }
 
-// Same image up to rounding: the GPU places the splats of a model, the other side did on the CPU.
+// Same image up to rounding (and 24-bit quantized-depth tie swaps between workgroups): the GPU places the splats of a model, the other side did on the CPU.
 bool SameImage(const std::vector<uint8_t> &actual, const std::vector<uint8_t> &expected, const std::string &what)
 {
 	const auto [largest, above] = Difference(actual, expected);
-	if (largest <= 2 && above <= 16)
+	if (largest <= 3 && above <= 16)
 	{
 		return true;
 	}
