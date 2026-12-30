@@ -8,31 +8,63 @@
 namespace msplat::rojo::train
 {
 
+// Non-owning view of GPU splat & Adam buffers operated on by TrainDensify.
+struct TrainDensifyBufferView
+{
+	rojoRHI::Buffer posOpacity;
+	rojoRHI::Buffer logScale;
+	rojoRHI::Buffer quat;
+	rojoRHI::Buffer shDC;
+	rojoRHI::Buffer shRest;
+	rojoRHI::Buffer adamGeom;
+	rojoRHI::Buffer adamShDC;
+	rojoRHI::Buffer adamShRest;
+	rojoRHI::Buffer densifyStats;
+	rojoRHI::Buffer activeCount;
+	uint32_t        activeSplats = 0;
+	uint32_t        maxSplats    = 0;
+};
+
 // GPU adaptive density control: consistency-weighted absGrad clone/split, multiplicative opacity decay,
 // 3-pass 11+11+10-bit histogram quantile pruning, and zero-double-buffer in-place compaction.
 // Owned by Track 2 (train-optim-author).
 class TrainDensify
 {
   public:
+	static constexpr uint32_t kHistogramBins   = 2048;
+	static constexpr uint32_t kHistogramWords  = kHistogramBins + 16;
+	static constexpr uint32_t kMetaPrefixIdx   = 2048;
+	static constexpr uint32_t kMetaEligibleIdx = 2050;
+	static constexpr uint32_t kMetaTargetIdx   = 2051;
+	static constexpr uint32_t kMetaPostCount   = 2054;
+
 	static rojoRHI::Result<TrainDensify> Create(rojoRHI::Device &device, uint32_t maxSplats);
 	void                                 Destroy(rojoRHI::Device &device);
 
 	// Multiplicatively decays sigmoid(opacityLogit) *= decayFactor across all active splats.
 	void RecordOpacityDecay(rojoRHI::Device &device, rojoRHI::CommandList &list, TrainBuffers &buffers,
 	                        float decayFactor);
+	void RecordOpacityDecay(rojoRHI::Device &device, rojoRHI::CommandList &list, const TrainDensifyBufferView &view,
+	                        float decayFactor);
 
 	// Runs clone/split -> hard & optimizer-guided quantile prune -> in-place compaction -> reset densifyStats,
 	// and copies the updated uint4 activeCount to an internal readback buffer.
 	void RecordDensifyAndPrune(rojoRHI::Device &device, rojoRHI::CommandList &list, TrainBuffers &buffers,
 	                           const TrainDensifyParams &params);
+	void RecordDensifyAndPrune(rojoRHI::Device &device, rojoRHI::CommandList &list, const TrainDensifyBufferView &view,
+	                           const TrainDensifyParams &params);
 
 	// Reads back the updated live splat count after the submitted densify CommandList finishes.
 	uint32_t ReadUpdatedSplatCount(rojoRHI::Device &device) const;
 
-	// Standalone FP16 Adam test dispatch (mode 0 = scalar, mode 1 = rgbSharedV) for test_train_optim.cpp.
+	// Standalone FP16 Adam test dispatch (0=scalar, 1=rgbSharedV, 2=opacityEntropyReg, 3=scaleReg, 4=quatRenorm).
 	void RecordAdamTest(rojoRHI::Device &device, rojoRHI::CommandList &list, const TrainAdamTestRoot &root,
 	                    rojoRHI::Buffer paramsBuf, rojoRHI::Buffer gradsBuf, rojoRHI::Buffer momentsBuf);
 
+	rojoRHI::Buffer HistogramBuffer() const
+	{
+		return m_histogram;
+	}
 	uint64_t GpuMemoryBytes() const
 	{
 		return m_gpuBytes;

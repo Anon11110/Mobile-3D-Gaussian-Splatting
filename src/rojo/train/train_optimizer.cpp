@@ -16,6 +16,20 @@ float TrainOptimizer::ExponentialLr(float lrInit, float lrFinal, uint32_t step, 
 	return std::exp(std::log(lrInit) * (1.0f - t) + std::log(lrFinal) * t);
 }
 
+float TrainOptimizer::InvBiasCorr1(float beta1, uint32_t step)
+{
+	const uint32_t t     = std::max(step, 1u);
+	const double   denom = std::max(1.0 - std::pow(static_cast<double>(beta1), static_cast<double>(t)), 1e-12);
+	return static_cast<float>(1.0 / denom);
+}
+
+float TrainOptimizer::InvSqrtBiasCorr2(float beta2, uint32_t step)
+{
+	const uint32_t t     = std::max(step, 1u);
+	const double   denom = std::max(1.0 - std::pow(static_cast<double>(beta2), static_cast<double>(t)), 1e-12);
+	return static_cast<float>(1.0 / std::sqrt(denom));
+}
+
 TrainStepParams TrainOptimizer::BuildStepParams(const TrainConfig &config, uint32_t step, float sceneExtent,
                                                 const float bgColor[3])
 {

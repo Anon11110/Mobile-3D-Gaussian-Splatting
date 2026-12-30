@@ -32,6 +32,12 @@ class TrainOptimizer
 
 	// Exponential log-linear position learning rate decay (standard 3DGS schedule).
 	static float ExponentialLr(float lrInit, float lrFinal, uint32_t step, uint32_t maxSteps);
+
+	// Adam first-moment bias correction 1 / (1 - beta1^t) for 1-based step t.
+	static float InvBiasCorr1(float beta1, uint32_t step);
+
+	// Adam second-moment sqrt bias correction 1 / sqrt(1 - beta2^t) for 1-based step t.
+	static float InvSqrtBiasCorr2(float beta2, uint32_t step);
 };
 
 }        // namespace msplat::rojo::train

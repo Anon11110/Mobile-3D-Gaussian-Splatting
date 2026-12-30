@@ -25,6 +25,11 @@ class TrainLoss
 	            rojoRHI::Buffer gtBuffer, uint64_t gtByteOffset, uint32_t width, uint32_t height,
 	            const TrainLossParams &params);
 
+	// Direct-buffer overload usable independently of TrainBuffers (e.g. unit tests and standalone evaluation).
+	void Record(rojoRHI::Device &device, rojoRHI::CommandList &list, rojoRHI::Buffer predColor,
+	            rojoRHI::Buffer gtBuffer, uint64_t gtByteOffset, rojoRHI::Buffer dL_dPixels,
+	            uint32_t width, uint32_t height, const TrainLossParams &params);
+
 	// Copies the reduced float4 loss metrics into readback ring slot (`slot % kReadbackSlots`).
 	void RecordReadback(rojoRHI::CommandList &list, uint32_t slot);
 
