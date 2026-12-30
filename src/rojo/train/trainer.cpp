@@ -375,13 +375,9 @@ Result<std::vector<uint32_t>> Trainer::RenderViewRgba8(Device &device, const Tra
 		return std::unexpected(readback.error());
 	}
 
-	TrainForwardParams fwd{};
-	fwd.activeShDegree    = activeShDegree;
-	fwd.enableSplatFilter = m_config.hyper.enableSplatFilter ? 1u : 0u;
-	fwd.bgColor[0]        = m_dataset.bgColor[0];
-	fwd.bgColor[1]        = m_dataset.bgColor[1];
-	fwd.bgColor[2]        = m_dataset.bgColor[2];
-	fwd.maxLogScale       = std::log(std::max(m_dataset.sceneExtent * 0.25f, 1e-3f));
+	const TrainStepParams stepParams = TrainOptimizer::BuildStepParams(m_config, m_step, m_dataset.sceneExtent, m_dataset.bgColor);
+	TrainForwardParams    fwd        = TrainOptimizer::BuildForwardParams(stepParams);
+	fwd.activeShDegree               = activeShDegree;
 
 	device.beginFrame();
 	CommandList list = device.acquireCommandList(QueueType::Graphics, "train render view");

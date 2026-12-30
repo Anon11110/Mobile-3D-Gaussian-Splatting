@@ -357,3 +357,71 @@ ROJO_TEST(SyntheticDatasetRendersNonEmptyViewsAndMips)
 	ROJO_ASSERT(std::abs(luma0 - luma2) < 0.02);
 	return true;
 }
+
+ROJO_TEST(TrainerConvergesOnSyntheticScene)
+{
+#ifdef MSPLAT_ROJO_NULL
+	return true;
+#else
+	msplat::rojo::test::TestDevice testDevice;
+	ROJO_ASSERT(testDevice.valid);
+	rojoRHI::Device &device = testDevice.device;
+
+	const auto src = MakeSyntheticSplats(128, 45);
+
+	msplat::rojo::train::SyntheticDatasetConfig dsCfg{};
+	dsCfg.width          = 128;
+	dsCfg.height         = 72;
+	dsCfg.numViews       = 24;
+	dsCfg.evalEvery      = 6;
+	dsCfg.initPointCount = 96;
+	dsCfg.initJitter     = 0.05f;
+	dsCfg.seed           = 101;
+
+	auto dsRes = msplat::rojo::train::SyntheticDataset::Create(device, src, dsCfg);
+	ROJO_ASSERT(dsRes.has_value());
+	auto dataset = std::move(*dsRes);
+
+	msplat::rojo::train::TrainConfig trainCfg{};
+	trainCfg.maxSplats                  = 2048;
+	trainCfg.totalSteps                 = 160;
+	trainCfg.stepsPerBatch              = 16;
+	trainCfg.seed                       = 101;
+	trainCfg.hyper.shDegreeMax          = 2;
+	trainCfg.hyper.enableDensify        = true;
+	trainCfg.hyper.enableProgressiveRes = false;
+
+	auto trainerRes = msplat::rojo::train::Trainer::Create(device, trainCfg, dataset.InitData(), dataset.AsDatasetView());
+	ROJO_ASSERT(trainerRes.has_value());
+	auto trainer = std::move(*trainerRes);
+
+	auto eval0 = trainer.Evaluate(device, 0);
+	ROJO_ASSERT(eval0.has_value());
+	const uint32_t initSplats = trainer.ActiveSplats();
+
+	auto mid = trainer.RunSteps(device, 80);
+	ROJO_ASSERT(mid.has_value());
+	auto evalMid = trainer.Evaluate(device, 0);
+	ROJO_ASSERT(evalMid.has_value());
+
+	auto fin = trainer.RunSteps(device, 80);
+	ROJO_ASSERT(fin.has_value());
+	auto evalFin = trainer.Evaluate(device, 0);
+	ROJO_ASSERT(evalFin.has_value());
+
+	std::cout << "  [TrainerConvergesOnSyntheticScene] splats " << initSplats << " -> " << mid->activeSplats
+	          << " -> " << fin->activeSplats << " | eval PSNR " << eval0->meanPsnr << " -> " << evalMid->meanPsnr
+	          << " -> " << evalFin->meanPsnr << " dB | eval L1 " << eval0->meanL1Loss << " -> " << evalFin->meanL1Loss
+	          << "\n";
+
+	// Verify monotonic loss reduction, non-collapsing splat count, and >= +8 dB holdout PSNR improvement!
+	ROJO_ASSERT(evalMid->meanTotalLoss < eval0->meanTotalLoss);
+	ROJO_ASSERT(evalFin->meanTotalLoss < evalMid->meanTotalLoss);
+	ROJO_ASSERT(fin->activeSplats >= initSplats / 2u);
+	ROJO_ASSERT(evalFin->meanPsnr >= eval0->meanPsnr + 8.0f);
+
+	trainer.Destroy(device);
+	dataset.Destroy(device);
+	return true;
+#endif
+}

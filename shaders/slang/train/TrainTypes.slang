@@ -36,6 +36,11 @@ static const uint TRAIN_SH_REST_FLOATS       = 45u; // 15 * 3 RGB floats
 static const uint TRAIN_SH_REST_STRIDE       = 48u; // Padded to 192 B (12 x float4) per splat
 static const uint TRAIN_ADAM_GEOM_WORDS      = 12u; // 11 packed (m, sqrt(v)) words + word 11 = splatStep
 static const uint TRAIN_ADAM_SH_REST_UINT2S  = 15u; // 15 x uint2(pack(mR,mG), pack(mB,sqrtV))
+// Exact power-of-2 scale (2^13) applied to FP16-stored (m, sqrt(v)) moments so tiny pixel-averaged
+// gradients at 360p/720p/1080p (~1e-7..1e-4) stay strictly normal in IEEE-754 binary16 (down to 7.45e-9,
+// subnormal down to 7.28e-12) without extra VRAM or Float16 SPIR-V capability, while unclipped up to 8.0.
+static const float TRAIN_MOMENT_SCALE        = 8192.0;
+static const float TRAIN_INV_MOMENT_SCALE    = 1.0 / 8192.0;
 
 // ---- Fixed-point 2D gradient buffer (grad2D: int32[splatCount * GRAD2D_STRIDE]) ----
 static const uint  GRAD2D_STRIDE            = 12u;       // 48 B (3 x uint4) per splat
@@ -337,13 +342,13 @@ struct TrainAdamTestRoot
 
 uint packMomentHalf2(float m, float sqrtV)
 {
-    return packHalf2x16(float2(clamp(m, -TRAIN_MAX_HALF, TRAIN_MAX_HALF),
-                               clamp(sqrtV, 0.0, TRAIN_MAX_HALF)));
+    return packHalf2x16(float2(clamp(m * TRAIN_MOMENT_SCALE, -TRAIN_MAX_HALF, TRAIN_MAX_HALF),
+                               clamp(sqrtV * TRAIN_MOMENT_SCALE, 0.0, TRAIN_MAX_HALF)));
 }
 
 float2 unpackMomentHalf2(uint packed)
 {
-    return unpackHalf2x16ToFloat(packed);
+    return unpackHalf2x16ToFloat(packed) * TRAIN_INV_MOMENT_SCALE;
 }
 
 uint packRgba8Unorm(float4 rgba)

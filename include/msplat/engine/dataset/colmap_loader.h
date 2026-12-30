@@ -49,12 +49,14 @@ struct ColmapDataset
 
 struct ColmapLoadOptions
 {
-	uint32_t targetWidth      = 0;        // 0 = native image dimensions (or camera dimensions when !loadImages)
-	uint32_t targetHeight     = 0;        // 0 = native image dimensions
-	float    nearPlane        = 0.1f;
-	float    farPlane         = 1000.0f;
-	bool     loadImages       = true;        // False skips decoding image files (fast camera/math tests)
-	bool     applyConvertAxes = true;        // Mirrors Z so COLMAP matches LoadSplats / rojo-renderer coordinates
+	uint32_t targetWidth        = 0;        // 0 = native image dimensions (or auto-capped by maxDimension/maxTotalImageBytes)
+	uint32_t targetHeight       = 0;        // 0 = native image dimensions
+	uint32_t maxDimension       = 0;        // Optional aspect-preserving cap on max(W, H) when targetWidth/Height == 0
+	uint64_t maxTotalImageBytes = 0;        // Optional aspect-preserving cap on numImages * W * H * 4 when targetWidth/Height == 0
+	float    nearPlane          = 0.1f;
+	float    farPlane           = 1000.0f;
+	bool     loadImages         = true;        // False skips decoding image files (fast camera/math tests)
+	bool     applyConvertAxes   = true;        // Mirrors Z so COLMAP matches LoadSplats / rojo-renderer coordinates
 };
 
 // Loads sparse/0/{cameras,images,points3D}.bin (falling back to sparse/ or datasetDir) and images/.

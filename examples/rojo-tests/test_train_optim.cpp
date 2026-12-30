@@ -411,7 +411,8 @@ ROJO_TEST(TrainAdamFp16MatchesFp32Reference)
 			const float invC2 = TrainOptimizer::InvSqrtBiasCorr2(kBeta2, step);
 			for (uint32_t i = 0; i < kCount; ++i)
 			{
-				const float scale = (i % 3 == 0) ? 0.005f : ((i % 3 == 1) ? 0.25f : 2.0f);
+				// Include tiny 1080p-scale gradients (1e-6) alongside medium/large gradients to verify zero FP16 moment underflow!
+				const float scale = (i % 4 == 0) ? 1e-6f : ((i % 4 == 1) ? 0.005f : ((i % 4 == 2) ? 0.25f : 2.0f));
 				grads[i]          = scale * (2.0f * DeterministicRand(rng) - 1.0f);
 
 				refM[i]        = kBeta1 * refM[i] + (1.0f - kBeta1) * grads[i];
@@ -880,15 +881,15 @@ ROJO_TEST(TrainDensifyClonesSplitsPrunesAndCompacts)
 				const uint32_t effectiveRank = (rankIdx >= 14u && rankIdx <= 18u) ? 15u : rankIdx;
 				// Scramble order across indices so histogram isn't trivially sorted.
 				const float    sqrtV           = 0.01f + 0.02f * static_cast<float>(effectiveRank);
-				const uint32_t packedOp        = PackHalf2(0.0f, sqrtV);
+				const uint32_t packedOp        = PackHalf2(0.0f, sqrtV * kTrainMomentScale);
 				adamG[i * kAdamGeomWords + 3u] = packedOp;
 
 				// Mirror GPU score calculation exactly for CPU quantile reference check.
-				// Re-unpack FP16 value to match GPU half precision exactly.
+				// Re-unpack scaled FP16 value (dividing by kTrainMomentScale) to match unpackMomentHalf2 exactly.
 				const uint16_t h16  = static_cast<uint16_t>(packedOp >> 16);
 				const int      e    = ((h16 >> 10) & 0x1F) - 15;
 				const int      m    = h16 & 0x3FF;
-				const float    sv   = std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, e);
+				const float    sv   = std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, e) / kTrainMomentScale;
 				const float    v    = sv * sv;
 				const float    vHat = v / std::max(1.0f - std::pow(0.9985f, 10.0f), 1e-6f);
 				const float    p    = SigmoidCpu(po[i * 4 + 3]);

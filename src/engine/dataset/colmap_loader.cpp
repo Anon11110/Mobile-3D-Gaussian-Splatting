@@ -26,7 +26,7 @@ namespace msplat::engine
 namespace
 {
 
-constexpr float kDefaultInitOpacityLogit = -2.197224577f;        // logit(0.1)
+constexpr float kDefaultInitOpacityLogit = -1.386294361f;        // logit(0.2), matching InstantGS pcd_init_opacity
 
 void SetError(std::string *errorOut, const std::string &message)
 {
@@ -893,6 +893,37 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 	uint32_t dstW = options.targetWidth;
 	uint32_t dstH = options.targetHeight;
 
+	auto resolveAutoTargetSize = [&](uint32_t srcW, uint32_t srcH) {
+		double scale = 1.0;
+		if (options.maxDimension > 0)
+		{
+			const uint32_t maxSide = std::max(srcW, srcH);
+			if (maxSide > options.maxDimension)
+			{
+				scale = std::min(scale, static_cast<double>(options.maxDimension) / static_cast<double>(maxSide));
+			}
+		}
+		if (options.maxTotalImageBytes > 0 && numImages > 0)
+		{
+			const double fullBytes = static_cast<double>(numImages) * static_cast<double>(srcW) *
+			                         static_cast<double>(srcH) * static_cast<double>(sizeof(uint32_t));
+			if (fullBytes > static_cast<double>(options.maxTotalImageBytes))
+			{
+				scale = std::min(scale, std::sqrt(static_cast<double>(options.maxTotalImageBytes) / fullBytes));
+			}
+		}
+		if (scale < 1.0)
+		{
+			dstW = std::max(2u, static_cast<uint32_t>(std::floor(static_cast<double>(srcW) * scale)) & ~1u);
+			dstH = std::max(2u, static_cast<uint32_t>(std::floor(static_cast<double>(srcH) * scale)) & ~1u);
+		}
+		else
+		{
+			dstW = srcW;
+			dstH = srcH;
+		}
+	};
+
 	for (uint64_t i = 0; i < numImages; ++i)
 	{
 		ColmapImage img{};
@@ -932,8 +963,7 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 			}
 			if (dstW == 0 || dstH == 0)
 			{
-				dstW = imgW;
-				dstH = imgH;
+				resolveAutoTargetSize(imgW, imgH);
 			}
 			if (imgW != dstW || imgH != dstH)
 			{
@@ -942,8 +972,7 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 		}
 		else if (dstW == 0 || dstH == 0)
 		{
-			dstW = cam.width;
-			dstH = cam.height;
+			resolveAutoTargetSize(cam.width, cam.height);
 		}
 
 		BuildRendererCameraFromColmap(cam, qvec, tvec, dstW, dstH, options.nearPlane, options.farPlane,
@@ -955,15 +984,43 @@ bool LoadColmapDataset(const std::filesystem::path &datasetDir, ColmapDataset &o
 		return a.id < b.id;
 	});
 
-	math::vec3 center{};
-	float      radius = 1.0f;
-	ComputeRobustSceneBounds(sparsePoints, center, radius);
+	// Standard 3DGS / InstantGS camera-rig extent (getNerfppNorm): 1.1 * max camera distance from rig center.
+	// Prevents far outdoor background/sky points in points3D.bin from inflating lrPos and splitScaleThreshold.
+	float sceneExtent = 1.0f;
+	if (images.size() >= 2)
+	{
+		math::vec3 camMean(0.0f);
+		for (const ColmapImage &img : images)
+		{
+			camMean.x += img.cameraPos[0];
+			camMean.y += img.cameraPos[1];
+			camMean.z += img.cameraPos[2];
+		}
+		camMean /= static_cast<float>(images.size());
+
+		float maxCamDist = 0.0f;
+		for (const ColmapImage &img : images)
+		{
+			const float dx = img.cameraPos[0] - camMean.x;
+			const float dy = img.cameraPos[1] - camMean.y;
+			const float dz = img.cameraPos[2] - camMean.z;
+			maxCamDist     = std::max(maxCamDist, std::sqrt(dx * dx + dy * dy + dz * dz));
+		}
+		sceneExtent = std::max(maxCamDist * 1.1f, 0.5f);
+	}
+	else
+	{
+		math::vec3 center{};
+		float      radius = 1.0f;
+		ComputeRobustSceneBounds(sparsePoints, center, radius);
+		sceneExtent = std::max(radius, 0.5f);
+	}
 
 	out.images       = std::move(images);
 	out.sparsePoints = std::move(sparsePoints);
 	out.width        = dstW;
 	out.height       = dstH;
-	out.sceneExtent  = std::max(radius, 1e-3f);
+	out.sceneExtent  = sceneExtent;
 	return true;
 }
 

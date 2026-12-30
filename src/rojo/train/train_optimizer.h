@@ -27,6 +27,9 @@ class TrainOptimizer
 	// Returns true when densify & prune should run right after `step`.
 	static bool ShouldDensify(const TrainConfig &config, uint32_t step);
 
+	// Returns true when optimizer-guided quantile pruning should activate on a densify step.
+	static bool ShouldQuantilePrune(const TrainConfig &config, uint32_t step);
+
 	// Returns true when multiplicative opacity decay should run right after `step`.
 	static bool ShouldDecayOpacity(const TrainConfig &config, uint32_t step);
 

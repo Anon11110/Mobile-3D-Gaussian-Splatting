@@ -22,6 +22,10 @@ struct SyntheticDatasetConfig
 	float    fovYDegrees    = 50.0f;
 	float    bgColor[3]     = {0.0f, 0.0f, 0.0f};
 	uint32_t seed           = 42;
+	bool     hasOrbitTarget = false;        // Explicit look-at target (overrides auto hero-core framing)
+	float    orbitTarget[3] = {0.0f, 0.0f, 0.0f};
+	float    orbitRadius    = 0.0f;        // Explicit camera distance from orbitTarget (0 = auto)
+	bool     flipOrbitUp    = true;        // Flip camera up vector to -Y (standard COLMAP/3DGS Y-down scenes)
 };
 
 // Converts between engine::SplatSoA (rot=(w,x,y,z), channel-major fRest) and TrainInitData

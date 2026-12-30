@@ -197,32 +197,41 @@ void trainExecuteCloneSplit(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     else
     {
-        // Long-axis split (InstantGS / Improved-GS):
-        // Displace parent & child by +/- 0.5 * majorScale * majorAxis, shrink logScale by splitShrinkLog.
+        // Anisotropic long-axis split (InstantGS / Improved-GS):
+        // Displace parent & child by +/- 0.5 * majorScale * majorAxis, shrink major axis by splitShrinkLog
+        // while gently tapering minor axes (0.25 * splitShrinkLog) to preserve surface coverage, and scale
+        // child/parent opacity by 0.8x to prevent double-opacity darkening at the split seam.
         float3x3 R = quatToMatrix(q);
         float3   majorAxis;
         float    majorLogS;
+        float3   shrinkVec;
+        float    minorShrink = 0.25 * root.splitShrinkLog;
         if (ls.x >= ls.y && ls.x >= ls.z)
         {
             majorAxis = float3(R[0][0], R[1][0], R[2][0]);
             majorLogS = ls.x;
+            shrinkVec = float3(root.splitShrinkLog, minorShrink, minorShrink);
         }
         else if (ls.y >= ls.z)
         {
             majorAxis = float3(R[0][1], R[1][1], R[2][1]);
             majorLogS = ls.y;
+            shrinkVec = float3(minorShrink, root.splitShrinkLog, minorShrink);
         }
         else
         {
             majorAxis = float3(R[0][2], R[1][2], R[2][2]);
             majorLogS = ls.z;
+            shrinkVec = float3(minorShrink, minorShrink, root.splitShrinkLog);
         }
         float  majorScale = exp(clamp(majorLogS, -12.0, 10.0));
         float3 delta      = 0.5 * majorScale * majorAxis;
-        float3 shrunkLs   = ls.xyz - float3(root.splitShrinkLog, root.splitShrinkLog, root.splitShrinkLog);
+        float3 shrunkLs   = ls.xyz - shrinkVec;
+        float  splitP     = clamp(trainSigmoid(po.w) * 0.8, 1e-6, 1.0 - 1e-6);
+        float  splitLogit = log(splitP / (1.0 - splitP));
 
         // Update parent in-place (-delta) and reset its position/scale momentum while keeping opacity moment.
-        rojoRHI::store<float4>(root.posOpacity, i, float4(po.xyz - delta, po.w));
+        rojoRHI::store<float4>(root.posOpacity, i, float4(po.xyz - delta, splitLogit));
         rojoRHI::store<float4>(root.logScale, i, float4(shrunkLs, 0.0));
         uint parentGeomBase = i * TRAIN_ADAM_GEOM_WORDS;
         rojoRHI::store<uint>(root.adamGeom, parentGeomBase + 0u, 0u);
@@ -233,7 +242,7 @@ void trainExecuteCloneSplit(uint3 dispatchThreadId : SV_DispatchThreadID)
         rojoRHI::store<uint>(root.adamGeom, parentGeomBase + 6u, 0u);
 
         // Write child (+delta) and zero all child moments.
-        rojoRHI::store<float4>(root.posOpacity, childIdx, float4(po.xyz + delta, po.w));
+        rojoRHI::store<float4>(root.posOpacity, childIdx, float4(po.xyz + delta, splitLogit));
         rojoRHI::store<float4>(root.logScale, childIdx, float4(shrunkLs, 0.0));
         rojoRHI::store<float4>(root.quat, childIdx, q);
         rojoRHI::store<float4>(root.shDC, childIdx, dc);

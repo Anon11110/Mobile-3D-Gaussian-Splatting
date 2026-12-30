@@ -22,7 +22,7 @@ using namespace rojoRHI;
 namespace
 {
 
-constexpr float kDefaultInitOpacityLogit = -2.197224577f;        // logit(0.1)
+constexpr float kDefaultInitOpacityLogit = -1.386294361f;        // logit(0.2), matching InstantGS pcd_init_opacity
 constexpr float kGoldenAngle             = 2.399963229728653f;
 constexpr float kTwoPi                   = 6.283185307179586f;
 
@@ -118,33 +118,157 @@ Result<void> RecordMipDownsample(Device &device, CommandList &list, Pipeline dow
 	return {};
 }
 
-std::vector<TrainCamera> GenerateOrbitCameras(const math::vec3 &center, float radius,
-                                              const SyntheticDatasetConfig &config)
+float PercentileVal(std::vector<float> &vals, float p)
 {
+	if (vals.empty())
+	{
+		return 0.0f;
+	}
+	const size_t idx = std::min(vals.size() - 1, static_cast<size_t>(std::lround(p * float(vals.size() - 1))));
+	std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(idx), vals.end());
+	return vals[idx];
+}
+
+struct HeroOrbitBounds
+{
+	math::vec3 center{};
+	float      framingRadius = 1.0f;
+	float      orbitDist     = 2.0f;
+	float      sceneExtent   = 1.0f;
+	bool       isUnbounded   = false;
+};
+
+// Detects bounded objects (e.g. flowers_1) vs unbounded 360 scenes (e.g. bonsai_30000, truck_30000) via the
+// dense small-scale opaque hero core, so default cameras orbit around the subject rather than behind room walls.
+HeroOrbitBounds ComputeHeroOrbitBounds(const engine::SplatSoA &splats, const SyntheticDatasetConfig &config)
+{
+	HeroOrbitBounds out{};
+	engine::ComputeRobustSceneBounds(splats, out.center, out.framingRadius);
+
+	const uint32_t n = splats.numSplats;
+	if (n >= 512)
+	{
+		std::vector<uint32_t> opaqueIdx;
+		std::vector<float>    maxLogScales;
+		opaqueIdx.reserve(n);
+		maxLogScales.reserve(n);
+		for (uint32_t i = 0; i < n; ++i)
+		{
+			const float x = splats.posX[i], y = splats.posY[i], z = splats.posZ[i];
+			const float s = std::max({splats.scaleX[i], splats.scaleY[i], splats.scaleZ[i]});
+			const float o = splats.opacity[i];
+			if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && std::isfinite(s) && std::isfinite(o) && o > -1.386f)
+			{
+				opaqueIdx.push_back(i);
+				maxLogScales.push_back(s);
+			}
+		}
+
+		if (opaqueIdx.size() >= 128)
+		{
+			std::vector<float> scalesCopy = maxLogScales;
+			const float        sCut       = PercentileVal(scalesCopy, 0.25f);
+
+			std::vector<float> cx, cy, cz;
+			cx.reserve(opaqueIdx.size() / 4 + 16);
+			cy.reserve(opaqueIdx.size() / 4 + 16);
+			cz.reserve(opaqueIdx.size() / 4 + 16);
+			for (size_t k = 0; k < opaqueIdx.size(); ++k)
+			{
+				if (maxLogScales[k] <= sCut)
+				{
+					const uint32_t i = opaqueIdx[k];
+					cx.push_back(splats.posX[i]);
+					cy.push_back(splats.posY[i]);
+					cz.push_back(splats.posZ[i]);
+				}
+			}
+
+			if (cx.size() >= 32)
+			{
+				const math::vec3   coreCenter(PercentileVal(cx, 0.50f), PercentileVal(cy, 0.50f), PercentileVal(cz, 0.50f));
+				std::vector<float> coreDists;
+				coreDists.reserve(cx.size());
+				for (size_t k = 0; k < cx.size(); ++k)
+				{
+					const float dx = cx[k] - coreCenter.x;
+					const float dy = cy[k] - coreCenter.y;
+					const float dz = cz[k] - coreCenter.z;
+					coreDists.push_back(std::sqrt(dx * dx + dy * dy + dz * dz));
+				}
+				const float coreR50 = std::max(PercentileVal(coreDists, 0.50f), 1e-3f);
+
+				std::vector<float> allDists;
+				allDists.reserve(opaqueIdx.size());
+				for (uint32_t i : opaqueIdx)
+				{
+					const float dx = splats.posX[i] - coreCenter.x;
+					const float dy = splats.posY[i] - coreCenter.y;
+					const float dz = splats.posZ[i] - coreCenter.z;
+					allDists.push_back(std::sqrt(dx * dx + dy * dy + dz * dz));
+				}
+				const float allR95 = PercentileVal(allDists, 0.95f);
+
+				if (allR95 / coreR50 > 3.0f)
+				{
+					out.isUnbounded   = true;
+					out.center        = coreCenter;
+					out.framingRadius = std::max(coreR50 * 0.90f, 0.25f);
+				}
+			}
+		}
+	}
+
+	if (config.hasOrbitTarget)
+	{
+		out.center = math::vec3(config.orbitTarget[0], config.orbitTarget[1], config.orbitTarget[2]);
+	}
+
 	const float aspect     = static_cast<float>(config.width) / static_cast<float>(config.height);
 	const float fovYRad    = glm::radians(config.fovYDegrees);
 	const float halfFovY   = 0.5f * fovYRad;
 	const float halfFovX   = std::atan(std::tan(halfFovY) * aspect);
 	const float halfMinFov = std::max(std::min(halfFovY, halfFovX), 0.1f);
-	const float dist       = std::max((radius / std::sin(halfMinFov)) * 1.15f, 0.25f);
-	const float nearPlane  = 0.1f;
-	const float farPlane   = std::max(dist * 20.0f, 100.0f);
 
-	const glm::mat4 proj = glm::perspectiveRH_ZO(fovYRad, aspect, nearPlane, farPlane);
+	if (config.orbitRadius > 0.0f)
+	{
+		out.orbitDist     = std::max(config.orbitRadius, 0.25f);
+		out.framingRadius = out.orbitDist * std::sin(halfMinFov) / 1.15f;
+	}
+	else
+	{
+		const float margin = out.isUnbounded ? 1.05f : 1.15f;
+		out.orbitDist      = std::max((out.framingRadius / std::sin(halfMinFov)) * margin, 0.25f);
+	}
+
+	out.sceneExtent = (out.isUnbounded || config.orbitRadius > 0.0f) ? std::max(out.orbitDist * 0.85f, 0.5f) : std::max(out.framingRadius, 0.1f);
+	return out;
+}
+
+std::vector<TrainCamera> GenerateOrbitCameras(const HeroOrbitBounds &bounds, const SyntheticDatasetConfig &config)
+{
+	const float aspect    = static_cast<float>(config.width) / static_cast<float>(config.height);
+	const float fovYRad   = glm::radians(config.fovYDegrees);
+	const float dist      = bounds.orbitDist;
+	const float nearPlane = 0.1f;
+	const float farPlane  = std::max(dist * 40.0f, 200.0f);
+
+	const glm::mat4 proj   = glm::perspectiveRH_ZO(fovYRad, aspect, nearPlane, farPlane);
+	const float     upSign = config.flipOrbitUp ? -1.0f : 1.0f;
 
 	std::vector<TrainCamera> cameras;
 	cameras.reserve(config.numViews);
 	for (uint32_t i = 0; i < config.numViews; ++i)
 	{
 		const float t       = config.numViews == 1 ? 0.5f : (static_cast<float>(i) + 0.5f) / static_cast<float>(config.numViews);
-		const float sinElev = -0.15f + 0.95f * t;
+		const float sinElev = bounds.isUnbounded ? (0.14f + 0.46f * t) * upSign : (-0.15f + 0.95f * t) * upSign;
 		const float cosElev = std::sqrt(std::max(1.0f - sinElev * sinElev, 0.0f));
 		const float az      = kGoldenAngle * static_cast<float>(i);
 
 		const math::vec3 dir(cosElev * std::cos(az), sinElev, cosElev * std::sin(az));
-		const math::vec3 eye  = center + dir * dist;
-		const math::vec3 up   = (std::abs(dir.y) > 0.98f) ? math::vec3(0.0f, 0.0f, 1.0f) : math::vec3(0.0f, 1.0f, 0.0f);
-		const glm::mat4  view = glm::lookAt(eye, center, up);
+		const math::vec3 eye  = bounds.center + dir * dist;
+		const math::vec3 up   = (std::abs(dir.y) > 0.98f) ? math::vec3(0.0f, 0.0f, 1.0f) : math::vec3(0.0f, upSign, 0.0f);
+		const glm::mat4  view = glm::lookAt(eye, bounds.center, up);
 
 		TrainCamera cam{};
 		std::memcpy(cam.view, &view[0][0], sizeof(cam.view));
@@ -162,29 +286,69 @@ std::vector<TrainCamera> GenerateOrbitCameras(const math::vec3 &center, float ra
 	return cameras;
 }
 
-engine::SplatSoA BuildSparseInitSoA(const engine::SplatSoA &sceneSplats, float radius,
+engine::SplatSoA BuildSparseInitSoA(const engine::SplatSoA &sceneSplats, const HeroOrbitBounds &bounds,
                                     const SyntheticDatasetConfig &config)
 {
 	const uint32_t total = sceneSplats.numSplats;
 	const uint32_t count = std::min(config.initPointCount > 0 ? config.initPointCount : total, total);
 
-	std::vector<uint32_t> indices(total);
-	std::iota(indices.begin(), indices.end(), 0u);
-	uint64_t rng = (uint64_t(config.seed) << 1) | 1ull;
-	for (uint32_t i = 0; i < count; ++i)
+	uint64_t              rng = (uint64_t(config.seed) << 1) | 1ull;
+	std::vector<uint32_t> chosen;
+	chosen.reserve(count);
+
+	auto shufflePrefix = [&](std::vector<uint32_t> &pool, uint32_t take) {
+		const uint32_t k = std::min<uint32_t>(take, static_cast<uint32_t>(pool.size()));
+		for (uint32_t i = 0; i < k; ++i)
+		{
+			const uint32_t j = i + static_cast<uint32_t>(SplitMix64(rng) % uint64_t(pool.size() - i));
+			std::swap(pool[i], pool[j]);
+			chosen.push_back(pool[i]);
+		}
+	};
+
+	if (bounds.isUnbounded || config.hasOrbitTarget || config.orbitRadius > 0.0f)
 	{
-		const uint32_t j = i + static_cast<uint32_t>(SplitMix64(rng) % uint64_t(total - i));
-		std::swap(indices[i], indices[j]);
+		// Concentrate 75% of initial points inside the observed hero neighborhood and 25% in outer background.
+		const float           nearRadSq = (bounds.orbitDist * 2.5f) * (bounds.orbitDist * 2.5f);
+		std::vector<uint32_t> nearPool, farPool;
+		nearPool.reserve(total / 2);
+		farPool.reserve(total / 2);
+		for (uint32_t i = 0; i < total; ++i)
+		{
+			const float dx = sceneSplats.posX[i] - bounds.center.x;
+			const float dy = sceneSplats.posY[i] - bounds.center.y;
+			const float dz = sceneSplats.posZ[i] - bounds.center.z;
+			if (dx * dx + dy * dy + dz * dz <= nearRadSq)
+			{
+				nearPool.push_back(i);
+			}
+			else
+			{
+				farPool.push_back(i);
+			}
+		}
+		const uint32_t wantNear = std::min<uint32_t>((count * 3u) / 4u, static_cast<uint32_t>(nearPool.size()));
+		const uint32_t wantFar  = std::min<uint32_t>(count - wantNear, static_cast<uint32_t>(farPool.size()));
+		const uint32_t extra    = count - wantNear - wantFar;
+		shufflePrefix(nearPool, wantNear + extra);
+		shufflePrefix(farPool, wantFar);
+	}
+	else
+	{
+		std::vector<uint32_t> indices(total);
+		std::iota(indices.begin(), indices.end(), 0u);
+		shufflePrefix(indices, count);
 	}
 
 	engine::SplatSoA init;
-	init.Resize(count, 45);
+	const uint32_t   actualCount = static_cast<uint32_t>(chosen.size());
+	init.Resize(actualCount, 45);
 	std::fill(init.fRest.begin(), init.fRest.end(), 0.0f);
 
-	const float jitterSigma = std::max(config.initJitter, 0.0f) * radius;
-	for (uint32_t i = 0; i < count; ++i)
+	const float jitterSigma = std::max(config.initJitter, 0.0f) * bounds.framingRadius;
+	for (uint32_t i = 0; i < actualCount; ++i)
 	{
-		const uint32_t src = indices[i];
+		const uint32_t src = chosen[i];
 		const float    jx  = jitterSigma > 0.0f ? Normal01(rng) * jitterSigma : 0.0f;
 		const float    jy  = jitterSigma > 0.0f ? Normal01(rng) * jitterSigma : 0.0f;
 		const float    jz  = jitterSigma > 0.0f ? Normal01(rng) * jitterSigma : 0.0f;
@@ -326,15 +490,12 @@ Result<SyntheticDataset> SyntheticDataset::Create(Device &device, const engine::
 		return std::unexpected(Error{ErrorCategory::Unsupported, "SyntheticDataset: scene splats, dimensions, and numViews must be non-zero"});
 	}
 
-	math::vec3 center{};
-	float      radius = 1.0f;
-	engine::ComputeRobustSceneBounds(sceneSplats, center, radius);
-
-	const std::vector<TrainCamera> cameras = GenerateOrbitCameras(center, radius, config);
-	const engine::SplatSoA         initSoa = BuildSparseInitSoA(sceneSplats, radius, config);
+	const HeroOrbitBounds          bounds  = ComputeHeroOrbitBounds(sceneSplats, config);
+	const std::vector<TrainCamera> cameras = GenerateOrbitCameras(bounds, config);
+	const engine::SplatSoA         initSoa = BuildSparseInitSoA(sceneSplats, bounds, config);
 
 	SyntheticDataset dataset;
-	dataset.m_sceneExtent = std::max(radius, 0.1f);
+	dataset.m_sceneExtent = bounds.sceneExtent;
 	dataset.m_bgColor[0]  = config.bgColor[0];
 	dataset.m_bgColor[1]  = config.bgColor[1];
 	dataset.m_bgColor[2]  = config.bgColor[2];

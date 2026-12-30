@@ -6,7 +6,7 @@ import RojoRHI;
 import TrainTypes;
 
 // Single scalar parameter FP16 (m, sqrt(v)) Adam update.
-// packedMoment stores packHalf2x16(m, sqrt(v)); storing sqrt(v) keeps v in [3.6e-9, 4.3e9] strictly normal in FP16.
+// packedMoment stores packHalf2x16(m, sqrt(v)) * TRAIN_MOMENT_SCALE (2^13), keeping sqrt(v) strictly normal down to ~7.45e-9 (v in ~[5.5e-17, 64]) in FP16.
 float adamStepScalar(float param, float grad, inout uint packedMoment,
                      float lr, float beta1, float beta2, float eps,
                      float invBiasCorr1, float invSqrtBiasCorr2)
@@ -37,8 +37,8 @@ float3 adamStepRgbSharedV(float3 param, float3 grad, inout uint2 packedMoment,
     {
         return param;
     }
-    float2 rg = unpackHalf2x16ToFloat(packedMoment.x);
-    float2 bs = unpackHalf2x16ToFloat(packedMoment.y);
+    float2 rg = unpackHalf2x16ToFloat(packedMoment.x) * TRAIN_INV_MOMENT_SCALE;
+    float2 bs = unpackHalf2x16ToFloat(packedMoment.y) * TRAIN_INV_MOMENT_SCALE;
     float3 mPrev = float3(rg.x, rg.y, bs.x);
     float sqrtVPrev = max(bs.y, 0.0);
 
@@ -47,9 +47,9 @@ float3 adamStepRgbSharedV(float3 param, float3 grad, inout uint2 packedMoment,
     float v = beta2 * (sqrtVPrev * sqrtVPrev) + (1.0 - beta2) * g2Mean;
     float sqrtV = sqrt(max(v, 0.0));
 
-    packedMoment.x = packHalf2x16(clamp(m.xy, float2(-TRAIN_MAX_HALF), float2(TRAIN_MAX_HALF)));
-    packedMoment.y = packHalf2x16(float2(clamp(m.z, -TRAIN_MAX_HALF, TRAIN_MAX_HALF),
-                                         clamp(sqrtV, 0.0, TRAIN_MAX_HALF)));
+    packedMoment.x = packHalf2x16(clamp(m.xy * TRAIN_MOMENT_SCALE, float2(-TRAIN_MAX_HALF), float2(TRAIN_MAX_HALF)));
+    packedMoment.y = packHalf2x16(float2(clamp(m.z * TRAIN_MOMENT_SCALE, -TRAIN_MAX_HALF, TRAIN_MAX_HALF),
+                                         clamp(sqrtV * TRAIN_MOMENT_SCALE, 0.0, TRAIN_MAX_HALF)));
 
     float3 mHat = m * invBiasCorr1;
     float sqrtVHat = sqrtV * invSqrtBiasCorr2;

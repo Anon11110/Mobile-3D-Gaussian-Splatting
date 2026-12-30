@@ -41,6 +41,7 @@ inline constexpr uint32_t kShRestFloats     = 45;
 inline constexpr uint32_t kShRestStride     = 48;                // 192 B (12 x float4) per splat
 inline constexpr uint32_t kAdamGeomWords    = 12;                // 11 packed (m, sqrt(v)) + word 11 = splatStep
 inline constexpr uint32_t kAdamShRestUint2s = 15;                // 15 x uint2(pack(mR,mG), pack(mB,sqrtV))
+inline constexpr float    kTrainMomentScale = 8192.0f;           // Exact 2^13 FP16 moment scale (mirrors TRAIN_MOMENT_SCALE)
 inline constexpr uint32_t kGrad2DStride     = 12;                // 12 x int32 (48 B) per splat
 inline constexpr float    kDefaultGradScale = 4194304.0f;        // 2^22
 inline constexpr float    kDefaultTileClamp = 4.0f;
@@ -548,36 +549,39 @@ struct TrainDensifyParams
 
 struct TrainHyperParams
 {
-	float    lrPosInit           = 0.00016f;          // Multiplied by sceneExtent
-	float    lrPosFinal          = 0.0000016f;        // Multiplied by sceneExtent
-	float    lrOpacity           = 0.05f;
-	float    lrScale             = 0.005f;
-	float    lrQuat              = 0.001f;
-	float    lrShDC              = 0.0025f;
-	float    lrShRest            = 0.000125f;
-	float    beta1               = 0.6f;
-	float    beta2               = 0.9985f;
-	float    eps                 = 1e-8f;
-	float    lambdaL1            = 0.8f;
-	float    lambdaSsim          = 0.2f;
-	float    lambdaL2            = 0.0f;
-	float    opacityRegWeight    = 0.0001f;
-	float    scaleRegWeight      = 0.0001f;
-	uint32_t shDegreeMax         = 3;
-	uint32_t shWarmupInterval    = 500;        // Steps per SH degree increment (0->1->2->3)
-	uint32_t progressiveResStep1 = 200;        // Switch 1/4x -> 1/2x (0 disables progressive res)
-	uint32_t progressiveResStep2 = 600;        // Switch 1/2x -> 1x
-	uint32_t densifyStartStep    = 200;
-	uint32_t densifyStopStep     = 4000;
-	uint32_t densifyInterval     = 100;
-	uint32_t opacityDecayStep    = 300;
-	float    densifyGradThresh   = 0.0004f;
-	float    splitScaleFraction  = 0.01f;
-	float    pruneFraction       = 0.05f;
-	float    opacityDecay        = 0.9f;
-	bool     enableDensify       = true;
-	bool     enableSsim          = true;
-	bool     enableSplatFilter   = true;
+	float    lrPosInit            = 0.00016f;         // Multiplied by sceneExtent
+	float    lrPosFinal           = 0.000005f;        // Multiplied by sceneExtent (InstantGS fast schedule)
+	float    lrOpacity            = 0.05f;
+	float    lrScale              = 0.025f;        // Exponentially decays to lrScaleFinal
+	float    lrScaleFinal         = 0.006f;
+	float    lrQuat               = 0.004f;        // Exponentially decays to lrQuatFinal
+	float    lrQuatFinal          = 0.001f;
+	float    lrShDC               = 0.0025f;
+	float    lrShRest             = 0.0005f;
+	float    beta1                = 0.6f;
+	float    beta2                = 0.9985f;
+	float    eps                  = 1e-8f;
+	float    lambdaL1             = 0.8f;
+	float    lambdaSsim           = 0.2f;
+	float    lambdaL2             = 4.0f;         // InstantGS-inspired MSE term accelerates convergence & PSNR
+	float    opacityRegWeight     = 0.0f;         // Default off: early entropy reg kills initial opacity=0.2 splats
+	float    scaleRegWeight       = 1e-7f;        // InstantGS 1e-7 scale reg (active only during densify window)
+	uint32_t shDegreeMax          = 3;
+	uint32_t shWarmupInterval     = 0;              // 0 = proportional auto-schedule (15% / 35% / 55% of totalSteps)
+	uint32_t progressiveResStep1  = 0;              // 0 = proportional auto-schedule (15% at 1/4x, 35% at 1/2x)
+	uint32_t progressiveResStep2  = 0;              // 0 = proportional auto-schedule (65% at full 1x)
+	uint32_t densifyStartStep     = 0;              // 0 = proportional auto-schedule (6% of totalSteps, min 40)
+	uint32_t densifyStopStep      = 0;              // 0 = proportional auto-schedule (75% of totalSteps)
+	uint32_t densifyInterval      = 0;              // 0 = proportional auto-schedule (max(20, totalSteps/20))
+	uint32_t opacityDecayStep     = 0;              // 0 = gentle auto-schedule (30% & 60% of totalSteps)
+	float    densifyGradThresh    = 0.0010f;        // Calibrated for InstantGS absGrad + fused L1/SSIM/L2 loss
+	float    splitScaleFraction   = 0.01f;
+	float    pruneFraction        = 0.15f;        // Applied at 2 quantile-prune milestones (50% & 75% of totalSteps)
+	float    opacityDecay         = 0.9f;
+	bool     enableDensify        = true;
+	bool     enableProgressiveRes = true;
+	bool     enableSsim           = true;
+	bool     enableSplatFilter    = true;
 };
 
 struct TrainConfig

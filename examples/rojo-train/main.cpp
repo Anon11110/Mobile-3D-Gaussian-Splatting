@@ -25,22 +25,30 @@ struct CliOptions
 	std::filesystem::path colmapDir;
 	std::filesystem::path exportPath;
 	std::filesystem::path evalDir;
-	uint32_t              views      = 48;
-	uint32_t              width      = 640;
-	uint32_t              height     = 360;
-	uint32_t              steps      = 1000;
-	uint32_t              batch      = 16;
-	uint32_t              initSplats = 10000;
-	uint32_t              maxSplats  = 400000;
-	float                 initJitter = 0.02f;
-	uint32_t              shDegree   = 3;
-	uint32_t              evalEvery  = 250;
-	uint32_t              seed       = 42;
-	bool                  densify    = true;
-	bool                  ssim       = true;
-	bool                  noWaveOps  = false;
-	bool                  timings    = false;
-	bool                  help       = false;
+	uint32_t              views          = 48;
+	uint32_t              width          = 640;
+	uint32_t              height         = 360;
+	bool                  sizeExplicit   = false;
+	uint32_t              steps          = 1000;
+	uint32_t              batch          = 16;
+	uint32_t              initSplats     = 10000;
+	uint32_t              maxSplats      = 400000;
+	float                 initJitter     = 0.02f;
+	uint32_t              shDegree       = 3;
+	uint32_t              evalEvery      = 250;
+	uint32_t              seed           = 42;
+	float                 lambdaL2       = -1.0f;        // < 0 uses TrainHyperParams default
+	float                 gradThresh     = -1.0f;        // < 0 uses TrainHyperParams default
+	bool                  hasOrbitTarget = false;
+	float                 orbitTarget[3] = {0.0f, 0.0f, 0.0f};
+	float                 orbitRadius    = 0.0f;
+	bool                  flipUp         = true;
+	bool                  densify        = true;
+	bool                  progressiveRes = true;
+	bool                  ssim           = true;
+	bool                  noWaveOps      = false;
+	bool                  timings        = false;
+	bool                  help           = false;
 };
 
 void PrintUsage()
@@ -53,21 +61,60 @@ void PrintUsage()
 	    << "  --size <WxH>           Target image resolution (default: 640x360)\n"
 	    << "  --width <W>            Override target width\n"
 	    << "  --height <H>           Override target height\n"
+	    << "  --orbit-target <x,y,z> Synthetic orbit look-at target (overrides auto hero-core framing)\n"
+	    << "  --orbit-radius <R>     Synthetic camera orbit distance from target (0 = auto)\n"
+	    << "  --flip-up              Flip synthetic camera up vector to -Y (default, for COLMAP Y-down scenes)\n"
+	    << "  --no-flip-up           Keep synthetic camera up vector as +Y (for Y-up scenes)\n"
 	    << "  --steps <N>            Total training steps (default: 1000)\n"
 	    << "  --batch <N>            Training steps recorded per GPU submit (default: 16)\n"
 	    << "  --init-splats <N>      Initial sparse point count for synthetic mode (default: 10000)\n"
 	    << "  --max-splats <N>       GPU pool capacity (default: 400000)\n"
-	    << "  --init-jitter <F>      Gaussian jitter fraction of scene radius (default: 0.02)\n"
+	    << "  --init-jitter <F>      Gaussian jitter fraction of framing radius (default: 0.02)\n"
 	    << "  --sh-degree <0..3>     Max spherical harmonics degree (default: 3)\n"
+	    << "  --lambda-l2 <F>        Override fused L2 loss weight (default: 4.0)\n"
+	    << "  --grad-thresh <F>      Override densification gradient threshold (default: 0.001)\n"
 	    << "  --eval-every <N>       Run holdout evaluation every N steps (default: 250, 0 disables)\n"
 	    << "  --seed <N>             PRNG seed (default: 42)\n"
 	    << "  --no-densify           Disable adaptive densification and pruning\n"
-	    << "  --no-ssim              Disable fused 3x3 SSIM loss (use L1 only)\n"
+	    << "  --no-progressive-res   Train at full resolution from step 1\n"
+	    << "  --no-ssim              Disable fused 3x3 SSIM loss (use L1/L2 only)\n"
 	    << "  --no-wave-ops          Force portable TGSM backward reduction\n"
 	    << "  --export <out.ply>     Export trained splats as standard 3DGS binary PLY\n"
 	    << "  --eval-dir <dir>       Write holdout gt_XX.ppm and render_XX.ppm for FLIP eval\n"
 	    << "  --timings              Print detailed phase timings\n"
 	    << "  --help, -h             Show this help message\n";
+}
+
+bool ParseFloat(std::string_view text, float &out)
+{
+	try
+	{
+		size_t            pos = 0;
+		const std::string s(text);
+		out = std::stof(s, &pos);
+		return pos == s.size();
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+bool ParseVec3(std::string_view text, float out[3])
+{
+	const size_t c1 = text.find(',');
+	if (c1 == std::string_view::npos)
+	{
+		return false;
+	}
+	const size_t c2 = text.find(',', c1 + 1);
+	if (c2 == std::string_view::npos)
+	{
+		return false;
+	}
+	return ParseFloat(text.substr(0, c1), out[0]) &&
+	       ParseFloat(text.substr(c1 + 1, c2 - c1 - 1), out[1]) &&
+	       ParseFloat(text.substr(c2 + 1), out[2]);
 }
 
 bool ParseUint(std::string_view text, uint32_t &out)
@@ -138,6 +185,7 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 				err = "invalid --size value (expected WxH)";
 				return false;
 			}
+			opts.sizeExplicit = true;
 		}
 		else if (arg == "--views")
 		{
@@ -154,12 +202,55 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 				err = "invalid --width value";
 				return false;
 			}
+			opts.sizeExplicit = true;
 		}
 		else if (arg == "--height")
 		{
 			if (!next(val) || !ParseUint(val, opts.height) || opts.height == 0)
 			{
 				err = "invalid --height value";
+				return false;
+			}
+			opts.sizeExplicit = true;
+		}
+		else if (arg == "--orbit-target")
+		{
+			if (!next(val) || !ParseVec3(val, opts.orbitTarget))
+			{
+				err = "invalid --orbit-target value (expected x,y,z)";
+				return false;
+			}
+			opts.hasOrbitTarget = true;
+		}
+		else if (arg == "--orbit-radius")
+		{
+			if (!next(val) || !ParseFloat(val, opts.orbitRadius) || opts.orbitRadius < 0.0f)
+			{
+				err = "invalid --orbit-radius value";
+				return false;
+			}
+		}
+		else if (arg == "--flip-up")
+		{
+			opts.flipUp = true;
+		}
+		else if (arg == "--no-flip-up")
+		{
+			opts.flipUp = false;
+		}
+		else if (arg == "--lambda-l2")
+		{
+			if (!next(val) || !ParseFloat(val, opts.lambdaL2) || opts.lambdaL2 < 0.0f)
+			{
+				err = "invalid --lambda-l2 value";
+				return false;
+			}
+		}
+		else if (arg == "--grad-thresh")
+		{
+			if (!next(val) || !ParseFloat(val, opts.gradThresh) || opts.gradThresh <= 0.0f)
+			{
+				err = "invalid --grad-thresh value";
 				return false;
 			}
 		}
@@ -236,6 +327,10 @@ bool ParseArgs(int argc, char *argv[], CliOptions &opts, std::string &err)
 		else if (arg == "--no-densify")
 		{
 			opts.densify = false;
+		}
+		else if (arg == "--no-progressive-res")
+		{
+			opts.progressiveRes = false;
 		}
 		else if (arg == "--no-ssim")
 		{
@@ -324,15 +419,30 @@ int main(int argc, char *argv[])
 		dsCfg.initPointCount = opts.initSplats;
 		dsCfg.initJitter     = opts.initJitter;
 		dsCfg.seed           = opts.seed;
+		dsCfg.hasOrbitTarget = opts.hasOrbitTarget;
+		dsCfg.orbitTarget[0] = opts.orbitTarget[0];
+		dsCfg.orbitTarget[1] = opts.orbitTarget[1];
+		dsCfg.orbitTarget[2] = opts.orbitTarget[2];
+		dsCfg.orbitRadius    = opts.orbitRadius;
+		dsCfg.flipOrbitUp    = opts.flipUp;
 		datasetRes           = msplat::rojo::train::SyntheticDataset::Create(device, **splatsRes, dsCfg);
 	}
 	else
 	{
 		msplat::engine::ColmapDataset     colmap;
 		msplat::engine::ColmapLoadOptions loadOpts{};
-		loadOpts.targetWidth  = opts.width;
-		loadOpts.targetHeight = opts.height;
-		loadOpts.loadImages   = true;
+		if (opts.sizeExplicit)
+		{
+			loadOpts.targetWidth  = opts.width;
+			loadOpts.targetHeight = opts.height;
+		}
+		else
+		{
+			// Preserve native COLMAP aspect ratio while keeping GT buffers under the 512 MiB Vulkan floor.
+			loadOpts.maxDimension       = 800u;
+			loadOpts.maxTotalImageBytes = 384ull * 1024ull * 1024ull;
+		}
+		loadOpts.loadImages = true;
 		std::string colmapErr;
 		if (!msplat::engine::LoadColmapDataset(opts.colmapDir, colmap, loadOpts, &colmapErr))
 		{
@@ -359,16 +469,25 @@ int main(int argc, char *argv[])
 	    double(dataset.GpuMemoryBytes()) / (1024.0 * 1024.0));
 
 	msplat::rojo::train::TrainConfig cfg{};
-	cfg.maxSplats           = std::max(opts.maxSplats, dataset.InitData().count);
-	cfg.totalSteps          = opts.steps;
-	cfg.stepsPerBatch       = opts.batch;
-	cfg.seed                = opts.seed;
-	cfg.forceNoWaveOps      = opts.noWaveOps;
-	cfg.hyper.shDegreeMax   = opts.shDegree;
-	cfg.hyper.enableDensify = opts.densify;
-	cfg.hyper.enableSsim    = opts.ssim;
-	cfg.hyper.lambdaSsim    = opts.ssim ? 0.2f : 0.0f;
-	cfg.hyper.lambdaL1      = opts.ssim ? 0.8f : 1.0f;
+	cfg.maxSplats                  = std::max(opts.maxSplats, dataset.InitData().count);
+	cfg.totalSteps                 = opts.steps;
+	cfg.stepsPerBatch              = opts.batch;
+	cfg.seed                       = opts.seed;
+	cfg.forceNoWaveOps             = opts.noWaveOps;
+	cfg.hyper.shDegreeMax          = opts.shDegree;
+	cfg.hyper.enableDensify        = opts.densify;
+	cfg.hyper.enableProgressiveRes = opts.progressiveRes;
+	cfg.hyper.enableSsim           = opts.ssim;
+	cfg.hyper.lambdaSsim           = opts.ssim ? 0.2f : 0.0f;
+	cfg.hyper.lambdaL1             = opts.ssim ? 0.8f : 1.0f;
+	if (opts.lambdaL2 >= 0.0f)
+	{
+		cfg.hyper.lambdaL2 = opts.lambdaL2;
+	}
+	if (opts.gradThresh > 0.0f)
+	{
+		cfg.hyper.densifyGradThresh = opts.gradThresh;
+	}
 
 	const auto tCreateStart = std::chrono::steady_clock::now();
 	auto       trainerRes   = msplat::rojo::train::Trainer::Create(device, cfg, dataset.InitData(), dataset.AsDatasetView());
@@ -388,7 +507,18 @@ int main(int argc, char *argv[])
 		                         datasetMs, createMs, double(trainer.GpuMemoryBytes()) / (1024.0 * 1024.0));
 	}
 
+	if (opts.evalEvery > 0 && !dataset.EvalViews().empty())
+	{
+		if (auto eval0 = trainer.Evaluate(device, 0))
+		{
+			std::cout << std::format("  step {:5d}/{:5d} | splats {:7d} | init eval ({} views): PSNR {:.2f} dB, L1 {:.5f}, SSIM-loss {:.5f}\n",
+			                         0u, opts.steps, trainer.ActiveSplats(), eval0->viewCount,
+			                         eval0->meanPsnr, eval0->meanL1Loss, eval0->meanSsimLoss);
+		}
+	}
+
 	const auto tTrainStart = std::chrono::steady_clock::now();
+	uint32_t   peakSplats  = trainer.ActiveSplats();
 	uint32_t   remaining   = opts.steps;
 	while (remaining > 0)
 	{
@@ -403,10 +533,11 @@ int main(int argc, char *argv[])
 			return 1;
 		}
 		remaining -= chunk;
+		peakSplats = std::max(peakSplats, res->activeSplats);
 
 		std::cout << std::format(
-		    "  step {:5d}/{:5d} | splats {:7d} | sh {} | mip {} | loss {:.5f} | psnr {:5.2f} dB | {:.2f} ms/step\n",
-		    res->step, opts.steps, res->activeSplats, res->activeShDegree, res->mipLevel,
+		    "  step {:5d}/{:5d} | splats {:7d} (peak {:7d}) | sh {} | mip {} | loss {:.5f} | psnr {:5.2f} dB | {:.2f} ms/step\n",
+		    res->step, opts.steps, res->activeSplats, peakSplats, res->activeShDegree, res->mipLevel,
 		    res->loss.totalLoss, res->loss.psnr, res->msPerStep);
 
 		if (opts.evalEvery > 0 && !dataset.EvalViews().empty())
