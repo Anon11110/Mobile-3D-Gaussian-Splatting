@@ -6,7 +6,7 @@
 
 ![Kitchen](docs/figures/Kitchen.png)
 
-Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.5.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.5.0)), with its shaders in [Slang](https://shader-slang.org). Its rendering techniques and memory layouts are designed for mobile and tile-based (TBDR) GPUs.
+Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) renderer and on-device GPU trainer in C++20, built on [RojoRHI](https://github.com/AmanThuL/rojo-rhi) (pinned at [v1.5.0](https://github.com/AmanThuL/rojo-rhi/releases/tag/v1.5.0)), with all shaders written in [Slang](https://shader-slang.org). Both rendering and differentiable training pipelines are designed from the ground up for mobile and tile-based (TBDR) GPUs with zero PyTorch or CUDA dependencies.
 
 | Platform | Status |
 |----------|--------|
@@ -65,6 +65,91 @@ Apple M4 Pro (16-core, 273 GB/s), base M4 (10-core, 120 GB/s), and A18 Pro (6-co
 | `truck_30000` (2.06M) | 11.351 ms | 8.510 ms | **6.996 ms** | **143 FPS** |
 | `bicycle_7000` (3.62M) | 12.195 ms | 9.986 ms | **9.349 ms** | **107 FPS** |
 | `drjohnson_30000` (3.18M) | 26.144 ms | 20.014 ms | **13.957 ms** | **72 FPS** |
+
+## On-Device GPU Training (`rojo-train`)
+
+![On-Device Metal 4 3DGS Training Showcase across 4 Real-Photo COLMAP Scenes](docs/figures/training_showcase.png)
+
+![On-Device 3DGS Training Per-Pass Speedup and Real-Photo COLMAP Benchmarks](docs/figures/training_perf_chart.png)
+
+`msplat-train` (`src/rojo/train/`, `shaders/slang/train/`) and the headless CLI `rojo-train` (`examples/rojo-train/`) perform **100% GPU-driven 3D Gaussian Splatting training** directly from real-photo COLMAP captures or synthetic `.ply` scenes in pure C++20 + Slang on RojoRHI v1.5.0 — with **zero PyTorch, zero CUDA, and zero CPU-side backpropagation**. The entire training shader suite compiles cleanly across **Metal 4**, **D3D12 SM 6.6**, and **Android Vulkan 1.3 `sets`** (`32/32` SPIR-V modules validated with `spirv-val --target-env vulkan1.3 --scalar-block-layout`, `27/27` HLSL SM 6.6 compute entry points clean).
+
+### Training Architecture Highlights
+
+- **`32×16` Super-Tile Differentiable Rasterizer & Barrier-Free Wave Backward**: Full-FP32 forward and reverse-order backward rasterization using `32×16` super-tiles with 4-bit `16×8` sub-tile bitmasks and `2×2` pixel coarsening (`128` threads/WG), paired with dynamic 2/3/4-pass radix sorting (`<= 64` tiles → 2 passes, `<= 4096` → 3 passes, `> 4096` → 4 passes) and heavy-first `TileSchedule`. The wave-accelerated backward kernel (`4.3 KiB` TGSM) eliminates per-splat workgroup barriers, skips empty splats via `WaveActiveCountBits`, and adapts cleanly across any wave width (`4..128` and partial waves) using only RojoRHI's portable wave ops — paired with a zero-wave-op portable TGSM fallback (`9.0 KiB <= 16 KB`).
+- **Scale-Invariant Cholesky `(u, v)` Fixed-Point Scatter & Atomic-Free Fused Adam**: Instead of pixel-space `dx²` atomics (which overflow `int32` on large splats), tiles accumulate 11 bounded dimensionless Cholesky `(u, v)` moments plus pixel-wise `absGrad` (`u² + v² <= 5.77` for every splat size) into a compact `48 B/splat` `grad2D` buffer using only RojoRHI's 32-bit `atomicAdd`. An atomic-free vectorized `TrainBackwardStep` (`3×uint4` `grad2D`/`adamGeom`, `12×float4` `shRest`) recovers exact `dL/dSigma = 2(ln 2)² Lᵀ M L`, applies the exact EWA `+0.3` anti-aliasing compensation Jacobian, backpropagates factored `2×3` projection + SH0–3 (including view-direction `dL/dpos`), and executes a fused visible-only FP16 `(m, √v)` shared-RGB-`√v` Adam step (`2¹³` exact power-of-2 moment scaling, zero `Float16` SPIR-V capability, eliminating a separate `236 B/splat` parameter-gradient buffer).
+- **Single-Kernel Fused `3×3` SSIM + L1 + L2 Loss**: Unrolled `16×8` (`128` thr/WG) TGSM-halo kernel computing exact forward and transpose-`3×3` analytical gradients for separable Gaussian SSIM + L1 + L2 in one pass, followed by a `128`-thread scalar reduction (`12.2 KiB < 16 KB` Android TGSM floor) and a 3-slot asynchronous readback ring.
+- **Adaptive Density Control & Zero-VRAM Morton Reordering**: Consistency-weighted `absGrad` cloning + anisotropic long-axis splitting, 2-milestone 3-pass `11+11+10`-bit GPU histogram quantile pruning (`v_hat / max((1 - p)², 1e-6)`), race-free in-place compaction across all 8 per-splat buffers, zero-extra-VRAM GPU 24-bit Morton spatial reordering (reusing `RadixSorter` pairs + `grad2D` as scratch), and windowed late-stage binary-entropy opacity regularization.
+- **Fast Multi-Threaded COLMAP Loader & Standard PLY Export**: Pure C++20 `cameras/images/points3D.bin` parser with `stb_image` JPEG/PNG decoding, multi-threaded aspect-preserving resize with a mip-inclusive `<= 384 MiB` GT VRAM cap (`<< 512 MiB` D3D12/Android buffer limit), deterministic iterative 3D KD-tree 3-NN scale initialization (`0.30–0.38 s` end-to-end for 225–301 photos), GPU-rendered synthetic orbit training (`--synthetic`), and standard little-endian binary 3DGS `.ply` export (`SaveSplatPly`, `30–44 ms`) that loads directly into `rojo-renderer`.
+
+### Real-Photo INRIA COLMAP Benchmarks (Apple M4 Pro, Metal 4 Release)
+
+Evaluated on all four public INRIA Deep Blending & Tanks & Temples COLMAP scenes (`7:1` train/holdout split, 100% default hyperparameters, `16` GPU steps per command-list batch). Quality runs export standard SH3 `.ply` files evaluated across **every unseen holdout view** with PSNR and [NVIDIA FLIP v1.7](https://github.com/NVlabs/flip), then timed in `rojo-renderer --technique compute` at `1280×720`:
+
+| Scene (Train/Eval Views, Res) | Dataset Load | Mode (Steps) | Train Time (`ms/step`) | Splats (init → final) | GT + Pool VRAM | Holdout PSNR | FLIP v1.7 (mean / wMed) | Exported 720p (`rojo-renderer`) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| **Playroom** (197/28, `718×472`) | 356.9 ms | Fast (1.5K) | **4.16 s** (`2.77`) | 37,005 → 207,056 | 381.7 + 262.2 MiB | 10.26 → **24.92 dB** | — | — |
+| | | Quality (4K) | **10.64 s** (`2.66`) | 37,005 → 243,178 | 381.7 + 262.2 MiB | 10.26 → **28.94 dB** | **0.1437** / 0.1701 | **1.596 ms (627 FPS)**, 67.6 MB |
+| **Dr. Johnson** (231/32, `664×436`) | 382.3 ms | Fast (1.5K) | **5.29 s** (`3.53`) | 80,861 → 336,609 | 381.2 + 260.5 MiB | 15.31 → **24.65 dB** | — | — |
+| | | Quality (4K) | **13.17 s** (`3.29`) | 80,861 → 338,206 | 381.2 + 260.5 MiB | 15.31 → **28.02 dB** | **0.1286** / 0.1571 | **2.353 ms (425 FPS)**, 91.1 MB |
+| **Truck** (220/31, `740×412`) | 303.0 ms | Fast (1.5K) | **8.10 s** (`5.40`) | 136,029 → 337,852 | 383.1 + 261.0 MiB | 11.48 → **23.47 dB** | — | — |
+| | | Quality (4K) | **20.84 s** (`5.21`) | 136,029 → 339,632 | 383.1 + 261.0 MiB | 11.48 → **25.56 dB** | **0.1606** / 0.1969 | **1.804 ms (554 FPS)**, 91.4 MB |
+| **Train** (264/37, `676×376`) | 320.4 ms | Fast (1.5K) | **10.18 s** (`6.79`) | 182,686 → 281,198 | 383.1 + 259.3 MiB | 10.54 → **18.29 dB** | — | — |
+| | | Quality (4K) | **26.45 s** (`6.61`) | 182,686 → 340,079 | 383.1 + 259.3 MiB | 10.54 → **20.69 dB** | **0.2956** / 0.3586 | **2.779 ms (360 FPS)**, 91.6 MB |
+
+### Synthetic PLY Multi-View Benchmarks (`640×360`, 42 Train / 6 Eval Views)
+
+| Scene (Steps) | Dataset Load | Train Time (`ms/step`) | Splats (init → final) | GT + Pool VRAM | Holdout PSNR | FLIP v1.7 (mean / wMed) | Exported 720p (`rojo-renderer`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Flowers** (1,000) | 824.5 ms | **2.36 s** (`2.36`) | 10,000 → 40,288 | 55.4 + 258.4 MiB | 18.40 → **29.49 dB** | **0.0562** / 0.2967 | **0.582 ms (1,718 FPS)**, 17.4 MB |
+| **Bonsai** (1,500) | 1,228.5 ms | **5.57 s** (`3.71`) | 15,000 → 341,921 | 55.4 + 258.4 MiB | 14.99 → **30.64 dB** | **0.0821** / 0.1324 | **2.027 ms (493 FPS)**, 92.0 MB |
+
+### Per-Step GPU Pass Breakdown (`Playroom`, `718×472`, 207K Splats)
+
+Standalone `ProfileOneStep` wall-clock pass timing (including per-phase fence wait) comparing our initial `16×8` tile trainer against the `32×16` super-tile + barrier-free wave backward + 3-pass sort architecture (which accelerates batched 1,500-step training from `5.82 → 2.82 ms/step`, **`2.06×` faster**, while cutting pool VRAM by **`-36.6 MiB`**):
+
+| Pass | `16×8` Baseline | `32×16` Super-Tile + Wave | Speedup |
+|---|---:|---:|---:|
+| `Preprocess` | 0.478 ms | **0.362 ms** | 1.32× |
+| `Sort` (dynamic 2/3/4-pass) | 0.547 ms | **0.441 ms** | 1.24× |
+| `TileRanges+Schedule` | 0.274 ms | **0.155 ms** | 1.77× |
+| `ForwardTile` | 1.399 ms | **1.047 ms** | 1.34× |
+| `Loss` (fused `3×3` SSIM+L1+L2) | 0.319 ms | **0.309 ms** | 1.03× |
+| `BackwardTile` | 5.000 ms | **2.082 ms** | **2.40×** |
+| `BackwardStep+Adam` | 0.348 ms | **0.342 ms** | 1.02× |
+| **Total (`ProfileOneStep`)** | **8.364 ms** | **4.738 ms** | **1.77×** |
+| `ActivePairs` / `ActiveTiles` | 755,676 / 2,655 | **213,251 / 690** | **3.54× / 3.85× fewer** |
+
+**Mobile GPU / 8 GB Phone Footprint:** Peak training VRAM across 225–301 real COLMAP photos plus a 400K-splat training pool is **`~642–644 MiB`** (`<= 383.1 MiB` GT mips + `~260 MiB` pool, < 8% of an 8 GB phone's unified RAM), with every individual GPU buffer strictly below the 512 MiB D3D12/Android Vulkan `maxAddrOffset` floor, zero `Float16` or `StorageInputOutput16` SPIR-V capabilities, optional `waveOps` with a portable TGSM fallback, `<= 12.2 KiB` threadgroup memory, and `128` threads/WG across all tile and loss kernels.
+
+### Quick-Start `rojo-train` CLI
+
+```bash
+# Build Release trainer (alongside rojo-renderer)
+python3 scripts/configure.py build --target rojo-train
+
+# Train directly from a real-photo COLMAP dataset (sparse/0/*.bin + images/)
+./build/macos-arm64-ninja-release/bin/rojo-train \
+    --colmap /path/to/playroom \
+    --steps 4000 --eval-every 1000 --timings \
+    --export playroom_trained.ply --eval-dir playroom_eval
+
+# Train from any existing .ply via GPU-rendered synthetic orbit views (zero external dataset needed)
+./build/macos-arm64-ninja-release/bin/rojo-train \
+    --synthetic assets/splats/flowers_1/flowers_1.ply \
+    --steps 1000 --size 640x360 --eval-every 500 --timings \
+    --export flowers_trained.ply
+
+# Useful tuning & portability flags (--help lists all):
+#   --compact-box 0.75   tighten training ellipse-vs-tile binning (1.0 = full)
+#   --no-morton          disable post-densify/prune GPU Morton spatial reorder
+#   --no-wave-ops        force portable zero-wave-op TGSM backward path
+#   --no-ssim            disable fused 3x3 SSIM term (L1/L2 only)
+
+# Open the exported trained scene in real time
+./build/macos-arm64-ninja-release/bin/rojo-renderer \
+    --technique compute --scene playroom_trained.ply --timings
+```
 
 ## Overview
 
@@ -189,22 +274,25 @@ Splats are binned into `32×16` screen super-tiles with exact ellipse-vs-tile cu
 ### Key Features
 
 - GPU-driven hardware rasterization, chunked transmittance culling, and `32×16` super-tile FP16/FP32 compute rasterization
+- **On-device GPU 3DGS training** (`msplat-train` / `rojo-train`) from real COLMAP photo datasets or synthetic `.ply` scenes in pure C++20 + Slang (zero PyTorch/CUDA), with `32×16` super-tile differentiable rasterization, scale-invariant Cholesky `(u, v)` fixed-point atomics, fused FP16 `(m, √v)` Adam, single-kernel `3×3` SSIM + L1 + L2 loss, GPU quantile pruning, zero-VRAM 24-bit Morton reordering, and standard `.ply` export
 - Compact `87 B/splat` SH3 scene representation (MXINT8 AoSoA-32 SH, 16 B `PackedQuatScale`, packed `positions.w`, per-model 63-bit Morton reordering)
 - Runtime `Capabilities::float16` dispatch for dual-Gaussian `half2` compute rasterization with a zero-`Float16` FP32 fallback for Android Vulkan devices without `shaderFloat16`
-- GPU radix sort with two methods (prescan and bank-conflict-free coalesced integrated scan), each with portable or wave-operation shaders, plus an async CPU sort
+- GPU radix sort with 1–4 pass support (enabling 2-pass 16-bit and 3-pass 24-bit sorting) and two methods (prescan and bank-conflict-free coalesced integrated scan), each with portable or wave-operation shaders, plus an async CPU sort
 - Optional adaptive SH degree LOD (`--sh-lod-px`) across all three rendering techniques
 - SH degrees 0 to 3, with one shader permutation per degree, built offline
-- PLY and `.splat` file loading, plus multi-model placement, rotation, and scaling in the panel
+- PLY and `.splat` file loading, standard binary 3DGS PLY export, COLMAP binary dataset loading, and multi-model placement, rotation, and scaling in the panel
 - Per-pass GPU timings (on Metal, compute pass scopes can under-report time, a known issue of RojoRHI v1.5.0) alongside live GPU VRAM (`GpuMemoryBytes()`) and process memory reporting (`phys_footprint` on macOS) in `--timings` and the ImGui panel
 - Headless rendering to PPM files (`--capture`) without opening a window
+- Comprehensive headless GPU verification suite (`rojo-tests`: **257** tests covering rendering, sorting, COLMAP/PLY roundtrips, `3×3` SSIM and 6-group differentiable central finite-difference gradient checks `< 2.6e-4`, wave/portable parity, Morton reordering, and end-to-end training convergence)
 
 ### Code Layout
 
 - **`core`** (`src/core/`) - Static library with foundational utilities (math, logging, timer, VFS, platform abstraction, process memory profiler)
-- **`engine`** (`src/engine/`) - Static library with the splat data structures, PLY and `.splat` loading and the CPU sorter
+- **`engine`** (`src/engine/`) - Static library with the splat data structures, PLY / `.splat` loading, binary PLY exporting (`splat_writer`), COLMAP binary dataset loading (`colmap_loader`), and the CPU sorter
 - **`app`** (`src/app/`) - Static library with the camera
-- **`msplat-rojo`** (`src/rojo/`) - Static library with the splat passes on RojoRHI; its shaders are in `shaders/slang/`
-- Programs, in `examples/`: `rojo-renderer`, `rojo-tests` (GPU tests), `unit-tests` and `perf-tests`
+- **`msplat-rojo`** (`src/rojo/`) - Static library with the inference splat passes on RojoRHI; its shaders are in `shaders/slang/`
+- **`msplat-train`** (`src/rojo/train/`) - Decoupled static library with the GPU-only differentiable training passes, optimizers, densification/Morton reorder, and synthetic/COLMAP trainer; its shaders are in `shaders/slang/train/`
+- Programs, in `examples/`: `rojo-renderer`, `rojo-train` (headless GPU trainer & benchmark CLI), `rojo-tests` (257 headless GPU rendering & training tests), `unit-tests`, and `perf-tests`
 
 ## Requirements
 
@@ -318,4 +406,4 @@ In the window, `W`, `A`, `S`, `D`, `Q` and `E` move the camera, dragging with th
 ## References & Acknowledgments
 
 - Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering*, SIGGRAPH 2023.
-- Selected compute rasterization, MXINT8 AoSoA-32 SH block quantization, Cholesky row-hoisted dual-Gaussian evaluation, heavy-first tile scheduling, and exact ellipse-vs-tile culling techniques are inspired by and extend *InstantGS* (Kim & Won, 2026) and *FlashGS* (Feng et al., 2024), redesigned for portable Slang + RojoRHI execution across Metal 4, D3D12, and Android Vulkan 1.3.
+- Selected compute rasterization, MXINT8 AoSoA-32 SH block quantization, Cholesky row-hoisted dual-Gaussian evaluation, heavy-first tile scheduling, exact ellipse-vs-tile culling, and fast GPU training techniques (fused `3×3` SSIM, compressed FP16 `(m, √v)` Adam, consistency-weighted `absGrad` splitting, and quantile pruning) are inspired by and extend *InstantGS* (Kim & Won, 2026) and *FlashGS* (Feng et al., 2024), redesigned for portable Slang + RojoRHI execution across Metal 4, D3D12, and Android Vulkan 1.3.
