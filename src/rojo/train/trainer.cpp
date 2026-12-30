@@ -23,8 +23,8 @@ constexpr GlobalBarrier kComputeToCompute{
     .dstAccess = Access::ShaderRead | Access::ShaderWrite};
 
 constexpr GlobalBarrier kStepToStep{
-    .srcStage  = Stage::Copy | Stage::ComputeShader,
-    .srcAccess = Access::CopyWrite | Access::ShaderWrite,
+    .srcStage  = Stage::Copy | Stage::ComputeShader | Stage::IndirectArgs,
+    .srcAccess = Access::CopyRead | Access::CopyWrite | Access::ShaderWrite | Access::IndirectArgs,
     .dstStage  = Stage::Copy | Stage::ComputeShader,
     .dstAccess = Access::CopyWrite | Access::ShaderRead | Access::ShaderWrite};
 
@@ -357,8 +357,16 @@ Result<TrainEvalMetrics> Trainer::Evaluate(Device &device, uint32_t mipLevel)
 Result<std::vector<uint32_t>> Trainer::RenderViewRgba8(Device &device, const TrainCamera &camera,
                                                        uint32_t activeShDegree)
 {
-	const uint32_t w     = camera.width;
-	const uint32_t h     = camera.height;
+	const uint32_t w = camera.width;
+	const uint32_t h = camera.height;
+	if (w == 0 || h == 0)
+	{
+		return std::unexpected(Error{ErrorCategory::Unsupported, "RenderViewRgba8: camera dimensions must be non-zero"});
+	}
+	if (Result<void> resized = m_buffers.ResizeTarget(device, w, h); !resized)
+	{
+		return std::unexpected(resized.error());
+	}
 	const uint64_t bytes = uint64_t(w) * uint64_t(h) * 4u * sizeof(float);
 
 	Result<Buffer> readback = device.createBuffer({.size = bytes, .memory = Memory::Readback, .label = "train render readback"});

@@ -445,10 +445,12 @@ Result<SyntheticDataset> SyntheticDataset::Create(Device &device, const engine::
 		const SplatFrame frame = cameras[i].ToSplatFrame(1, 2048.0f);
 		raster->Rasterize(device, list, scene->Inputs(list), frame);
 
+		// Keep ComputeShader in srcStage (Metal 4 reads cleared zeros if only FragmentShader is named);
+		// keep srcAccess = None for clean Vulkan synchronization2 read chaining.
 		const std::array toComputeRead{TextureBarrier{
 		    .texture   = raster->OutputTexture(),
 		    .srcStage  = Stage::ComputeShader | Stage::FragmentShader,
-		    .srcAccess = Access::ShaderRead,
+		    .srcAccess = Access::None,
 		    .dstStage  = Stage::ComputeShader,
 		    .dstAccess = Access::ShaderRead,
 		    .oldLayout = Layout::ShaderRead,
