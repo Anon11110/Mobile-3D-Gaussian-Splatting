@@ -165,6 +165,10 @@ class TrainBuffers
 	{
 		return m_height;
 	}
+	uint32_t MaxPixels() const
+	{
+		return m_maxPixels;
+	}
 	uint32_t MaxTiles() const
 	{
 		return m_maxTiles;
@@ -175,10 +179,12 @@ class TrainBuffers
 	}
 	uint64_t GpuMemoryBytes() const
 	{
-		return m_gpuBytes;
+		return m_splatBytes + m_targetBytes + m_sorter.GpuMemoryBytes();
 	}
 
   private:
+	void DestroyTargetBuffers(rojoRHI::Device &device);
+
 	uint32_t m_maxSplats            = 0;
 	uint32_t m_activeSplats         = 0;
 	uint32_t m_width                = 0;
@@ -186,7 +192,8 @@ class TrainBuffers
 	uint32_t m_maxPixels            = 0;
 	uint32_t m_maxTiles             = 0;
 	uint32_t m_tileInstanceCapacity = 0;
-	uint64_t m_gpuBytes             = 0;
+	uint64_t m_splatBytes           = 0;
+	uint64_t m_targetBytes          = 0;
 
 	rojoRHI::Buffer m_posOpacity;
 	rojoRHI::Buffer m_logScale;
