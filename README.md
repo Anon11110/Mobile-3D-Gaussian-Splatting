@@ -66,6 +66,73 @@ Apple M4 Pro (16-core, 273 GB/s), base M4 (10-core, 120 GB/s), and A18 Pro (6-co
 | `bicycle_7000` (3.62M) | 12.195 ms | 9.986 ms | **9.349 ms** | **107 FPS** |
 | `drjohnson_30000` (3.18M) | 26.144 ms | 20.014 ms | **13.957 ms** | **72 FPS** |
 
+## Mobile TBDR & Performance-Per-Watt (PPW)
+
+![Mobile 3DGS Performance-Per-Watt Pareto Frontier and 7-Scene DRAM Cut](docs/figures/ppw_pareto_chart.png)
+
+![Zero-Divergence Foveated 32x16 Super-Tile Rendering Comparison](docs/figures/ppw_foveated_comparison.png)
+
+![TBDR Hybrid Opaque-Mesh and 3DGS Depth Occlusion](docs/figures/tbdr_hybrid_occlusion.png)
+
+Mobile 3DGS is bottlenecked primarily by **off-chip LPDDR5X DRAM traffic** (`~12 pJ/bit = 0.096 mJ/MB`, ~40× more energy per byte than on-chip TBDR tile SRAM) and **per-pixel rasterizer ALU/register pressure**. Both `msplat-rojo` and `msplat-train` integrate an end-to-end mobile PPW pipeline designed for TBDR GPUs across Metal 4, Android Vulkan 1.3 `sets`, and D3D12:
+
+### Mobile TBDR & PPW Architecture
+
+- **Zero-Divergence Foveated `32×16` Super-Tile VRS**: Each `32×16` super-tile (`128` threads × `2×2` pixel quads) classifies one workgroup-uniform shading rate from aspect-compensated gaze radius `r` (`1×1` inner fovea, `2×1` mid-ring, `2×2` outer periphery) — **zero SIMD divergence, zero extra passes, and zero extra DRAM writes**. Seam-free block-center evaluation eliminates 0.5 px border jumps, while `2×2` tiles halve TGSM row staging (`8` even rows) and evaluate dual Gaussians `(j0, j1)` in a single `exp2(half2)` across FP16 and FP32 kernels (optional ring visualizer via `--foveation-vis`). VRS-only `Eco` (`0.40, 0.72` with reference knobs) achieves `0.012–0.026` full-frame FLIP with `<= 1/255` max pixel difference inside the `1×1` fovea.
+- **Lossless DRAM Bandwidth Elimination (`Ultra` Baseline)**: Default SDR `RGBA8Unorm` compute output (`4 B/px` vs `8 B/px` `RGBA16Float`, opt-in `--hdr-compute-output`), clear-free `TileSchedule` empty-tile tail (eliminating a full-screen `clearTexture` render pass and removing `TextureUsage::RenderTarget` from `m_output`), a unified single-pass swapchain render pass (`SplatRenderer + OpaqueShade + ImGui` in a single `StoreOp::Store`), and 3-pass 24-bit `Prescan + SubgroupOptimized` radix sorting (`-31%` sort time up to `4,096` super-tiles / 1080p, automatic 32-bit 4-pass fallback at 1440p/4K).
+- **TBDR On-Chip Local-Read `Transmittance` (`Capabilities::colorAttachmentRead` + `TextureUsage::Transient`)**: On Metal 4 and Vulkan GPUs with dynamic rendering local read, `TransmittanceRasterTbdr.slang` collapses the chunk loop, saturation stencil pass (`rojoRHI::readColorAttachment<1>()` + `list.colorReadBarrier()`), and swapchain composite into **1 tile-local RenderPass** with `StoreOp::DontCare` on both transient attachments (`-24.9%` chunk pass / `-35.8%` total at `chunks=1`; eliminates `~42–190 MB/frame` of intermediate DRAM roundtrips on mobile SoCs with small system caches; on desktop M4 Pro's large SLC, intra-pass read-stencil serialization trades `+13–20%` ms at `chunks=4/8`, with automatic multi-pass fallback on D3D12 and non-local-read GPUs).
+- **Zero-Bloat Hybrid Opaque-Mesh Depth Occlusion (`--demo-occluder`)**: `DepthOccluder` (`DepthHiZ.slang`, `OpaqueMesh.slang`) runs a depth-only `D32Float` prepass + `32×16` super-tile Hi-Z linear max-depth reduction (`0.028 ms`, `14.4 KB` @ 720p, projection-agnostic unprojection), enabling exact Hi-Z tile culling in `ComputeRaster::Preprocess` and front-to-back per-pixel depth early termination in `ComputeRasterTile` by packing `half(linearDepth)` into `Gaussian2D::colorBA.y` (**`24 B` unchanged, 0 B struct bloat**), followed by zero-overdraw `LessOrEqual` opaque shading + premultiplied splat compositing in a single unified swapchain pass (`41,856` splats culled on `Playroom`, `24,715` on `Truck`, `22,397` on `Bonsai`, `SplitSceneCount: 0`).
+- **Closed-Loop `MobilePpwGovernor` & Transparent Telemetry**: Presets (`Ultra`, `Balanced`, `Eco`, `Max-PPW`) and closed-loop `Auto-Budget` (`--target-ms`) smoothly adjust foveation radii, `shLodPixels`, `ellipseTightness`, `transmittanceStop`, and `alphaCullThreshold` with asymmetric EMA, 30-frame hysteresis (zero flicker), and live thermal capping (`NSProcessInfo.thermalState` + non-root IOKit `IOAccelerator` GPU utilization and `SplitSceneCount` on macOS). A 4-frame async GPU counter ring (`activePairs`, `visible/SH/occluded`, `1×1/2×1/2×2` tiles) drives exact per-pass LPDDR5X DRAM MB/frame and measured-counter DRAM energy (`0.096 mJ/MB` @ `12 pJ/bit`), reported alongside clearly labelled modelled Apple A18 Pro (`3.0 W` GPU) and Snapdragon 8 Elite (`5.0 W` SoC) `FPS/W`.
+- **Flat-Surfel Sparse Training (`rojo-train --flat-reg`)**: Late-stage L1 shortest-axis scale regularization (`min(sx, sy, sz)` with floor `5e-4 × sceneExtent`, active in the final 50% of steps) flattens volumetric blobs into crisp surfels: on real COLMAP `Playroom` (4K steps), `--flat-reg 1e-4` cuts training time from `10.64 → 9.88 s` (**`-7.1%`**) while raising holdout PSNR from `28.94 → 29.07 dB` (**`+0.13 dB`**) and reducing `ActivePairs` by **`-10.3%`** (`ForwardTile` `-13.6%` at 1.5K steps).
+
+### 7-Scene 720p Mobile PPW Pareto (`1280×720`, 60 Frames, `ComputeRaster` SDR-RGBA8)
+
+Measured on **Apple M4 Pro** (Metal 4 Release). **Frame time**, **Nominal DRAM MB/frame** (computed from hardware GPU counters), and **Full-Frame NVIDIA FLIP v1.7** (vs each scene's `Ultra` capture) are directly measured; **A18 Pro `FPS/W`** is a clearly labelled mobile SoC model (`E_frame = E_DRAM(12 pJ/bit) + 3.0 W × t_frame`). Full presets combine foveation with `shLodPixels`, `ellipseTightness`, `transmittanceStop`, and `alphaCullThreshold`; isolating VRS alone (`Eco` rings `0.40, 0.72` with `Ultra` knobs) measures `0.012–0.026` full-frame FLIP and `<= 1/255` max difference inside the `1×1` fovea.
+
+| Scene (SH3) | `Ultra` (ms / DRAM / Modelled A18) | `Balanced` (ms / DRAM / A18 / FLIP) | `Eco` (ms / DRAM / A18 / FLIP) | `Max-PPW` (ms / Speedup / DRAM Δ / Modelled A18 / FLIP) |
+|---|---:|---:|---:|---:|
+| `flowers_1` (563K) | 2.96 ms / 197.5 MB / 35.9 | 2.59 ms / 178.9 MB / 40.1 / 0.023 | 2.24 ms / 154.6 MB / 46.4 / 0.043 | **1.95 ms (1.52×) / 136.5 MB (-30.9%) / 52.7 FPS/W (+47%)** / 0.056 |
+| `bonsai_30000` (1.24M) | 3.31 ms / 174.3 MB / 37.5 | 2.57 ms / 158.8 MB / 43.6 / 0.037 | 2.27 ms / 141.5 MB / 49.1 / 0.062 | **2.01 ms (1.65×) / 127.7 MB (-26.7%) / 54.7 FPS/W (+46%)** / 0.084 |
+| `truck_30000` (2.06M) | 4.30 ms / 239.2 MB / 27.9 | 3.24 ms / 209.1 MB / 33.6 / 0.050 | 2.82 ms / 182.3 MB / 38.5 / 0.085 | **2.47 ms (1.74×) / 161.3 MB (-32.6%) / 43.7 FPS/W (+57%)** / 0.122 |
+| `train_30000` (1.07M) | 4.43 ms / 268.9 MB / 25.6 | 3.20 ms / 235.0 MB / 31.1 / 0.061 | 2.74 ms / 203.6 MB / 36.0 / 0.106 | **2.33 ms (1.90×) / 177.1 MB (-34.1%) / 41.7 FPS/W (+63%)** / 0.150 |
+| `playroom_30000` (1.92M) | 5.35 ms / 258.9 MB / 24.5 | 3.79 ms / 229.5 MB / 29.9 / 0.046 | 3.26 ms / 201.8 MB / 34.3 / 0.083 | **2.81 ms (1.90×) / 176.8 MB (-31.7%) / 39.4 FPS/W (+61%)** / 0.132 |
+| `bicycle_7000` (3.62M) | 6.19 ms / 351.2 MB / 19.1 | 4.80 ms / 298.0 MB / 23.2 / 0.038 | 4.16 ms / 252.8 MB / 27.2 / 0.059 | **3.64 ms (1.70×) / 224.3 MB (-36.1%) / 30.8 FPS/W (+61%)** / 0.082 |
+| `drjohnson_30000` (3.18M) | 7.64 ms / 449.6 MB / 15.1 | 5.41 ms / 391.3 MB / 18.6 / 0.032 | 4.49 ms / 334.3 MB / 22.0 / 0.062 | **3.77 ms (2.03×) / 290.7 MB (-35.3%) / 25.5 FPS/W (+69%)** / 0.103 |
+
+### 1440p Mobile-Flagship Stress Check (`2560×1440`, 40 Frames, 4-Pass 32-Bit Sort)
+
+| Scene (SH3) | `Ultra` (ms / DRAM / Modelled A18) | `Balanced` (ms / DRAM / A18) | `Eco` (ms / DRAM / A18) | `Max-PPW` (ms / Speedup / DRAM Δ / Modelled A18) |
+|---|---:|---:|---:|---:|
+| `bonsai_30000` (1.24M) | 5.56 ms / 328.4 MB / 20.7 | 4.06 ms / 299.8 MB / 24.4 | 3.50 ms / 274.2 MB / 27.2 | **3.00 ms (1.85×) / 249.7 MB (-24.0%) / 30.3 FPS/W (+46%)** |
+| `truck_30000` (2.06M) | 7.90 ms / 457.2 MB / 14.8 | 5.51 ms / 400.5 MB / 18.2 | 4.57 ms / 354.7 MB / 20.9 | **3.83 ms (2.06×) / 314.4 MB (-31.2%) / 24.0 FPS/W (+62%)** |
+| `drjohnson_30000` (3.18M) | 14.68 ms / 849.4 MB / 8.0 | 9.83 ms / 725.8 MB / 10.1 | 7.90 ms / 626.3 MB / 11.9 | **6.40 ms (2.29×) / 539.9 MB (-36.4%) / 14.1 FPS/W (+76%)** |
+
+### Quick-Start Mobile PPW & Hybrid Occlusion CLI
+
+```bash
+# Run Mobile PPW presets with live GPU bandwidth, LPDDR5X mJ/frame, thermal & modelled FPS/W telemetry
+./build/macos-arm64-ninja-release/bin/rojo-renderer \
+    --technique compute --scene assets/splats/truck_30000/truck_30000.ply \
+    --ppw-preset eco --timings
+
+# Closed-loop Auto-Budget governor targeting a 4.0 ms frame budget (with thermal throttling & hysteresis)
+./build/macos-arm64-ninja-release/bin/rojo-renderer \
+    --technique compute --scene assets/splats/drjohnson_30000/drjohnson_30000.ply \
+    --target-ms 4.0 --timings
+
+# Foveation ring overlay (--foveation-vis) and hybrid opaque-mesh AR depth occlusion (--demo-occluder)
+./build/macos-arm64-ninja-release/bin/rojo-renderer \
+    --technique compute --ppw-preset balanced --foveation-vis --demo-occluder
+
+# Custom foveation radii & opt-in HDR RGBA16Float compute output
+./build/macos-arm64-ninja-release/bin/rojo-renderer \
+    --technique compute --foveation 0.45,0.78 --hdr-compute-output --timings
+
+# Train thinner, higher-PPW surfel splat assets with late-stage shortest-axis L1 regularization
+./build/macos-arm64-ninja-release/bin/rojo-train \
+    --colmap /path/to/playroom --steps 4000 --flat-reg 1e-4 --timings --export playroom_surfel.ply
+```
+
 ## On-Device GPU Training (`rojo-train`)
 
 ![On-Device Metal 4 3DGS Training Showcase across 4 Real-Photo COLMAP Scenes](docs/figures/training_showcase.png)
@@ -242,7 +309,7 @@ Splats are binned into `32×16` screen super-tiles with exact ellipse-vs-tile cu
 │                                                                     │
 ├─────────────────────────────────────────────────────────────────────┤
 │           ▼                                                         │
-│  SINGLE GPU RADIX SORT (DispatchIndirect, 4 passes on 32-bit key)   │
+│  SINGLE GPU RADIX SORT (DispatchIndirect, 3-pass 24b <=1080p / 4-pass)│
 │  Sorts super-tile and front-to-back depth in one pass sequence      │
 │                                                                     │
 ├─────────────────────────────────────────────────────────────────────┤
@@ -254,45 +321,49 @@ Splats are binned into `32×16` screen super-tiles with exact ellipse-vs-tile cu
 ├─────────────────────────────────────────────────────────────────────┤
 │           ▼                                                         │
 │  HEAVY-FIRST TILE SCHEDULE (256-bin log-linear counting sort)       │
-│  Reverse Blelloch scan orders heaviest super-tiles first, skips     │
-│  empty super-tiles, and writes 2D DispatchIndirectArgs (>65K tiles) │
+│  Reverse Blelloch scan orders heaviest active super-tiles first,    │
+│  appends empty tiles at the tail (clear-free!), and writes 2D args  │
 │                                                                     │
 ├─────────────────────────────────────────────────────────────────────┤
 │           ▼                                                         │
 │  SUPER-TILE RASTERIZE (DispatchIndirect, 128 thr / 32×16 super-tile)│
 │  • 4× 32-lane SIMD groups, each owning one 16×8 sub-tile via 2×2    │
 │    pixel coarsening (skipping empty splats via 4-bit sub-tile mask) │
+│  • Tile-uniform foveated VRS (1×1 / 2×1 / 2×2) with zero divergence │
+│    and optional D32Float per-pixel depth early termination          │
 │  • 64-splat batches in ~4.9 KB bank-conflict-free Cholesky          │
 │    row-hoisted TGSM; race-free double-buffered group early-T exit   │
 │  • Dual-Gaussian half2 eval & fused half2 blend when                │
 │    Capabilities::float16 is true, with zero-Float16 FP32 fallback   │
-│  • Output: RGBA16Float texture -> fullscreen composite to swapchain │
+│  • Output: SDR RGBA8Unorm (4 B/px, opt-in RGBA16F) -> unified pass  │
+│    compositing splats, optional opaque mesh & ImGui in 1 store      │
 │                                                                     │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Key Features
 
-- GPU-driven hardware rasterization, chunked transmittance culling, and `32×16` super-tile FP16/FP32 compute rasterization
-- **On-device GPU 3DGS training** (`msplat-train` / `rojo-train`) from real COLMAP photo datasets or synthetic `.ply` scenes in pure C++20 + Slang (zero PyTorch/CUDA), with `32×16` super-tile differentiable rasterization, scale-invariant Cholesky `(u, v)` fixed-point atomics, fused FP16 `(m, √v)` Adam, single-kernel `3×3` SSIM + L1 + L2 loss, GPU quantile pruning, zero-VRAM 24-bit Morton reordering, and standard `.ply` export
+- GPU-driven hardware rasterization, chunked transmittance culling (with TBDR on-chip `colorAttachmentRead` + `Transient` single-pass support via `TransmittanceRasterTbdr.slang`), and `32×16` super-tile FP16/FP32 compute rasterization
+- **Mobile TBDR & PPW Pipeline** (`mobile_ppw`, `depth_occluder`, `gpu_telemetry`): zero-divergence tile-uniform foveated `32×16` VRS (`1×1`/`2×1`/`2×2`), SDR `RGBA8Unorm` clear-free compute output, unified single-pass swapchain (`SplatRenderer + OpaqueShade + ImGui`), `D32Float` `32×16` Hi-Z + per-pixel opaque-mesh depth occlusion with zero `Gaussian2D` bloat, closed-loop `MobilePpwGovernor` (`Ultra`/`Balanced`/`Eco`/`Max-PPW`/`Auto-Budget`), async GPU bandwidth counters, and non-root macOS `IOAccelerator` + `NSProcessInfo.thermalState` telemetry
+- **On-device GPU 3DGS training** (`msplat-train` / `rojo-train`) from real COLMAP photo datasets or synthetic `.ply` scenes in pure C++20 + Slang (zero PyTorch/CUDA), with `32×16` super-tile differentiable rasterization, scale-invariant Cholesky `(u, v)` fixed-point atomics, fused FP16 `(m, √v)` Adam, single-kernel `3×3` SSIM + L1 + L2 loss, late-stage flat-surfel scale regularization (`--flat-reg`), GPU quantile pruning, zero-VRAM 24-bit Morton reordering, and standard `.ply` export
 - Compact `87 B/splat` SH3 scene representation (MXINT8 AoSoA-32 SH, 16 B `PackedQuatScale`, packed `positions.w`, per-model 63-bit Morton reordering)
 - Runtime `Capabilities::float16` dispatch for dual-Gaussian `half2` compute rasterization with a zero-`Float16` FP32 fallback for Android Vulkan devices without `shaderFloat16`
 - GPU radix sort with 1–4 pass support (enabling 2-pass 16-bit and 3-pass 24-bit sorting) and two methods (prescan and bank-conflict-free coalesced integrated scan), each with portable or wave-operation shaders, plus an async CPU sort
 - Optional adaptive SH degree LOD (`--sh-lod-px`) across all three rendering techniques
 - SH degrees 0 to 3, with one shader permutation per degree, built offline
 - PLY and `.splat` file loading, standard binary 3DGS PLY export, COLMAP binary dataset loading, and multi-model placement, rotation, and scaling in the panel
-- Per-pass GPU timings (on Metal, compute pass scopes can under-report time, a known issue of RojoRHI v1.5.0) alongside live GPU VRAM (`GpuMemoryBytes()`) and process memory reporting (`phys_footprint` on macOS) in `--timings` and the ImGui panel
+- Per-pass GPU timings (on Metal, compute pass scopes can under-report time, a known issue of RojoRHI v1.5.0) alongside live GPU VRAM (`GpuMemoryBytes()`), process memory (`phys_footprint`), and Mobile PPW DRAM/energy/thermal reporting in `--timings` and the ImGui panel
 - Headless rendering to PPM files (`--capture`) without opening a window
-- Comprehensive headless GPU verification suite (`rojo-tests`: **257** tests covering rendering, sorting, COLMAP/PLY roundtrips, `3×3` SSIM and 6-group differentiable central finite-difference gradient checks `< 2.6e-4`, wave/portable parity, Morton reordering, and end-to-end training convergence)
+- Comprehensive headless GPU verification & cross-backend shader suite: **276** tests in `rojo-tests` (covering rendering, foveation, Hi-Z depth occlusion, TBDR single-pass transmittance, `MobilePpwGovernor`, sorting, COLMAP/PLY roundtrips, `3×3` SSIM and 6-group + flat-surfel central finite-difference gradient checks, wave/portable parity, Morton reordering, and end-to-end training convergence), **87/87** Android Vulkan 1.3 `sets` SPIR-V modules validated with `spirv-val --target-env vulkan1.3 --scalar-block-layout`, and **73/73** Windows D3D12 HLSL SM 6.6 entry points compiling cleanly
 
 ### Code Layout
 
-- **`core`** (`src/core/`) - Static library with foundational utilities (math, logging, timer, VFS, platform abstraction, process memory profiler)
+- **`core`** (`src/core/`) - Static library with foundational utilities (math, logging, timer, VFS, platform abstraction, process memory profiler, and non-root GPU/thermal telemetry in `gpu_telemetry`)
 - **`engine`** (`src/engine/`) - Static library with the splat data structures, PLY / `.splat` loading, binary PLY exporting (`splat_writer`), COLMAP binary dataset loading (`colmap_loader`), and the CPU sorter
 - **`app`** (`src/app/`) - Static library with the camera
-- **`msplat-rojo`** (`src/rojo/`) - Static library with the inference splat passes on RojoRHI; its shaders are in `shaders/slang/`
+- **`msplat-rojo`** (`src/rojo/`) - Static library with the inference splat passes on RojoRHI (`compute_raster`, `transmittance_raster`, `splat_raster`, `depth_occluder`, `mobile_ppw`); its shaders are in `shaders/slang/` (including `DepthHiZ.slang`, `OpaqueMesh.slang`, and `TransmittanceRasterTbdr.slang`)
 - **`msplat-train`** (`src/rojo/train/`) - Decoupled static library with the GPU-only differentiable training passes, optimizers, densification/Morton reorder, and synthetic/COLMAP trainer; its shaders are in `shaders/slang/train/`
-- Programs, in `examples/`: `rojo-renderer`, `rojo-train` (headless GPU trainer & benchmark CLI), `rojo-tests` (257 headless GPU rendering & training tests), `unit-tests`, and `perf-tests`
+- Programs, in `examples/`: `rojo-renderer`, `rojo-train` (headless GPU trainer & benchmark CLI), `rojo-tests` (**276** headless GPU rendering, PPW & training tests), `unit-tests`, and `perf-tests`
 
 ## Requirements
 
@@ -392,6 +463,10 @@ Run it from the repository root, where it looks for the default scene, `assets/s
 - `--technique hardware|transmittance|compute` - Rendering technique (default: hardware)
 - `--chunks N`, `--saturation-threshold X` - Settings of transmittance culling
 - `--sh-lod-px X` - Adaptive SH degree LOD threshold in pixels across all techniques (`0` disables, default `0`)
+- `--ppw-preset ultra|balanced|eco|max-ppw|auto`, `--target-ms X` - Mobile PPW presets and closed-loop Auto-Budget governor
+- `--foveation r1,r2`, `--no-foveation`, `--foveation-vis` - Tile-uniform `32×16` foveated VRS radii and ring overlay
+- `--ellipse-tightness X`, `--stop-transmittance X`, `--alpha-cull X` - Fine-grained compute rasterizer PPW knobs
+- `--hdr-compute-output`, `--demo-occluder` - Opt-in `RGBA16Float` compute output and procedural AR opaque-mesh depth occluder
 - `--sort gpu|cpu` - Where to sort, for hardware and transmittance (default: gpu)
 - `--sort-method prescan|integrated`, `--sort-variant portable|subgroup` - Which GPU sort
 - `--async` - Precompute and sort on the compute queue, with the GPU sort
@@ -399,7 +474,7 @@ Run it from the repository root, where it looks for the default scene, `assets/s
 - `--frames N`, `--orbit` - Exit after N frames; circle the target
 - `--capture file.ppm` - Render to a file without opening a window; `--ui` draws the panel into it
 - `--no-ui` - Start with the panel hidden
-- `--timings` - Print median GPU times, process memory, and live GPU memory at the end
+- `--timings` - Print median GPU times, process memory, live GPU memory, and Mobile PPW DRAM/energy/thermal telemetry at the end
 
 In the window, `W`, `A`, `S`, `D`, `Q` and `E` move the camera, dragging with the right mouse button turns it, `H` shows or hides the panel and `Esc` quits.
 
