@@ -632,7 +632,7 @@ struct TrainConfig
 	uint32_t         maxSplats      = 400000;
 	uint32_t         totalSteps     = 3000;
 	uint32_t         stepsPerBatch  = 16;        // GPU steps recorded per CommandList submit
-	uint32_t         tilesPerSplat  = 12;
+	uint32_t         tilesPerSplat  = 6;
 	uint32_t         seed           = 42;
 	bool             forceNoWaveOps = false;
 	TrainHyperParams hyper;

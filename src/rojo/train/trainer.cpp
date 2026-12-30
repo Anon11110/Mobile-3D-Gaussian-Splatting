@@ -435,10 +435,11 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 	const TrainView  &view       = m_dataset.trainViews[viewIndex % m_dataset.trainViews.size()];
 	const TrainCamera cam        = view.camera.Scaled(w, h);
 	const uint32_t    splatCount = m_buffers.ActiveSplats();
-	const uint32_t    tilesX     = (w + kTrainTileWidth - 1u) / kTrainTileWidth;
-	const uint32_t    tilesY     = (h + kTrainTileHeight - 1u) / kTrainTileHeight;
+	const uint32_t    tilesX     = (w + kTrainSuperTileWidth - 1u) / kTrainSuperTileWidth;
+	const uint32_t    tilesY     = (h + kTrainSuperTileHeight - 1u) / kTrainSuperTileHeight;
 	const uint32_t    tileCount  = tilesX * tilesY;
-	const uint32_t    depthBits  = 32u - TileBitsForCount(tileCount);
+	const uint32_t    sortPasses = tileCount <= 64u ? 2u : (tileCount <= 4096u ? 3u : 4u);
+	const uint32_t    depthBits  = tileCount <= 64u ? 10u : (tileCount <= 4096u ? 12u : (tileCount <= 65536u ? 16u : (32u - TileBitsForCount(tileCount))));
 
 	// Zero LRs & disable reg/densify so Adam runs full ALU/memory traffic without modifying trained parameters.
 	TrainStepParams stepParams  = TrainOptimizer::BuildStepParams(m_config, m_step > 0u ? m_step : 1u, m_dataset.sceneExtent, m_dataset.bgColor);
@@ -614,7 +615,7 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 	// 2. RadixSort.
 	timings.sortMs = runPhase("profile sort", [&](CommandList &list) {
 		list.barrier(std::array{kCountToIndirect});
-		m_buffers.Sorter().RecordPairs(device, list, 4);
+		m_buffers.Sorter().RecordPairs(device, list, sortPasses);
 	});
 
 	const Buffer sortedPairs  = m_buffers.Sorter().SortedPairs();
@@ -660,7 +661,7 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 		list.declareAccess(std::array{ProfRead(m_buffers.TileRanges()), ProfReadWrite(m_buffers.ScheduleHist()), ProfWrite(m_buffers.TileOrder())});
 		list.dispatch(tileGroups, 1, 1);
 		list.barrier(std::array{kComputeToCopy});
-		list.copyBuffer(m_buffers.TileArgs(), 0, *rbCounts, sizeof(uint32_t), sizeof(uint32_t));
+		list.copyBuffer(m_buffers.TileArgs(), 3 * sizeof(uint32_t), *rbCounts, sizeof(uint32_t), sizeof(uint32_t));
 	});
 
 	// 4. ClearOutput + ForwardTile.
@@ -706,9 +707,12 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 	float tileClamp = stepParams.tileGradClamp > 0.0f ? stepParams.tileGradClamp : kDefaultTileClamp;
 	if (stepParams.gradScale == kDefaultGradScale && stepParams.tileGradClamp == kDefaultTileClamp)
 	{
-		const float boost = std::clamp(static_cast<float>(w) * static_cast<float>(h) / 4096.0f, 1.0f, 64.0f);
+		const float pixels = static_cast<float>(w) * static_cast<float>(h);
+		const float boost  = std::clamp(pixels / 4096.0f, 1.0f, 64.0f);
 		gradScale *= boost;
-		tileClamp /= boost;
+		const float baseClamp           = kDefaultTileClamp / boost;
+		const float safeFullScreenClamp = (536870912.0f / gradScale) / std::max(static_cast<float>(tileCount), 1.0f);
+		tileClamp                       = std::clamp(safeFullScreenClamp, baseClamp, 4.0f * baseClamp);
 	}
 
 	// 6. Zero grad2D + BackwardTile.
@@ -733,7 +737,7 @@ Result<TrainPerPassTimings> Trainer::ProfileOneStep(Device &device, uint32_t vie
 		    .tilesX           = tilesX,
 		    .gradScale        = gradScale,
 		    .tileGradClamp    = tileClamp,
-		    .flags            = 0u};
+		    .flags            = stepParams.accumDensify ? 0u : 1u};
 
 		list.setPipeline(pBwdTile);
 		list.pushRoot(tileRoot);
